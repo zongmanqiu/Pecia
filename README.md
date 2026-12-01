@@ -1,7 +1,7 @@
 # Pecia — 极简文本编辑器
 > Windows 文本编辑器：极致轻量、多标签、大文件秒开、Lua 脚本扩展、markdown预览。
 
-> **🌐** [中文](README.md)
+> **🌐** **中文**
  | [繁體中文](docs/README/README.zh-TW.md)
  | [English](docs/README/README.en.md)
  | [日本語](docs/README/README.ja.md)
