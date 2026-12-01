@@ -7,6 +7,16 @@
 #include <cstdio>
 #include <cstdlib>
 
+namespace {
+
+int previewScrollRange(ViewWidget *view)
+{
+    const int range = view->content_height() - view->h();
+    return range > 0 ? range : 1;
+}
+
+} // namespace
+
 // ----------------------------------------------------------------------------
 // 异步渲染：常驻后台线程 + 覆盖式请求。
 //   renderAsync() → 记录最新请求（覆盖旧请求），worker 空闲时立即消费
@@ -265,7 +275,7 @@ void PreviewPanel::applyResult(const std::string &html, std::vector<PreviewHeadi
     // 自动刷新后保持垂直滚动百分比位置
     float ratio = 0.0f;
     if (m_view->has_content() && m_view->content_height() > 0)
-        ratio = (float)m_view->scroll_y() / (float)m_view->content_height();
+        ratio = (float)m_view->scroll_y() / (float)previewScrollRange(m_view);
     // Manual Refresh only: drop the decoded images (and their owned pixel
     // buffers) before re-laying out. load_and_render() would otherwise keep
     // them because the HTML is unchanged, and the force flag would have no
@@ -282,7 +292,7 @@ void PreviewPanel::applyResult(const std::string &html, std::vector<PreviewHeadi
     // so content_height() is 0 and scrolling must be skipped. load_and_render
     // already reports the reason into the panel.
     if (ratio > 0.0f && m_view->content_height() > 0)
-        m_view->scroll_to((int)(ratio * m_view->content_height()));
+        m_view->scroll_to((int)(ratio * previewScrollRange(m_view)));
     m_view->redraw();
     if (m_headingsCb) m_headingsCb(headings);
 }
@@ -303,7 +313,7 @@ void PreviewPanel::scrollToAnchor(const std::string &id)
     }
 }
 
-void PreviewPanel::setFontScale(float scale)
+void PreviewPanel::setFontScale(float scale, float anchorRatio)
 {
     // 与编辑区字号统一的缩放比例：编辑区 6..48 相对基准字号可到 0.4..4.0，
     // 这里按同一范围夹紧，保证两边百分比一致。
@@ -316,11 +326,14 @@ void PreviewPanel::setFontScale(float scale)
     // （根字号），CSS 里的字号/行高/间距都是相对单位，一次乘出全篇比例。
     if (m_container) m_container->set_font_scale(scale);
     // 重新渲染当前 HTML（保持滚动比例），让布局按新基准重算
-    float ratio = (m_view->content_height() > 0)
-                  ? (float)m_view->scroll_y() / (float)m_view->content_height() : 0.0f;
+    float ratio = anchorRatio >= 0.0f ? anchorRatio
+                  : (m_view->content_height() > 0)
+                  ? (float)m_view->scroll_y() / (float)previewScrollRange(m_view) : 0.0f;
+    if (ratio < 0.0f) ratio = 0.0f;
+    if (ratio > 1.0f) ratio = 1.0f;
     if (m_view->has_content()) {
         m_view->load_and_render(m_view->current_html());
-        if (ratio > 0.0f) m_view->scroll_to((int)(ratio * m_view->content_height()));
+        m_view->scroll_to((int)(ratio * previewScrollRange(m_view)));
     }
     m_view->redraw();
 }

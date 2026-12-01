@@ -46,8 +46,10 @@ public:
     // all buttons (main window behavior). Call before show().
     void setEnabledButtons(int mask) { m_enabledBtns = mask; refresh(); }
     bool buttonEnabled(Btn b) const { return (m_enabledBtns & (1 << b)) != 0; }
-    // Hit-test result codes for tab interactions
-    enum { HIT_TAB_BASE = 100, HIT_CLOSE_BASE = 200, HIT_PLUS = 300 };
+    // Hit-test result codes for tab interactions. 区间必须留足标签数量：
+    // 旧值 TAB=100/CLOSE=200 在第 101 个标签时 tab 命中码撞进 close 区间，
+    // 左键会误触发关闭。两段各留 900 个标签，PLUS 再排在其后。
+    enum { HIT_TAB_BASE = 100, HIT_CLOSE_BASE = 1000, HIT_PLUS = 2000 };
 
     TitleBar(int X, int Y, int W, int H);
     ~TitleBar();
@@ -62,6 +64,7 @@ public:
     void setOnNewFile(std::function<void()> f) { m_onNewFile = std::move(f); }
     void setOnCloseTab(std::function<void(int)> f) { m_onCloseTab = std::move(f); }
     void setOnSwitchToTab(std::function<void(int)> f) { m_onSwitchToTab = std::move(f); }
+    void setOnTabContextMenu(std::function<void(int,int,int)> f) { m_onTabContextMenu = std::move(f); }
     void setOnTogglePin(std::function<void()> f) { m_onTogglePin = std::move(f); }
     void setOnMinimize(std::function<void()> f) { m_onMinimize = std::move(f); }
     void setOnToggleMaximize(std::function<void()> f) { m_onToggleMaximize = std::move(f); }
@@ -147,6 +150,7 @@ private:
     std::function<void()>           m_onNewFile;
     std::function<void(int)>        m_onCloseTab;
     std::function<void(int)>        m_onSwitchToTab;
+    std::function<void(int,int,int)> m_onTabContextMenu;
     std::function<void()>           m_onTogglePin;
     std::function<void()>           m_onMinimize;
     std::function<void()>           m_onToggleMaximize;

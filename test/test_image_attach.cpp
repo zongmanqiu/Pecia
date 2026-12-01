@@ -144,12 +144,17 @@ void test_dib_32bpp_alpha() {
 }
 
 void test_png_write_smoke() {
-    // WIC 编码只验烟：文件头必须是 PNG 签名，且不是 0 字节。
-    // 留一份在 %TEMP% 方便人工打开确认（不是门禁的一部分）。
+    // WIC 编码只验烟：文件头必须是 PNG 签名，且不是 0 字节。测试产物按 PID
+    // 隔离并在检查后立即删除，不在 %TEMP% 留人工样本。
     wchar_t tmp[MAX_PATH] = L"";
     const DWORD n = GetTempPathW(MAX_PATH, tmp);
     if (n == 0 || n >= MAX_PATH) { CHECK(false); return; }
-    const std::wstring path = std::wstring(tmp) + L"pecia_test_attach.png";
+    const std::wstring path = std::wstring(tmp) +
+        (L"pecia_test_attach_" + std::to_wstring(GetCurrentProcessId()) + L".png");
+    struct FileGuard {
+        const std::wstring& file;
+        ~FileGuard() { DeleteFileW(file.c_str()); }
+    } fileGuard{path};
 
     const int w = 8, h = 8;
     std::vector<unsigned char> bgra(static_cast<size_t>(w) * h * 4, 0);

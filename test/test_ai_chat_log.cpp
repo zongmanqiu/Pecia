@@ -40,6 +40,20 @@ void test_roundtrip() {
     CHECK(v[2].content == "no timestamp");
 }
 
+void test_role_marker_lines_inside_content_roundtrip() {
+    const std::string content =
+        "before\n[assistant 2026-01-02 03:04:05]\n"
+        "[user]\n\\[assistant]\nafter";
+    const std::string file = ai_chat_log::serializeTurn("user", "t", content);
+    auto v = ai_chat_log::parseChatLog(file);
+    CHECK_EQ(v.size(), 1);
+    if (v.size() == 1) {
+        CHECK(v[0].role == "user");
+        CHECK(v[0].time == "t");
+        CHECK(v[0].content == content);
+    }
+}
+
 void test_multiline_and_internal_blank_lines() {
     std::string file = ai_chat_log::serializeTurn(
         "user", "t", "段落一\n\n段落二\n\n\n段落三");
@@ -100,6 +114,30 @@ void test_timestamp_formats() {
 // 旧名 ai_chat.log.txt → 新名 ai_chat.txt 的一次性迁移：历史必须原样搬过去，
 // 新名已存在时绝不覆盖（两个进程同时启动时后到者不能把已有历史盖掉），
 // 没有旧文件时不凭空造文件。
+void test_history_truncation_notice() {
+    CHECK_EQ(ai_chat_log::recentHistoryStart(0, 50), (size_t)0);
+    CHECK_EQ(ai_chat_log::recentHistoryStart(50, 50), (size_t)0);
+    CHECK_EQ(ai_chat_log::recentHistoryStart(51, 50), (size_t)1);
+    CHECK_EQ(ai_chat_log::recentHistoryStart(101, 100), (size_t)1);
+
+    const std::string base = "system prompt";
+    CHECK(ai_chat_log::withHistoryTruncationNotice(base, 0) == base);
+    const std::string marked = ai_chat_log::withHistoryTruncationNotice(base, 3);
+    CHECK(marked.find("system prompt") == 0);
+    CHECK(marked.find("3") != std::string::npos);
+    CHECK(marked.find("更早") != std::string::npos);
+    CHECK(marked.find("不可用") != std::string::npos);
+}
+
+void test_history_omission_accumulates() {
+    std::vector<ai_chat_log::Entry> entries(101);
+    const size_t loadSkip = ai_chat_log::recentHistoryStart(entries.size(), 100);
+    const size_t requestSkip = ai_chat_log::recentHistoryStart(entries.size() - loadSkip, 4);
+    CHECK_EQ(loadSkip, (size_t)1);
+    CHECK_EQ(requestSkip, (size_t)96);
+    CHECK_EQ(loadSkip + requestSkip, (size_t)97);
+}
+
 void test_legacy_name_migration() {
     namespace fs = std::filesystem;
     std::error_code ec;
@@ -147,10 +185,13 @@ void test_legacy_name_migration() {
 
 int main() {
     test_roundtrip();
+    test_role_marker_lines_inside_content_roundtrip();
     test_multiline_and_internal_blank_lines();
     test_bom_and_empty_file();
     test_tolerates_hand_edits();
     test_timestamp_formats();
+    test_history_truncation_notice();
+    test_history_omission_accumulates();
     test_legacy_name_migration();
 
     const int fails = test::failCount();

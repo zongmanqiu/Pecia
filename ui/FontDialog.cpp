@@ -161,7 +161,7 @@ FontDialog::FontDialog(const Theme *theme, int uiFontSize, const char *currentFo
 
     int pad = 16;
     {
-        Config cfg;
+        Config cfg(Config::ReadOnlyProbe{});
         pad = cfg.getDialogPad();
     }
 

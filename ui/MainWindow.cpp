@@ -154,18 +154,43 @@ public:
 // Construction
 // --------------------------------------------------------------------------
 
-MainWindow::MainWindow(int w, int h, const char *title)
+void MainWindow::reportConfigRecovery(const Config::LoadRecovery &recovery) {
+    if (!recovery.failed) return;
+    const auto replaceFirst = [](const std::string& text, const std::string& value) {
+        const size_t pos = text.find("%s");
+        if (pos == std::string::npos) return text;
+        return text.substr(0, pos) + value + text.substr(pos + 2);
+    };
+    std::string msg;
+    if (recovery.backupCreated) {
+        msg = replaceFirst(I18n::get("error.config_read_failed_backed_up"),
+                           recovery.backupPath.filename().u8string());
+    } else {
+        msg = I18n::get("error.config_read_failed_locked");
+    }
+    if (UiBridge *b = uiBridge())
+        b->message(I18n::get("error.title"), msg.c_str(), I18n::get("dlg.ok"));
+}
+
+MainWindow::MainWindow(int w, int h, const char *title,
+                       std::filesystem::path draftRoot,
+                       std::filesystem::path configDir,
+                       std::filesystem::path tempRoot,
+                       std::wstring aiChatLogPath)
     : Fl_Double_Window(w, h, title)
+    , m_draftStore(draftRoot.empty() ? pecia::DraftStore::systemRoot() : draftRoot)
     , m_menu(nullptr)
     , m_tabs(nullptr)
     , m_findBar(nullptr)
     , m_goToBar(nullptr)
     , m_status(nullptr)
-    , m_cfg(new Config())
+    , m_cfg(configDir.empty() ? new Config() : new Config(configDir))
     , m_titleBar(nullptr)
     , m_recentMenu(nullptr)
     , m_recentMenuSize(0)
     , m_cursorVisible(true) {
+    m_tempRootOverride = tempRoot.u8string();
+    m_aiChatLogPath = std::move(aiChatLogPath);
     // Remove the OS-provided title bar / border so we can draw our own
     // custom title bar (with a pin button for always-on-top). All edge
     // resizing is handled in handle().
@@ -199,6 +224,7 @@ MainWindow::MainWindow(int w, int h, const char *title)
     m_titleBar->setOnNewFile([this]() { newFile(); });
     m_titleBar->setOnCloseTab([this](int idx) { closeTab(idx); });
     m_titleBar->setOnSwitchToTab([this](int idx) { switchToTab(idx); });
+    m_titleBar->setOnTabContextMenu([this](int idx, int, int) { showTabContextMenu(idx); });
     m_titleBar->setOnTogglePin([this]() { setAlwaysOnTop(!alwaysOnTop()); });
     // Native path (ShowWindow), same as win.minimize: the frame comment at
     // MainWindow_frame.cpp documents iconize() as unreliable for border(0)
@@ -255,7 +281,7 @@ MainWindow::MainWindow(int w, int h, const char *title)
     m_autoRefreshMs = m_cfg->getPreviewAutoRefreshMs();
     syncAutoRefreshMenu();
     // 启动时清理上次崩溃/退出残留的预览目录（只删进程已不存在的）
-    cleanupDeadPreviewDirs();
+    cleanupDeadPreviewDirs(m_tempRootOverride);
     m_scrollSyncEnabled = m_cfg->getPreviewScrollSync();
 
     // Tools bar - sits between the menu bar and the editor area.
@@ -658,6 +684,7 @@ MainWindow::~MainWindow() {
     // remove_timeout, so they check this flag instead - and it must already
     // read false before any member below is torn down.
     m_alive->store(false);
+    if (m_exportCancel) m_exportCancel->store(true);
 
     unregisterHostOps();   // dispatch must never reach a dying window
     clearScriptUiHooks();  // same reason for the win:input/select hooks
@@ -688,6 +715,7 @@ MainWindow::~MainWindow() {
     // after the object is destroyed.
     Fl::remove_timeout(cursorBlinkCb, this);
     Fl::remove_timeout(autoSaveCb, this);
+    Fl::remove_timeout(draftSaveCb, this);
     Fl::remove_timeout(statusUpdateCb, this);
     Fl::remove_timeout(fixTaskbarCb, this);
     Fl::remove_timeout(s_applyLangDeferred, this);
@@ -784,11 +812,29 @@ MainWindow::~MainWindow() {
 void MainWindow::setFontSize(int size) {
     if (size < 6) size = 6;
     if (size > 48) size = 48;
+    std::vector<float> scrollRatios;
+    scrollRatios.reserve(m_tabsList.size());
+    for (const auto &t : m_tabsList)
+        scrollRatios.push_back(t.editor->verticalScrollRatio());
+    Tab *active = activeTab();
+    // 缩放锚点只在"编辑区↔预览滚动同步确实生效"时才有意义：此时两者位置
+    // 一致，沿用编辑区比例可保持同步。仅预览（编辑区隐藏、比例陈旧）或
+    // 同步关闭时，编辑区比例与预览无关，强行传入会把预览拽回陈旧位置；
+    // 传 -1 让 PreviewPanel 保留自身 scroll_y/可滚动范围（旧版语义）。
+    const bool useEditorAnchor = m_scrollSyncEnabled && !m_previewOnly &&
+                                 active && active->editor;
+    const float anchorRatio = useEditorAnchor
+        ? active->editor->verticalScrollRatio() : -1.0f;
+    const bool resumeScrollSync = m_scrollSyncArmed;
+    if (resumeScrollSync) stopScrollSync();
+
     m_editorFontSize = size;
-    for (auto &t : m_tabsList) {
+    for (size_t i = 0; i < m_tabsList.size(); ++i) {
+        auto &t = m_tabsList[i];
         t.editor->textsize(size);
         t.editor->linenumber_size(size);
         t.editor->syncStyleFont();
+        t.editor->setVerticalScrollRatio(scrollRatios[i]);
     }
     // Persist the zoom (Ctrl+/-/0, Ctrl+wheel) so the next launch reopens
     // at the same magnification. Stored in its own key (editor_zoom_size)
@@ -798,7 +844,8 @@ void MainWindow::setFontSize(int size) {
     m_cfg->setEditorZoomSize(size == m_baseFontSize ? 0 : size);
     // 预览与编辑区共用同一套缩放状态：预览比例 = 字号/基准字号。
     // setFontScale 内部会跳过未变化的调用，不会白白重排。
-    syncPreviewFontScale();
+    syncPreviewFontScale(anchorRatio);
+    if (resumeScrollSync) startScrollSync();
     // The line-number gutter width is measured from the current font, so
     // it must be recomputed whenever the zoom changes (plan.txt #10).
     updateLinenumberWidth();

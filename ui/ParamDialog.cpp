@@ -31,7 +31,7 @@ static const int kMaxW = 680;
 static int dialogPad() {
     static int pad = -1;
     if (pad < 0) {
-        Config cfg;
+        Config cfg(Config::ReadOnlyProbe{});
         pad = cfg.getDialogPad();
     }
     return pad;

@@ -5,8 +5,8 @@
 
 ---
 
-**⬇️ تنزيل 1.2.0: [Gitee](https://gitee.com/qiuzongman/pecia/releases/download/1.2.0/Pecia_x64_1.2.0.zip)**
- ｜ **[GitHub](https://github.com/zongmanqiu/Pecia/releases/download/1.2.0/Pecia_x64_1.2.0.zip)**
+**⬇️ تنزيل 1.3.0: [Gitee](https://gitee.com/qiuzongman/pecia/releases/download/1.3.0/Pecia_x64_1.3.0.zip)**
+ ｜ **[GitHub](https://github.com/zongmanqiu/Pecia/releases/download/1.3.0/Pecia_x64_1.3.0.zip)**
 
 > مستودع: [Gitee](https://gitee.com/qiuzongman/pecia) | [GitHub](https://github.com/zongmanqiu/Pecia)
 
@@ -50,7 +50,7 @@
 REM بعد تنزيل الكود المصدري، فقط انقر نقرة مزدوجة على هذا السكريبت.
 REM يعمل بالترتيب: 1 فحص سلسلة الأدوات ← 2 تنزيل 6 مكتبات خارجية ← 3 تطبيق الرقع ←
 REM 4 cargo fetch + ترجمة مكتبتين Rust FFI ← 5 ترجمة FLTK + CMake ترجمة حزمة Pecia ←
-REM تشغيل 36 اختباراً.
+REM الافتراضي: 33 فحصًا بلا نوافذ؛ PECIA_GUI_TESTS=1 يشغّل الـ37 (GUI + MCP حقيقي).
 REM يعتمد وقت البناء الأول على سرعة الإنترنت والجهاز؛ بعدها يُعاد استخدام الكاش، والترجمة التدريجية + الاختبارات تستغرق حوالي 1-2 دقيقة.
 build\full.bat
 ```

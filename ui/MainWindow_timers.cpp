@@ -10,8 +10,11 @@
 #include "editor/Editor.h"
 #include "core/Config.h"
 #include "core/I18n.h"
+#include "core/OpLog.h"
+#include <FL/Fl_Text_Buffer.H>
 #include "ui/Layout.h"
 #include <FL/Fl.H>
+#include <limits>
 #include <stdio.h>
 #include <windows.h>
 #include <psapi.h>
@@ -91,6 +94,101 @@ void MainWindow::cursorBlinkCb(void *data) {
         t->editor->damage(FL_DAMAGE_CHILD);
     }
     Fl::add_timeout(0.5, cursorBlinkCb, self);
+}
+
+void MainWindow::scheduleDraftSave()
+{
+    // 2 秒防抖 + 4 秒陈旧上限：每次按键都顺延防抖，连续输入时草稿会一直
+    // 停在旧版本——崩溃丢失窗口不受限。超过上限就只等 0.2 秒强制落一次。
+    const double now = static_cast<double>(GetTickCount64()) / 1000.0;
+    if (m_draftPendingSince <= 0.0) m_draftPendingSince = now;
+    Tab *tab = activeTab();
+    if (tab) tab->draftSavePending = true;
+    // 一旦进入强制收尾倒计时，就不因后续按键重排定时器：否则按住键的
+    // 键盘重复（~31ms/次）会让 0.2s 定时器永远到不了期，整段输入零落盘。
+    if (m_draftForceFlushPending) return;
+    const bool stale = (now - m_draftPendingSince > 4.0);
+    if (stale) m_draftForceFlushPending = true;
+    Fl::remove_timeout(draftSaveCb, this);
+    Fl::add_timeout(stale ? 0.2 : 2.0, draftSaveCb, this);
+}
+
+void MainWindow::draftSaveCb(void *data)
+{
+    try {
+        auto *self = static_cast<MainWindow *>(data);
+        if (self) self->saveUnnamedDrafts();
+    } catch (const std::exception &e) {
+        opLog("draft-save timer failed: %s", e.what());
+    } catch (...) {
+        opLog("draft-save timer failed: unknown exception");
+    }
+}
+
+void MainWindow::saveUnnamedDrafts()
+{
+    bool failed = false;
+    for (auto &tab : m_tabsList) {
+        Document *doc = tab.doc;
+        if (!tab.draftSavePending) continue;
+        tab.draftSavePending = false;
+        if (!doc || doc->filePath()[0] || !doc->isDirty()) continue;
+        Fl_Text_Buffer *buffer = doc->buffer();
+        if (!buffer) continue;
+        if (!tab.draftId.empty() && tab.draftContentRev == doc->contentRev()) continue;
+        if (buffer->length() > std::numeric_limits<int>::max()) {
+            failed = true;
+            continue;
+        }
+        if (tab.draftId.empty()) tab.draftId = pecia::DraftStore::newId();
+        pecia::DraftRecord record;
+        record.id = tab.draftId;
+        char *text = buffer->text();
+        if (!text) {
+            failed = true;
+            continue;
+        }
+        record.text.assign(text, static_cast<std::size_t>(buffer->length()));
+        free(text);
+        record.encoding = doc->encoding();
+        record.eol = doc->eol();
+        record.ownerPid = static_cast<std::uint64_t>(GetCurrentProcessId());
+        record.ownerCreatedTime = pecia::DraftStore::currentProcessCreationTime();
+        if (!m_draftStore.save(record)) {
+            failed = true;
+            tab.draftSavePending = true;   // 落盘失败：保留待存标记，下次编辑会重试
+        } else {
+            tab.draftContentRev = doc->contentRev();
+        }
+    }
+    m_draftPendingSince = 0.0;   // 本轮已尝试落盘，重新计时陈旧上限
+    m_draftForceFlushPending = false;  // 收尾定时器已消费，下一轮输入可重新排防抖
+    if (failed) {
+        m_scriptNotice.key = "status.draftfailed";
+        m_scriptNotice.arg = 0;
+        m_scriptNotice.hasArg = false;
+        updateStatusBar();
+    }
+}
+
+bool MainWindow::retireDraft(Tab &tab)
+{
+    if (tab.draftId.empty()) {
+        tab.draftSavePending = false;
+        return true;
+    }
+    if (m_draftStore.remove(tab.draftId)) {
+        tab.draftId.clear();
+        tab.draftContentRev = 0;
+        tab.draftSavePending = false;
+        updateStatusBar();
+        return true;
+    }
+    m_scriptNotice.key = "status.draftfailed";
+    m_scriptNotice.arg = 0;
+    m_scriptNotice.hasArg = false;
+    updateStatusBar();
+    return false;
 }
 
 // --------------------------------------------------------------------------

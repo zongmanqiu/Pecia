@@ -270,7 +270,7 @@ void MainWindow::clearScriptUiHooks()
 // gives it the right zone; the initial 200x200 is a placeholder until then.
 AIChatPane *MainWindow::ensureAiChatPane() {
     if (!m_aiChat) {
-        m_aiChat = new AIChatPane(m_cfg, &m_theme, 200, 200);
+        m_aiChat = new AIChatPane(m_cfg, &m_theme, 200, 200, m_aiChatLogPath);
         add(m_aiChat);
         m_aiChat->hide();
         // The elapsed counter belongs to the chat, but it is shown in the
@@ -295,11 +295,13 @@ void MainWindow::openAiChatZone() {
     m_aiChat->show();
     m_aiChat->redraw();
     m_aiChat->focusInput();
+    if (Fl_Menu_Item *item = menuItemByKey("menu.view.aichat")) item->set();
 }
 
 void MainWindow::closeAiZone() {
     m_aiChatDocked = false;
     if (m_aiChat) m_aiChat->hide();
+    if (Fl_Menu_Item *item = menuItemByKey("menu.view.aichat")) item->clear();
     layoutTabs();
 }
 

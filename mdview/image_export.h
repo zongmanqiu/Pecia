@@ -1,5 +1,11 @@
 #pragma once
+#include <atomic>
+#include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
 #include <string>
+#include <vector>
 
 // 远程图片取回回调：把 url 的原始字节写到 dest，成功返回 true。
 // 缺省实现 default_remote_fetch() 用 WinHTTP 同步 GET（不弹窗，内置 3 次重试
@@ -16,6 +22,23 @@ RemoteFetchFn default_remote_fetch();
 // 不一致，导出的目录里会出现"同一张图两个名字"，甚至互相覆盖。
 // 返回空串表示这个 URL 推不出可靠的文件名（调用方应保持原样，别猜）。
 std::string remote_image_file_name(const std::string& url);
+
+// Assigns stable, readable asset names for one document/render. Repeated URLs
+// reuse their first name; different URLs with the same basename get _2, _3...
+// The allocator is thread-safe and can be shared by preview and export.
+class RemoteImageNameAllocator {
+public:
+    std::string assign(const std::string& url);
+    void clear();
+    // Stable copy for an asynchronous export. The live allocator may be
+    // cleared by a later preview refresh; the export must keep the names that
+    // belonged to the HTML it started with.
+    std::shared_ptr<RemoteImageNameAllocator> fork() const;
+private:
+    mutable std::mutex m_mutex;
+    std::map<std::string, std::string> m_byUrl;
+    std::vector<std::string> m_taken;
+};
 
 // 双击预览里的图片 → 交给系统默认程序之前必须过这张白名单。
 // 只放行预览本身能解码的扩展名（png/jpg/jpeg/gif/svg/webp/bmp/ico/avif），
@@ -42,6 +65,7 @@ bool is_openable_image_name(const std::string& url_or_path);
 constexpr int kRemoteImageCacheTtlSeconds = 60 * 60;   // 1 hour
 
 std::string remote_image_cache_dir();
+void remote_image_cache_setRootForTests(const std::string& root);
 std::string remote_image_cache_file(const std::string& url);
 void ensure_remote_image_cache_dir();
 
@@ -58,15 +82,23 @@ bool commit_remote_image_cache(const std::string& url, const std::string& src,
 // 把 html 里的远程 <img src> 改写为 build_dir 内的本地相对文件。
 // fetch == nullptr：只复用 build_dir 里已有的文件，绝不触网 —— 用于渲染
 // 路径（预览必须快，容器正在后台下载那些图）。
-// fetch != nullptr：缺失的图当场下载后再改写 —— 用于"在浏览器打开"与导出，
-// 因为渲染后台线程写出 index.html 时远程图往往还在下载，那份 HTML 是"图还
-// 没到"的快照，而下载完成后的重绘不会重写 index.html。
+// fetch != nullptr：缺失的图当场下载后再改写；force_refresh=true 时每次重新
+// 下载并原子覆盖，失败则保留远程 URL，不复用旧图。导出走强制刷新，预览保持复用。
+// allocator：预览与导出传入同一个命名器，保证同 URL 同资产名；为空时使用本地临时命名器。
 // 未取到 / 无可靠文件名 → 原样保留远程 URL（不做恶化）。
-//
-// 产物目录里因此只有**一份**图：既供 litehtml 预览解码，也是浏览器/导出
-// 直接可用的资源。不再有独立的 temp\*.img 缓存副本。
 void localize_remote_images(std::string& html, const std::string& build_dir,
-                            RemoteFetchFn fetch = nullptr);
+                            RemoteFetchFn fetch = nullptr,
+                            bool force_refresh = false,
+                            const std::atomic<bool>* cancelled = nullptr,
+                            const std::shared_ptr<RemoteImageNameAllocator>& allocator = {});
+
+// Runs localization on a worker; completion receives the rewritten HTML and
+// whether cancellation won before the operation finished.
+void localize_remote_images_async(
+    std::string html, const std::string& build_dir, RemoteFetchFn fetch,
+    const std::shared_ptr<std::atomic<bool>>& cancelled,
+    std::function<void(std::string, bool)> done,
+    const std::shared_ptr<RemoteImageNameAllocator>& allocator = {});
 
 // 数一数 html 里还剩几个远程（http/https）<img src>。本地化之后这个数就是
 // "页面里仍然依赖网络、离线打开会缺图"的图片数量，导出后据此如实告知用户。

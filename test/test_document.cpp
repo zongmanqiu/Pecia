@@ -438,7 +438,11 @@ static void run_all() {
 
 int main() {
     run_all();
+    std::error_code ec;
+    fs::remove_all(g_scratch, ec);
+    if (ec) std::fprintf(stderr, "test_document scratch cleanup failed: %s\n", ec.message().c_str());
     int fails = test::failCount();
+    if (ec) ++fails;
     std::fprintf(stderr, "%d checks, %d failures\n",
                  test::checkCount(), fails);
     return fails ? 1 : 0;

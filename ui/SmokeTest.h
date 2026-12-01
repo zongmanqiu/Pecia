@@ -7,6 +7,14 @@
 // main target and the test target.
 #pragma once
 
+#include <deque>
+
 namespace ui {
 inline bool g_smokeMode = false;
+inline int g_smokeConfirmResult = -1;
+// Per-dialog answer queue: when non-empty, ConfirmDialog::run() pops the
+// front value (lets one scenario answer several prompts differently, e.g.
+// "Don't Save" on the first tab and "Cancel" on the second). Empty queue
+// falls back to g_smokeConfirmResult.
+inline std::deque<int> g_smokeConfirmSequence;
 }

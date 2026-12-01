@@ -75,6 +75,12 @@ public:
     // 当前显示的大纲标题文本（与 setOutline 的 labels 同序）——跳源码时
     // 要拿它跟目标行比对，防止行号过期跳错位置。
     const std::vector<std::string> &outlineLabels() const { return m_outlineLabels; }
+    std::string selectedHeadingKey() const {
+        if (m_selected < 0 || m_selected >= static_cast<int>(m_rows.size()) ||
+            !m_rows[m_selected].isHeading)
+            return {};
+        return m_rows[m_selected].key;
+    }
 
     // 大纲可见行的计算在 ui/OutlineRows.h（纯函数，可离线单测）；这里只
     // 负责把结果灌进 m_rows，并在"文档没有标题"时补一行合成提示。

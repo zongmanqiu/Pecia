@@ -5,8 +5,8 @@
 
 ---
 
-**⬇️ Unduh 1.2.0: [Gitee](https://gitee.com/qiuzongman/pecia/releases/download/1.2.0/Pecia_x64_1.2.0.zip)**
- ｜ **[GitHub](https://github.com/zongmanqiu/Pecia/releases/download/1.2.0/Pecia_x64_1.2.0.zip)**
+**⬇️ Unduh 1.3.0: [Gitee](https://gitee.com/qiuzongman/pecia/releases/download/1.3.0/Pecia_x64_1.3.0.zip)**
+ ｜ **[GitHub](https://github.com/zongmanqiu/Pecia/releases/download/1.3.0/Pecia_x64_1.3.0.zip)**
 
 > Repo: [Gitee](https://gitee.com/qiuzongman/pecia) | [GitHub](https://github.com/zongmanqiu/Pecia)
 
@@ -47,7 +47,7 @@
 FTER mengunduh source code, cukup klik dua kali script ini.
 REM Ini menjalankan secara berurutan: 1 pengecekan toolchain → 2 mengunduh 6 pustaka pihak ketiga → 3 menerapkan patch →
 REM 4 cargo fetch + mengkompilasi dua Rust FFI → 5 mengkompilasi FLTK + CMake Pecia tiga paket →
-REM menjalankan 36 unit test.
+REM default: 33 pemeriksaan tanpa jendela; PECIA_GUI_TESTS=1 menjalankan 37 pemeriksaan (GUI + MCP nyata).
 REM Waktu pertama bergantung pada kecepatan internet dan komputer; setelah itu menggunakan cache, kompilasi increment + test sekitar 1-2 menit.
 build\full.bat
 ```

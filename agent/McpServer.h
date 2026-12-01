@@ -12,7 +12,7 @@
 //     (SEP-1303); JSON-RPC errors are reserved for protocol shapes
 //     (-32700 parse, -32600 invalid request, -32601 method not found,
 //     -32602 unknown tool / bad params object, -32603 internal incl. the
-//     self-chosen dispatch-timeout code);
+//     self-chosen dispatch-timeout code, -32000 busy queue full);
 //   * an internal failure (the registry's "internal:" prefix: a dispatch
 //     timeout, a handler exception) is a -32603 JSON-RPC error and NOT an
 //     isError result: the queued packet may still land after the timeout,
@@ -23,11 +23,12 @@
 //     notification is EXECUTED (the tool really runs) and still not
 //     answered; a peer sending a RESPONSE is not answered either.
 //
-// Threading: runStdioLoop() executes on a detached worker thread created
-// by main(); every tool call is marshalled to the UI thread through
-// HostRegistry::dispatch. The thread is NEVER joined at exit: a blocking
-// ReadFile on stdin cannot be interrupted portably, and joining it would
-// hang process shutdown (contract copied from cxxmcp's transport notes).
+// Threading: runStdioLoop() executes on a detached reader thread created
+// by main(). It keeps reading while a dedicated dispatch worker marshals
+// tool calls to the UI thread through HostRegistry::dispatch; cancellation
+// notifications are consumed inline by the reader. The reader is NEVER
+// joined at exit because a blocking ReadFile on stdin cannot be interrupted
+// portably (contract copied from cxxmcp's transport notes).
 #pragma once
 
 #include <string>

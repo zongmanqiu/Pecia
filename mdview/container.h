@@ -17,6 +17,7 @@
 #include <vector>
 #include <functional>
 #include "litehtml.h"
+#include "image_export.h"
 #include "text_width_cache.h"
 #include "block_layout.h"
 #include "selection.h"
@@ -157,6 +158,10 @@ public:
     // 把整个文件夹复制过去。不再另设 temp\*.img 缓存（同一张图会存两份，
     // 且哈希名既不可读也打不开）。
     void set_asset_dir(const std::string& dir) { m_asset_dir = dir; }
+    // Export and preview share one URL->asset-name table, including its
+    // collision suffixes, under the allocator's own mutex.
+    const std::shared_ptr<RemoteImageNameAllocator>& remote_names() const
+    { return m_remoteNames; }
 
     // 双击图片时「打开哪一个文件」：
     //   · 本地图  → 文档目录 + src（已做 %XX 解码）的绝对路径；
@@ -165,7 +170,7 @@ public:
     //     浏览器打开（与链接点击同一个动作）。
     // 返回空串 = 不是可打开的图片（扩展名不在白名单），或本地文件不存在。
     // 上层据返回值是 http(s) 还是路径决定用浏览器还是系统默认程序。
-    std::string image_open_target(const std::string& src) const;
+    std::string image_open_target(const std::string& src);
 
     // Manual refresh only: ignore the persistent remote-image cache and the
     // per-run asset files, so the next layout downloads fresh bytes. The
@@ -194,6 +199,7 @@ public:
 private:
     struct RemoteDone;                       // 远程图片下载任务（cpp 内定义）
     struct RemoteFail;                       // 远程下载失败任务（cpp 内定义）
+    struct RemoteGenerationState;            // 每代图片请求的有效性与 pending
     static void remote_download_done_cb(void* data);  // 主线程回调（成功）
     static void remote_download_fail_cb(void* data);  // 主线程回调（失败 → 占位）
     std::shared_ptr<litehtml::document> m_doc;
@@ -203,6 +209,8 @@ private:
     std::string m_base_url;
     std::string m_asset_dir;
     bool m_force_remote_refresh = false;   // one render only (see setter)
+    std::shared_ptr<RemoteImageNameAllocator> m_remoteNames =
+        std::make_shared<RemoteImageNameAllocator>();
     std::map<std::string, Fl_Image*> m_images;
     // 按 路径@WxH 键的缩放缓存。存的是「按布局框尺寸」的副本（1.65 MB/张量级），
     // 是图片内存的大头，所以用真 LRU（按字节淘汰单条）而不是「满 N 条全清」——
@@ -237,7 +245,7 @@ private:
     link_cb_t m_link_cb;                 // 非锚点链接（http(s)/本地相对路径）
     remote_done_cb_t m_remote_done_cb;   // 远程图片下载完成（主线程）
     remote_settled_cb_t m_remote_settled_cb;   // 全部远程图结束（成功/失败）
-    int m_pendingRemoteDownloads = 0;          // 仅 UI 线程读写
+    std::shared_ptr<RemoteGenerationState> m_remoteState;
     std::map<std::string, ResolvedFont> m_font_map;   // CSS font-family 值 → 解析结果
     std::string m_base_font_name;                     // 预览基准字体名（编辑器字体）
     Fl_Font     m_base_face = -1;                     // 基准字体解析结果（-1=未安装）

@@ -93,7 +93,7 @@ void MainWindow::rebuildScriptBar() {
         ++mi;
     } else {
         for (const auto &name : cat.rootScripts) {
-            std::string disp = scriptManagerDisplayName(name);
+            std::string disp = scriptManagerDisplayNameIn(cat, name);
             menu[mi].text = _strdup(disp.c_str());
             menu[mi].callback(cbRunScript, _strdup(name.c_str()));
             applyScriptItemShortcut(&menu[mi], name.c_str());
@@ -110,7 +110,7 @@ void MainWindow::rebuildScriptBar() {
         ++mi;
         for (const auto &s : g.scripts) {
             std::string rel = g.name + "/" + s;
-            std::string disp = scriptManagerDisplayName(rel);
+            std::string disp = scriptManagerDisplayNameIn(cat, rel);
             menu[mi].text = _strdup(disp.c_str());
             menu[mi].callback(cbRunScript, _strdup(rel.c_str()));
             applyScriptItemShortcut(&menu[mi], rel.c_str());
@@ -122,7 +122,7 @@ void MainWindow::rebuildScriptBar() {
             ++mi;
             for (const auto &s : sg.scripts) {
                 std::string rel = g.name + "/" + sg.name + "/" + s;
-                std::string disp = scriptManagerDisplayName(rel);
+                std::string disp = scriptManagerDisplayNameIn(cat, rel);
                 menu[mi].text = _strdup(disp.c_str());
                 menu[mi].callback(cbRunScript, _strdup(rel.c_str()));
                 applyScriptItemShortcut(&menu[mi], rel.c_str());

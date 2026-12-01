@@ -5,12 +5,21 @@
 #include "core/HostOps.h"
 #include "core/OpLog.h"   // callback-boundary catch-all logs here (red line 6)
 
+#include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <fcntl.h>
 #include <functional>
 #include <io.h>
+#include <algorithm>
+#include <atomic>
+#include <list>
+#include <map>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -118,6 +127,7 @@ public:
                 line.append(buf_, pos_, nl - pos_);
                 pos_ = nl + 1;
                 compact();
+                stripInitialBom(line);
                 if (!line.empty() && line.back() == '\r') line.pop_back();
                 if (line.empty()) continue;   // skip blank lines
                 return Status::Line;
@@ -135,6 +145,7 @@ public:
             if (!refill()) {
                 // EOF: a last line without a newline is still a line.
                 if (line.empty()) return Status::Eof;
+                stripInitialBom(line);
                 if (line.back() == '\r') line.pop_back();
                 return Status::Line;
             }
@@ -146,6 +157,23 @@ private:
     std::string buf_;
     size_t pos_ = 0;
     bool eof_ = false;
+    bool firstLine_ = true;
+
+    // PowerShell 5.1's Process.StandardInput writes a UTF-8 BOM before the
+    // first frame; JSON-RPC over stdio has no transport envelope, so a client
+    // may legitimately prefix the first line with EF BB BF. Drop it once so
+    // the JSON parser sees the leading '{'. No valid request starts with this
+    // byte sequence, so this cannot mask a malformed frame.
+    void stripInitialBom(std::string &line)
+    {
+        if (!firstLine_) return;
+        firstLine_ = false;
+        if (line.size() >= 3 &&
+            (unsigned char)line[0] == 0xEF &&
+            (unsigned char)line[1] == 0xBB &&
+            (unsigned char)line[2] == 0xBF)
+            line.erase(0, 3);
+    }
 
     bool refill()
     {
@@ -292,6 +320,196 @@ std::string buildToolsList()
     return jsonEncode(out);
 }
 
+struct PendingCancel {
+    std::string id;
+    HostRegistry::TicketPtr ticket;
+};
+
+// 活跃请求登记带代次号：同一 id 的请求会先后复用同一键（客户端重发、
+// 队列拒绝重试），按 id 无条件删除会把"迟到的清理"误落在同 id 新请求
+// 的登记上 —— 新请求的取消通知从此落空。清理必须按代次匹配。
+struct ActiveRequest {
+    std::string id;
+    unsigned long long gen = 0;
+};
+
+std::list<PendingCancel> g_pendingCancels;
+std::list<std::string> g_earlyCancels;
+std::list<ActiveRequest> g_activeRequests;
+unsigned long long g_cancelRegGen = 0;
+std::mutex g_cancelMutex;
+
+bool containsId(const std::list<std::string> &ids, const std::string &id)
+{
+    return std::find(ids.begin(), ids.end(), id) != ids.end();
+}
+
+std::list<ActiveRequest>::iterator findActiveId(const std::string &id)
+{
+    return std::find_if(g_activeRequests.begin(), g_activeRequests.end(),
+        [&](const ActiveRequest &entry) { return entry.id == id; });
+}
+
+void eraseId(std::list<std::string> &ids, const std::string &id)
+{
+    ids.erase(std::remove(ids.begin(), ids.end(), id), ids.end());
+}
+
+void addEarlyCancel(const std::string &id)
+{
+    if (containsId(g_earlyCancels, id)) return;
+    g_earlyCancels.push_back(id);
+}
+
+// 登记请求到取消表，返回该登记的代次号。id 已有登记时不新建，返回现有
+// 代次号，*created 置 false —— 调用方不是登记的所有者，队列拒绝路径
+// 不得按这个代次号清理（那会删掉早先排队请求的登记）。
+unsigned long long beginRequestCancellation(const std::string &idJson, bool *created)
+{
+    if (created) *created = false;
+    if (idJson == "null") return 0;
+    HostRegistry::TicketPtr staleTicket;
+    unsigned long long gen = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_cancelMutex);
+        auto it = findActiveId(idJson);
+        if (it == g_activeRequests.end()) {
+            gen = ++g_cancelRegGen;
+            g_activeRequests.push_back({idJson, gen});
+            eraseId(g_earlyCancels, idJson);
+            auto pc = std::find_if(g_pendingCancels.begin(), g_pendingCancels.end(),
+                [&](const PendingCancel &entry) { return entry.id == idJson; });
+            if (pc != g_pendingCancels.end()) {
+                staleTicket = pc->ticket;
+                g_pendingCancels.erase(pc);
+            }
+            if (created) *created = true;
+        } else {
+            gen = it->gen;
+        }
+    }
+    if (staleTicket) {
+        const bool cancelled = HostRegistry::instance().cancel(staleTicket);
+        opLog("mcp: reused id %s: previous queued operation %s", idJson.c_str(),
+              cancelled ? "cancelled" : "already running or completed");
+    }
+    return gen;
+}
+
+// 按代次清理：只有当前登记仍是同一代次（还是这次请求自己的登记）才删除，
+// 并只在这种删除发生时连带丢弃早取消表 —— 同 id 新请求的登记和取消通知
+// 都不能被一次迟到的 finish 波及。
+void finishRequestCancellation(const std::string &idJson, unsigned long long gen)
+{
+    if (idJson == "null" || gen == 0) return;
+    std::lock_guard<std::mutex> lock(g_cancelMutex);
+    const auto it = findActiveId(idJson);
+    const bool removed = it != g_activeRequests.end() && it->gen == gen;
+    if (removed) g_activeRequests.erase(it);
+    if (removed) eraseId(g_earlyCancels, idJson);
+}
+
+std::string requestIdJsonFromLine(const std::string &line, bool *silent = nullptr)
+{
+    if (silent) *silent = false;
+    OpValue msg;
+    std::string err;
+    if (!jsonParse(line, msg, err) || !msg.isMap()) return "null";
+    if (!msg.find("method") && (msg.find("result") || msg.find("error"))) {
+        if (silent) *silent = true;
+        return "null";
+    }
+    if (!msg.find("id")) {
+        if (silent) *silent = true;
+        return "null";
+    }
+    if (idKindOf(msg) == IdKind::Valid) return idJsonOf(msg);
+    return "null";
+}
+
+bool consumeEarlyCancel(const std::string &idJson)
+{
+    if (idJson == "null") return false;
+    std::lock_guard<std::mutex> lock(g_cancelMutex);
+    auto it = std::find(g_earlyCancels.begin(), g_earlyCancels.end(), idJson);
+    if (it == g_earlyCancels.end()) return false;
+    g_earlyCancels.erase(it);
+    return true;
+}
+
+class RequestCancellationScope {
+public:
+    explicit RequestCancellationScope(std::string id) : id_(std::move(id)) {
+        gen_ = beginRequestCancellation(id_, nullptr);
+    }
+    ~RequestCancellationScope() { finishRequestCancellation(id_, gen_); }
+    bool takeCancellation() { return consumeEarlyCancel(id_); }
+private:
+    std::string id_;
+    unsigned long long gen_ = 0;
+};
+
+void rememberTimedOutTicket(const std::string &idJson, const HostRegistry::TicketPtr &ticket)
+{
+    if (idJson == "null" || !ticket) return;
+    bool cancelNow = false;
+    HostRegistry::TicketPtr evictedTicket;
+    {
+        std::lock_guard<std::mutex> lock(g_cancelMutex);
+        cancelNow = containsId(g_earlyCancels, idJson);
+        eraseId(g_earlyCancels, idJson);
+        if (!cancelNow) {
+            g_pendingCancels.erase(std::remove_if(g_pendingCancels.begin(), g_pendingCancels.end(),
+                [&](const PendingCancel &entry) { return entry.id == idJson; }), g_pendingCancels.end());
+            g_pendingCancels.push_back({idJson, ticket});
+            if (g_pendingCancels.size() > 64) {
+                evictedTicket = std::move(g_pendingCancels.front().ticket);
+                g_pendingCancels.pop_front();
+            }
+        }
+    }
+    if (cancelNow) {
+        const bool cancelled = HostRegistry::instance().cancel(ticket);
+        opLog("mcp: cancellation %s: %s", idJson.c_str(),
+              cancelled ? "queued operation cancelled"
+                        : "operation already running or completed; it may still be applied");
+    }
+    if (evictedTicket) {
+        const bool cancelled = HostRegistry::instance().cancel(evictedTicket);
+        opLog("mcp: cancelled oldest pending operation: %s",
+              cancelled ? "queued operation cancelled"
+                        : "operation already running or completed; it may still be applied");
+    }
+}
+
+void cancelTimedOutTicket(const OpValue *requestId)
+{
+    if (!requestId || (requestId->kind() != OpValue::Kind::Int &&
+                       requestId->kind() != OpValue::Kind::Str)) return;
+    OpValue id = OpValue::makeMap();
+    id.set("id", *requestId);
+    const std::string key = idJsonOf(id);
+    HostRegistry::TicketPtr ticket;
+    bool haveTicket = false;
+    {
+        std::lock_guard<std::mutex> lock(g_cancelMutex);
+        auto it = std::find_if(g_pendingCancels.begin(), g_pendingCancels.end(),
+            [&](const PendingCancel &entry) { return entry.id == key; });
+        if (it != g_pendingCancels.end()) {
+            ticket = it->ticket;
+            g_pendingCancels.erase(it);
+            haveTicket = true;
+        } else if (findActiveId(key) != g_activeRequests.end()) {
+            addEarlyCancel(key);
+        }
+    }
+    if (!haveTicket) return;
+    const bool cancelled = HostRegistry::instance().cancel(ticket);
+    opLog("mcp: cancellation %s: %s", key.c_str(),
+          cancelled ? "queued operation cancelled"
+                    : "operation already running or completed; it may still be applied");
+}
+
 // JSON-RPC-level call: args map already validated by caller of dispatch.
 std::string handleToolsCall(const OpValue &req, const std::string &idJson)
 {
@@ -328,9 +546,14 @@ std::string handleToolsCall(const OpValue &req, const std::string &idJson)
         }
     }
 
-    OpOutcome o = HostRegistry::instance().dispatch(tool, args);
+    if (consumeEarlyCancel(idJson)) return "";
+
+    HostRegistry::TicketPtr ticket;
+    OpOutcome o = HostRegistry::instance().dispatch(tool, args, &ticket);
 
     if (!o.ok && isInternalFailure(o.err)) {
+        if (o.err == "internal: ui thread timeout")
+            rememberTimedOutTicket(idJson, ticket);
         // An internal failure is NOT a tool-level failure: the dispatch
         // could not complete (UI thread timeout) or the handler blew up.
         // The registry cannot take back what already ran - a timed-out
@@ -397,6 +620,8 @@ std::string handleLine(const std::string &line, std::string *idOut = nullptr)
     }
     const std::string idJson = (idk == IdKind::Valid) ? idJsonOf(msg) : std::string("null");
     if (idOut) *idOut = idJson;
+    RequestCancellationScope requestCancellation(idJson);
+    if (requestCancellation.takeCancellation()) return "";
 
     // A frame WITHOUT an id is a NOTIFICATION: consumed, never answered.
     // Every method below honours that rule, so a notification can never be
@@ -448,10 +673,10 @@ std::string handleLine(const std::string &line, std::string *idOut = nullptr)
             "erroring run changes nothing; it returns {verdict,output,result,"
             "error,line,truncated,applied}. Runs are headless by default: win:* "
             "dialogs are captured into output instead of blocking, and a "
-            "runaway loop is cut off as a timeout error. Write and exec tools "
-            "fail with perm_denied while the "
-            "active document is read-only or preview-locked; never retry those "
-            "without changing the lock state. Tool failures come back as isError "
+            "runaway loop is cut off as a timeout error. Buffer-writing and exec "
+            "tools fail with perm_denied while the active document is preview-locked; "
+            "doc.save remains available unless the document is read-only. Never retry "
+            "perm_denied without changing the lock state. Tool failures come back as isError "
             "results - fix the arguments and call again; nothing was applied on "
             "isError. A JSON-RPC error (-32603) means the host itself failed: "
             "the operation may still be applied later, so read the document "
@@ -460,11 +685,16 @@ std::string handleLine(const std::string &line, std::string *idOut = nullptr)
     }
 
     if (method == "ping") return notif ? "" : resultObj(idJson, "{}");
-    // These names are notification-only: silence applies to the notification
-    // form. With an id they are requests with no handler and must get the
-    // normal -32601 error instead of being silently swallowed.
-    if (method == "notifications/initialized" || method == "notifications/cancelled") {
+    if (method == "notifications/initialized") {
         if (notif) return "";
+        return errorObj(idJson, -32601, "method not found: " + method);
+    }
+    if (method == "notifications/cancelled") {
+        if (notif) {
+            const OpValue *params = msg.find("params");
+            cancelTimedOutTicket(params ? params->find("requestId") : nullptr);
+            return "";
+        }
         return errorObj(idJson, -32601, "method not found: " + method);
     }
     if (method == "tools/list") return notif ? "" : resultObj(idJson, buildToolsList());
@@ -484,6 +714,166 @@ std::string handleLine(const std::string &line, std::string *idOut = nullptr)
     if (notif) return "";   // unknown notifications are silently consumed
     return errorObj(idJson, -32601, "method not found: " + method);
 }
+
+bool isCancellationNotification(const std::string &line)
+{
+    OpValue msg;
+    std::string err;
+    if (!jsonParse(line, msg, err) || !msg.isMap() || msg.find("id")) return false;
+    const OpValue *method = msg.find("method");
+    return method && method->kind() == OpValue::Kind::Str &&
+           method->getString() == "notifications/cancelled";
+}
+
+class StdioDispatcher {
+public:
+    using Sink = std::function<void(const std::string &)>;
+
+    explicit StdioDispatcher(Sink sink)
+        : sink_(sink ? std::move(sink) : Sink(writeFrame))
+        , worker_([this] { run(); }) {}
+
+    ~StdioDispatcher()
+    {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            stop_ = true;
+        }
+        cv_.notify_all();
+        if (worker_.joinable()) worker_.join();
+    }
+
+    void submit(std::string line, bool oversized = false)
+    {
+        if (!oversized && isCancellationNotification(line)) {
+            try {
+                handleLine(line);
+            } catch (const std::exception &e) {
+                opLog("mcp: cancellation dropped: %s", e.what());
+            } catch (...) {
+                opLog("mcp: cancellation dropped: unknown exception");
+            }
+            return;
+        }
+        std::string idJson = "null";
+        bool silent = false;
+        unsigned long long regGen = 0;
+        bool created = false;
+        if (!oversized) idJson = requestIdJsonFromLine(line, &silent);
+        if (!oversized) regGen = beginRequestCancellation(idJson, &created);
+        bool rejected = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (jobs_.size() >= kMaxQueuedJobs) {
+                rejected = true;
+            } else {
+                jobs_.push_back({std::move(line), oversized,
+                                 created ? idJson : std::string(),
+                                 created ? regGen : 0});
+            }
+        }
+        if (rejected) {
+            if (created) finishRequestCancellation(idJson, regGen);
+            if (silent) return;
+            std::string frame = errorObj(idJson, -32000, "server busy: request queue is full");
+            try {
+                emit(frame);
+            } catch (...) {
+                opLog("mcp: queue rejection write failed");
+            }
+            return;
+        }
+        cv_.notify_one();
+    }
+
+    void wait()
+    {
+        std::unique_lock<std::mutex> lock(mutex_);
+        idleCv_.wait(lock, [&] { return jobs_.empty() && !busy_; });
+    }
+
+private:
+    static constexpr std::size_t kMaxQueuedJobs = 256;
+
+    struct Job {
+        std::string line;
+        bool oversized = false;
+        // submit 时创建的取消登记（gen != 0 表示本 job 拥有它）。worker 的
+        // 异常兜底只允许清理自己创建的登记：按代次匹配，迟到的兜底清理
+        // 落不到同 id 新请求的登记上。
+        std::string regId;
+        unsigned long long regGen = 0;
+    };
+
+    void emit(const std::string &frame)
+    {
+        if (frame.empty()) return;
+        std::string wire = frame;
+        wire += '\n';
+        std::lock_guard<std::mutex> lock(sinkMutex_);
+        sink_(wire);
+    }
+
+    void run()
+    {
+        for (;;) {
+            Job job;
+            std::string idJson = "null";
+            try {
+                {
+                    std::unique_lock<std::mutex> lock(mutex_);
+                    cv_.wait(lock, [&] { return stop_ || !jobs_.empty(); });
+                    if (jobs_.empty() && stop_) break;
+                    job = std::move(jobs_.front());
+                    jobs_.pop_front();
+                    busy_ = true;
+                }
+
+                std::string frame;
+                if (job.oversized) {
+                    frame = errorObj("null", -32700,
+                                     "parse error: request line exceeds the 1 MiB limit");
+                } else {
+                    idJson = requestIdJsonFromLine(job.line);
+                    frame = handleLine(job.line, &idJson);
+                }
+                emit(frame);
+            } catch (const std::exception &e) {
+                opLog("mcp: request dropped: %s", e.what());
+                finishRequestCancellation(job.regId, job.regGen);
+                try {
+                    emit(errorObj(idJson, -32603, "internal error"));
+                } catch (...) {
+                    opLog("mcp: error response write failed");
+                }
+            } catch (...) {
+                opLog("mcp: request dropped: unknown exception");
+                finishRequestCancellation(job.regId, job.regGen);
+                try {
+                    emit(errorObj(idJson, -32603, "internal error"));
+                } catch (...) {
+                    opLog("mcp: error response write failed");
+                }
+            }
+
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                busy_ = false;
+                if (jobs_.empty()) idleCv_.notify_all();
+            }
+        }
+    }
+
+    Sink sink_;
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    std::condition_variable idleCv_;
+    std::mutex sinkMutex_;
+    std::deque<Job> jobs_;
+    bool busy_ = false;
+    bool stop_ = false;
+    std::thread worker_;
+};
 
 // ---------------------------------------------------------------------------
 // selftest fixtures (must mirror, not re-implement, production paths)
@@ -727,6 +1117,549 @@ int runFixtureRound()
         }
     }
 
+    // A timed-out call keeps its cancellation ticket. A later notification
+    // must suppress a packet that is still queued on the UI executor.
+    {
+        int calls = 0;
+        reg.add({"deferred_cancel", "queued cancellation fixture", {}, OpPerm::Read,
+                 [&calls](const std::map<std::string, OpValue> &) -> OpOutcome {
+            ++calls;
+            return OpOutcome::success(OpValue::makeBool(true));
+        }});
+        std::vector<std::pair<void (*)(void *), void *>> queued;
+        reg.setUiWaitSeconds(0.01);
+        reg.setUiExecutor([&queued](void (*fn)(void *), void *arg) {
+            queued.push_back(std::make_pair(fn, arg));
+        });
+
+        const std::string numeric = handleLine(
+            R"({"jsonrpc":"2.0","id":77,"method":"tools/call","params":{"name":"deferred_cancel","arguments":{}}})");
+        const std::string textual = handleLine(
+            R"({"jsonrpc":"2.0","id":"late-string","method":"tools/call","params":{"name":"deferred_cancel","arguments":{}}})");
+        if (numeric.find("\"code\":-32603") == std::string::npos ||
+            textual.find("\"code\":-32603") == std::string::npos) {
+            ++fails; std::fprintf(stderr, "FAIL cancellation fixture did not time out\n");
+        }
+        if (!handleLine(R"({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":77}})").empty() ||
+            !handleLine(R"({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"late-string"}})").empty()) {
+            ++fails; std::fprintf(stderr, "FAIL cancellation notification was answered\n");
+        }
+        for (auto &p : queued) p.first(p.second);
+        if (calls != 0) {
+            ++fails; std::fprintf(stderr, "FAIL cancelled MCP packet executed %d times\n", calls);
+        }
+        reg.setUiExecutor(nullptr);
+        reg.setUiWaitSeconds(30.0);
+    }
+
+    // A request cancelled while it is still in the stdio queue must never
+    // start later merely because the UI became free before its turn.
+    {
+        int calls = 0;
+        reg.add({"queued_cancel", "queued cancellation fixture", {}, OpPerm::Read,
+                 [&calls](const std::map<std::string, OpValue> &) -> OpOutcome {
+            ++calls;
+            return OpOutcome::success(OpValue::makeBool(true));
+        }});
+        std::atomic<bool> started(false);
+        std::atomic<bool> release(false);
+        std::mutex blockMutex;
+        std::condition_variable blockCv;
+        reg.add({"queued_cancel_block", "block the stdio worker", {}, OpPerm::Read,
+                 [&](const std::map<std::string, OpValue> &) -> OpOutcome {
+            started.store(true);
+            blockCv.notify_all();
+            std::unique_lock<std::mutex> lock(blockMutex);
+            blockCv.wait_for(lock, std::chrono::seconds(5), [&] { return release.load(); });
+            return OpOutcome::success(OpValue::makeBool(true));
+        }});
+        std::mutex framesMutex;
+        std::vector<std::string> frames;
+        StdioDispatcher dispatcher([&](const std::string &frame) {
+            std::lock_guard<std::mutex> lock(framesMutex);
+            frames.push_back(frame);
+        });
+        dispatcher.submit(
+            R"({"jsonrpc":"2.0","id":87,"method":"tools/call","params":{"name":"queued_cancel_block","arguments":{}}})");
+        {
+            std::unique_lock<std::mutex> lock(blockMutex);
+            if (!blockCv.wait_for(lock, std::chrono::seconds(2), [&] { return started.load(); })) {
+                ++fails; std::fprintf(stderr, "FAIL queued-cancel fixture did not block\n");
+            }
+        }
+        for (int i = 0; i < 100; ++i) {
+            dispatcher.submit("{\"jsonrpc\":\"2.0\",\"id\":" + std::to_string(1000 + i) +
+                              ",\"method\":\"tools/call\",\"params\":{\"name\":\"queued_cancel\",\"arguments\":{}}}");
+        }
+        for (int i = 0; i < 100; ++i) {
+            dispatcher.submit(
+                "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":" +
+                std::to_string(1000 + i) + "}}");
+        }
+        release.store(true);
+        blockCv.notify_all();
+        dispatcher.wait();
+        std::size_t frameCount = 0;
+        {
+            std::lock_guard<std::mutex> lock(framesMutex);
+            frameCount = frames.size();
+        }
+        if (calls != 0) {
+            ++fails; std::fprintf(stderr, "FAIL stdio-queued cancelled requests executed %d times\n", calls);
+        }
+        if (frameCount != 1) {
+            ++fails; std::fprintf(stderr, "FAIL stdio-queued cancelled requests produced %zu frames\n", frameCount);
+        }
+    }
+
+    // Cancellation can arrive while the dispatching thread is still waiting
+    // for the UI timeout. Remember the id early; once the ticket appears it
+    // must be cancelled before the queued packet is allowed to run.
+    {
+        int calls = 0;
+        reg.add({"early_cancel", "early cancellation fixture", {}, OpPerm::Read,
+                 [&calls](const std::map<std::string, OpValue> &) -> OpOutcome {
+            ++calls;
+            return OpOutcome::success(OpValue::makeBool(true));
+        }});
+        std::vector<std::pair<void (*)(void *), void *>> queued;
+        std::atomic<bool> dispatchEntered(false);
+        reg.setUiWaitSeconds(0.2);
+        reg.setUiExecutor([&](void (*fn)(void *), void *arg) {
+            queued.push_back(std::make_pair(fn, arg));
+            dispatchEntered.store(true);
+        });
+
+        OpValue requestId = OpValue::makeMap();
+        requestId.set("id", OpValue::makeInt(88));
+        std::string timedOut;
+        std::thread dispatchThread([&] {
+            timedOut = handleLine(
+                R"({"jsonrpc":"2.0","id":88,"method":"tools/call","params":{"name":"early_cancel","arguments":{}}})");
+        });
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (!dispatchEntered.load() && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        if (!dispatchEntered.load()) {
+            ++fails; std::fprintf(stderr, "FAIL early cancellation fixture did not reach dispatch\n");
+        }
+        cancelTimedOutTicket(requestId.find("id"));
+        dispatchThread.join();
+        if (timedOut.find("\"code\":-32603") == std::string::npos) {
+            ++fails; std::fprintf(stderr, "FAIL early cancellation fixture did not time out\n");
+        }
+        for (auto &p : queued) p.first(p.second);
+        if (calls != 0) {
+            ++fails; std::fprintf(stderr, "FAIL early-cancelled MCP packet executed %d times\n", calls);
+        }
+        reg.setUiExecutor(nullptr);
+        reg.setUiWaitSeconds(30.0);
+    }
+
+    // A cancellation for an already answered id must not poison a later
+    // request that reuses the id.
+    {
+        int calls = 0;
+        reg.add({"reused_id_cancel", "reused cancellation id fixture", {}, OpPerm::Read,
+                 [&calls](const std::map<std::string, OpValue> &) -> OpOutcome {
+            ++calls;
+            return OpOutcome::success(OpValue::makeBool(true));
+        }});
+        const std::string answered = handleLine(
+            R"({"jsonrpc":"2.0","id":90,"method":"ping"})");
+        if (answered.find("\"id\":90") == std::string::npos) {
+            ++fails; std::fprintf(stderr, "FAIL reused-id fixture did not answer first request\n");
+        }
+        handleLine(
+            R"({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":90}})");
+
+        std::vector<std::pair<void (*)(void *), void *>> queued;
+        reg.setUiWaitSeconds(0.01);
+        reg.setUiExecutor([&queued](void (*fn)(void *), void *arg) {
+            queued.push_back(std::make_pair(fn, arg));
+        });
+        const std::string timedOut = handleLine(
+            R"({"jsonrpc":"2.0","id":90,"method":"tools/call","params":{"name":"reused_id_cancel","arguments":{}}})");
+        if (timedOut.find("\"code\":-32603") == std::string::npos) {
+            ++fails; std::fprintf(stderr, "FAIL reused-id fixture did not time out\n");
+        }
+        for (auto &p : queued) p.first(p.second);
+        if (calls != 1) {
+            ++fails; std::fprintf(stderr, "FAIL stale cancellation suppressed reused MCP id: calls=%d\n", calls);
+        }
+        OpValue requestId = OpValue::makeMap();
+        requestId.set("id", OpValue::makeInt(90));
+        cancelTimedOutTicket(requestId.find("id"));
+        reg.setUiExecutor(nullptr);
+        reg.setUiWaitSeconds(30.0);
+    }
+
+    // Reusing an id while its previous timed-out packet is still queued must
+    // retire the old ticket before the new request can receive cancellation.
+    {
+        int calls = 0;
+        reg.add({"reused_pending_cancel", "reused pending cancellation fixture", {}, OpPerm::Read,
+                 [&calls](const std::map<std::string, OpValue> &) -> OpOutcome {
+            ++calls;
+            return OpOutcome::success(OpValue::makeBool(true));
+        }});
+        std::mutex queueMutex;
+        std::condition_variable queueCv;
+        std::vector<std::pair<void (*)(void *), void *>> queued;
+        reg.setUiWaitSeconds(0.5);
+        reg.setUiExecutor([&](void (*fn)(void *), void *arg) {
+            {
+                std::lock_guard<std::mutex> lock(queueMutex);
+                queued.push_back(std::make_pair(fn, arg));
+            }
+            queueCv.notify_all();
+        });
+        StdioDispatcher dispatcher([](const std::string &) {});
+        dispatcher.submit(
+            R"({"jsonrpc":"2.0","id":91,"method":"tools/call","params":{"name":"reused_pending_cancel","arguments":{}}})");
+        dispatcher.wait();
+        {
+            std::lock_guard<std::mutex> lock(queueMutex);
+            if (queued.size() != 1) {
+                ++fails; std::fprintf(stderr, "FAIL reused-pending fixture first queue=%zu\n", queued.size());
+            }
+        }
+        dispatcher.submit(
+            R"({"jsonrpc":"2.0","id":91,"method":"tools/call","params":{"name":"reused_pending_cancel","arguments":{}}})");
+        {
+            std::unique_lock<std::mutex> lock(queueMutex);
+            if (!queueCv.wait_for(lock, std::chrono::seconds(2), [&] { return queued.size() == 2; })) {
+                ++fails; std::fprintf(stderr, "FAIL reused-pending fixture second packet was not queued\n");
+            }
+        }
+        dispatcher.submit(
+            R"({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":91}})");
+        dispatcher.wait();
+        for (auto &p : queued) p.first(p.second);
+        if (calls != 0) {
+            ++fails; std::fprintf(stderr, "FAIL reused-id cancellation hit stale ticket: calls=%d\n", calls);
+        }
+        dispatcher.submit(
+            R"({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":91}})");
+        dispatcher.wait();
+        reg.setUiExecutor(nullptr);
+        reg.setUiWaitSeconds(30.0);
+    }
+
+    // Bounded cancellation tables must retire the oldest ticket, not the
+    // lexicographically smallest id, so eviction cannot lose cancellation.
+    {
+        {
+            std::lock_guard<std::mutex> lock(g_cancelMutex);
+            g_pendingCancels.clear();
+            g_earlyCancels.clear();
+            g_activeRequests.clear();
+        }
+        int calls = 0;
+        reg.add({"fifo_cancel", "FIFO cancellation fixture", {}, OpPerm::Read,
+                 [&calls](const std::map<std::string, OpValue> &) -> OpOutcome {
+            ++calls;
+            return OpOutcome::success(OpValue::makeBool(true));
+        }});
+        std::vector<std::pair<void (*)(void *), void *>> queued;
+        reg.setUiWaitSeconds(0.001);
+        reg.setUiExecutor([&queued](void (*fn)(void *), void *arg) {
+            queued.push_back(std::make_pair(fn, arg));
+        });
+        std::vector<std::string> ids{"m", "a"};
+        for (int i = 0; i < 63; ++i) {
+            char id[16];
+            snprintf(id, sizeof(id), "z%02d", i);
+            ids.emplace_back(id);
+        }
+        for (const std::string &id : ids) {
+            const std::string line = "{\"jsonrpc\":\"2.0\",\"id\":\"" + id +
+                "\",\"method\":\"tools/call\",\"params\":{\"name\":\"fifo_cancel\",\"arguments\":{}}}";
+            if (handleLine(line).find("\"code\":-32603") == std::string::npos) {
+                ++fails; std::fprintf(stderr, "FAIL FIFO fixture did not time out: %s\n", id.c_str());
+            }
+        }
+        OpValue requestId = OpValue::makeMap();
+        requestId.set("id", OpValue::makeStr("m"));
+        cancelTimedOutTicket(requestId.find("id"));
+        for (auto &p : queued) p.first(p.second);
+        if (calls != 64) {
+            ++fails; std::fprintf(stderr, "FAIL cancellation table did not retire oldest ticket: calls=%d\n", calls);
+        }
+        for (const std::string &id : ids) {
+            requestId.set("id", OpValue::makeStr(id));
+            cancelTimedOutTicket(requestId.find("id"));
+        }
+        reg.setUiExecutor(nullptr);
+        reg.setUiWaitSeconds(30.0);
+    }
+
+    // The transport reader must keep consuming cancellation notifications
+    // while a previous tool call occupies the dispatch worker.
+    {
+        std::mutex blockMutex;
+        std::condition_variable blockCv;
+        bool started = false;
+        bool release = false;
+        reg.add({"blocking_mcp", "blocking transport fixture", {}, OpPerm::Read,
+                 [&](const std::map<std::string, OpValue> &) -> OpOutcome {
+            {
+                std::lock_guard<std::mutex> lock(blockMutex);
+                started = true;
+            }
+            blockCv.notify_all();
+            {
+                std::unique_lock<std::mutex> lock(blockMutex);
+                blockCv.wait_for(lock, std::chrono::seconds(5), [&] { return release; });
+            }
+            return OpOutcome::success(OpValue::makeBool(true));
+        }});
+
+        std::mutex framesMutex;
+        std::vector<std::string> frames;
+        StdioDispatcher dispatcher([&](const std::string &frame) {
+            std::lock_guard<std::mutex> lock(framesMutex);
+            frames.push_back(frame);
+        });
+        dispatcher.submit(
+            R"({"jsonrpc":"2.0","id":89,"method":"tools/call","params":{"name":"blocking_mcp","arguments":{}}})");
+        {
+            std::unique_lock<std::mutex> lock(blockMutex);
+            if (!blockCv.wait_for(lock, std::chrono::seconds(2), [&] { return started; })) {
+                ++fails; std::fprintf(stderr, "FAIL blocking MCP fixture did not start\n");
+            }
+        }
+        const auto cancelStart = std::chrono::steady_clock::now();
+        dispatcher.submit(
+            R"({"jsonrpc":"2.0","method":"notifications\/cancelled","params":{"requestId":89}})");
+        const auto cancelMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - cancelStart).count();
+        bool sawEarlyCancel = false;
+        {
+            std::lock_guard<std::mutex> lock(g_cancelMutex);
+            sawEarlyCancel = containsId(g_earlyCancels, "89");
+        }
+        {
+            std::lock_guard<std::mutex> lock(blockMutex);
+            release = true;
+        }
+        blockCv.notify_all();
+        dispatcher.wait();
+        if (cancelMs >= 250) {
+            ++fails; std::fprintf(stderr, "FAIL cancellation blocked for %lld ms\n", (long long)cancelMs);
+        }
+        if (!sawEarlyCancel) {
+            ++fails; std::fprintf(stderr, "FAIL cancellation was not consumed during blocking call\n");
+        }
+        if (frames.size() != 1) {
+            ++fails; std::fprintf(stderr, "FAIL blocking MCP fixture frames=%zu\n", frames.size());
+        }
+        if (!frames.empty() && frames[0].find("\"id\":89") == std::string::npos) {
+            ++fails; std::fprintf(stderr, "FAIL blocking MCP fixture lost response id\n");
+        }
+        {
+            std::lock_guard<std::mutex> lock(g_cancelMutex);
+            eraseId(g_earlyCancels, "89");
+        }
+    }
+
+    // A blocked worker must not turn the reader into an unbounded queue.
+    {
+        std::mutex blockMutex;
+        std::condition_variable blockCv;
+        bool started = false;
+        bool release = false;
+        reg.add({"queue_block", "bounded queue fixture", {}, OpPerm::Read,
+                 [&](const std::map<std::string, OpValue> &) -> OpOutcome {
+            {
+                std::lock_guard<std::mutex> lock(blockMutex);
+                started = true;
+            }
+            blockCv.notify_all();
+            {
+                std::unique_lock<std::mutex> lock(blockMutex);
+                blockCv.wait_for(lock, std::chrono::seconds(5), [&] { return release; });
+            }
+            return OpOutcome::success(OpValue::makeBool(true));
+        }});
+        std::mutex framesMutex;
+        std::vector<std::string> frames;
+        StdioDispatcher dispatcher([&](const std::string &frame) {
+            std::lock_guard<std::mutex> lock(framesMutex);
+            frames.push_back(frame);
+        });
+        dispatcher.submit(
+            R"({"jsonrpc":"2.0","id":92,"method":"tools/call","params":{"name":"queue_block","arguments":{}}})");
+        {
+            std::unique_lock<std::mutex> lock(blockMutex);
+            if (!blockCv.wait_for(lock, std::chrono::seconds(2), [&] { return started; })) {
+                ++fails; std::fprintf(stderr, "FAIL bounded-queue fixture did not block\n");
+            }
+        }
+        for (int i = 0; i < 300; ++i) {
+            dispatcher.submit("{\"jsonrpc\":\"2.0\",\"id\":" + std::to_string(1000 + i) +
+                              ",\"method\":\"ping\"}");
+        }
+        for (int i = 0; i < 20; ++i)
+            dispatcher.submit(R"({"jsonrpc":"2.0","method":"notifications/initialized"})");
+        dispatcher.submit(R"({"jsonrpc":"2.0","id":555,"result":{}})");
+        {
+            std::lock_guard<std::mutex> lock(blockMutex);
+            release = true;
+        }
+        blockCv.notify_all();
+        dispatcher.wait();
+        int busyFrames = 0;
+        {
+            std::lock_guard<std::mutex> lock(framesMutex);
+            for (const std::string &frame : frames)
+                if (frame.find("\"code\":-32000") != std::string::npos) ++busyFrames;
+            if (frames.size() != 301) {
+                ++fails; std::fprintf(stderr, "FAIL bounded-queue fixture frames=%zu\n", frames.size());
+            }
+        }
+        if (busyFrames != 44) {
+            ++fails; std::fprintf(stderr, "FAIL bounded-queue fixture busy=%d\n", busyFrames);
+        }
+    }
+
+    // A rejected duplicate id must not deregister the queued original.
+    {
+        int calls = 0;
+        std::mutex blockMutex;
+        std::condition_variable blockCv;
+        bool started = false;
+        bool release = false;
+        reg.add({"queue_full_dup_block", "duplicate-id queue fixture", {}, OpPerm::Read,
+                 [&](const std::map<std::string, OpValue> &) -> OpOutcome {
+            {
+                std::lock_guard<std::mutex> lock(blockMutex);
+                started = true;
+            }
+            blockCv.notify_all();
+            {
+                std::unique_lock<std::mutex> lock(blockMutex);
+                blockCv.wait_for(lock, std::chrono::seconds(5), [&] { return release; });
+            }
+            return OpOutcome::success(OpValue::makeBool(true));
+        }});
+        reg.add({"queue_full_dup_run", "queued original fixture", {}, OpPerm::Read,
+                 [&calls](const std::map<std::string, OpValue> &) -> OpOutcome {
+            ++calls;
+            return OpOutcome::success(OpValue::makeBool(true));
+        }});
+        std::mutex framesMutex;
+        std::vector<std::string> frames;
+        StdioDispatcher dispatcher([&](const std::string &frame) {
+            std::lock_guard<std::mutex> lock(framesMutex);
+            frames.push_back(frame);
+        });
+        dispatcher.submit(
+            R"({"jsonrpc":"2.0","id":2000,"method":"tools/call","params":{"name":"queue_full_dup_block","arguments":{}}})");
+        {
+            std::unique_lock<std::mutex> lock(blockMutex);
+            if (!blockCv.wait_for(lock, std::chrono::seconds(2), [&] { return started; })) {
+                ++fails; std::fprintf(stderr, "FAIL duplicate-id fixture did not block\n");
+            }
+        }
+        dispatcher.submit(
+            R"({"jsonrpc":"2.0","id":2001,"method":"tools/call","params":{"name":"queue_full_dup_run","arguments":{}}})");
+        for (int i = 0; i < 255; ++i) {
+            dispatcher.submit("{\"jsonrpc\":\"2.0\",\"id\":" + std::to_string(3000 + i) +
+                              ",\"method\":\"ping\"}");
+        }
+        dispatcher.submit(
+            R"({"jsonrpc":"2.0","id":2001,"method":"tools/call","params":{"name":"queue_full_dup_run","arguments":{}}})");
+        bool stillActive = false;
+        {
+            std::lock_guard<std::mutex> lock(g_cancelMutex);
+            stillActive = findActiveId("2001") != g_activeRequests.end();
+        }
+        dispatcher.submit(R"({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":2001}})");
+        bool sawEarlyCancel = false;
+        {
+            std::lock_guard<std::mutex> lock(g_cancelMutex);
+            sawEarlyCancel = containsId(g_earlyCancels, "2001");
+        }
+        {
+            std::lock_guard<std::mutex> lock(blockMutex);
+            release = true;
+        }
+        blockCv.notify_all();
+        dispatcher.wait();
+        int busyFrames = 0;
+        std::size_t frameCount = 0;
+        {
+            std::lock_guard<std::mutex> lock(framesMutex);
+            frameCount = frames.size();
+            for (const std::string &frame : frames)
+                if (frame.find("\"code\":-32000") != std::string::npos) ++busyFrames;
+        }
+        if (!stillActive) {
+            ++fails; std::fprintf(stderr, "FAIL duplicate-id rejection cleared the queued original\n");
+        }
+        if (!sawEarlyCancel) {
+            ++fails; std::fprintf(stderr, "FAIL duplicate-id cancellation was swallowed\n");
+        }
+        if (busyFrames != 1) {
+            ++fails; std::fprintf(stderr, "FAIL duplicate-id fixture busy=%d\n", busyFrames);
+        }
+        if (calls != 0) {
+            ++fails; std::fprintf(stderr, "FAIL duplicate-id fixture executed cancelled original: calls=%d\n", calls);
+        }
+        if (frameCount != 257) {
+            ++fails; std::fprintf(stderr, "FAIL duplicate-id fixture frames=%zu\n", frameCount);
+        }
+    }
+
+    // Generation-matched cancellation cleanup: the same id can be reused by
+    // later requests, so a LATE finish for a retired registration (worker
+    // catch path after the scope already cleaned up) must not erase the
+    // registration a newer request created - that would swallow the new
+    // request's cancellation.
+    {
+        {
+            std::lock_guard<std::mutex> lock(g_cancelMutex);
+            g_pendingCancels.clear();
+            g_earlyCancels.clear();
+            g_activeRequests.clear();
+        }
+        bool created = false;
+        const unsigned long long genA = beginRequestCancellation("gen-check", &created);
+        if (genA == 0 || !created) {
+            ++fails; std::fprintf(stderr, "FAIL gen fixture first begin did not create\n");
+        }
+        bool createdDup = true;
+        const unsigned long long genDup = beginRequestCancellation("gen-check", &createdDup);
+        if (createdDup || genDup != genA) {
+            ++fails; std::fprintf(stderr, "FAIL gen fixture duplicate begin created a second registration\n");
+        }
+        finishRequestCancellation("gen-check", genA);
+        bool createdB = false;
+        const unsigned long long genB = beginRequestCancellation("gen-check", &createdB);
+        if (!createdB || genB == genA) {
+            ++fails; std::fprintf(stderr, "FAIL gen fixture re-begin reused the retired generation\n");
+        }
+        finishRequestCancellation("gen-check", genA);   // late cleanup of genA
+        bool stillThere = false;
+        {
+            std::lock_guard<std::mutex> lock(g_cancelMutex);
+            stillThere = findActiveId("gen-check") != g_activeRequests.end();
+        }
+        if (!stillThere) {
+            ++fails; std::fprintf(stderr, "FAIL gen fixture stale finish erased the newer registration\n");
+        }
+        finishRequestCancellation("gen-check", genB);
+        bool allGone = false;
+        {
+            std::lock_guard<std::mutex> lock(g_cancelMutex);
+            allGone = findActiveId("gen-check") == g_activeRequests.end();
+        }
+        if (!allGone) {
+            ++fails; std::fprintf(stderr, "FAIL gen fixture owner finish left the registration\n");
+        }
+    }
+
     // registry projection equality: tools/list order == snapshot order
     {
         std::string tl = buildToolsList();
@@ -781,34 +1714,18 @@ void runStdioLoop()
         _setmode(_fileno(stdout), _O_BINARY);
 #endif
         std::string line;
-        std::string idJson = "null";   // the id to echo if a request blows up
         LineReader reader(readStdinChunk);
+        StdioDispatcher dispatcher(writeFrame);
         for (;;) {
             const LineReader::Status st = reader.next(line);
             if (st == LineReader::Status::Eof) break;
-            idJson = "null";
-            std::string frame;
             if (st == LineReader::Status::Oversized) {
-                // A frame over the line limit is a parse failure, not a
-                // reason to close the connection: answer -32700 and keep
-                // serving (the rest of the line was discarded).
-                frame = errorObj("null", -32700,
-                                 "parse error: request line exceeds the 1 MiB limit");
+                dispatcher.submit(std::string(), true);
             } else {
-                try {
-                    frame = handleLine(line, &idJson);
-                } catch (const std::exception &e) {
-                    opLog("mcp: request dropped: %s", e.what());
-                    frame = errorObj(idJson, -32603, "internal error");
-                } catch (...) {
-                    opLog("mcp: request dropped: unknown exception");
-                    frame = errorObj(idJson, -32603, "internal error");
-                }
+                dispatcher.submit(std::move(line));
             }
-            if (frame.empty()) continue;
-            frame += '\n';
-            writeFrame(frame);
         }
+        dispatcher.wait();
         std::fprintf(stderr, "mcp: stdin closed, endpoint exiting\n");
     } catch (const std::exception &e) {
         opLog("mcp: endpoint stopped: %s", e.what());

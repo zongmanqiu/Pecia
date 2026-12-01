@@ -19,11 +19,40 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
+#include <memory>
 #include <string>
+#include <vector>
 
 namespace fs = std::filesystem;
 
 static fs::path g_scratch;
+
+static std::string readBytes(const fs::path &path) {
+    std::ifstream in(path, std::ios::binary);
+    return std::string((std::istreambuf_iterator<char>(in)),
+                       std::istreambuf_iterator<char>());
+}
+
+static void writeBytes(const fs::path &path, const std::string &bytes) {
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+}
+
+class SharedLock {
+public:
+    explicit SharedLock(const fs::path &path, DWORD shareMode) {
+        m_handle = ::CreateFileW(path.wstring().c_str(), GENERIC_READ, shareMode,
+                                 nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    }
+    ~SharedLock() {
+        if (m_handle != INVALID_HANDLE_VALUE) ::CloseHandle(m_handle);
+    }
+    bool valid() const { return m_handle != INVALID_HANDLE_VALUE; }
+
+private:
+    HANDLE m_handle = INVALID_HANDLE_VALUE;
+};
 
 static void makeScratch() {
     // PID-keyed scratch dir (same convention as test_ui_smoke) so parallel
@@ -382,6 +411,206 @@ static void test_merge_preserves_disk() {
 }
 
 // ---------------------------------------------------------------------------
+// Existing-but-unreadable settings.ini recovery
+// ---------------------------------------------------------------------------
+
+static void test_read_failure_backs_up_and_uses_defaults() {
+    const fs::path dir = g_scratch / "recoverable";
+    fs::create_directories(dir);
+    const fs::path ini = dir / "settings.ini";
+    const std::string original =
+        "[Settings]\nlang=zh-CN\nai_api_key=secret\ncustom_key=keep\n";
+    writeBytes(ini, original);
+
+    Config::LoadRecovery recovery;
+    {
+        SharedLock lock(ini, FILE_SHARE_DELETE);
+        CHECK(lock.valid());
+        Config c(dir);
+        recovery = c.takeLoadRecovery();
+        CHECK(recovery.failed);
+        CHECK(recovery.backupCreated);
+        CHECK(fs::exists(recovery.backupPath));
+    }
+    CHECK(readBytes(recovery.backupPath) == original);
+    Config fresh(dir);
+    char buf[FL_PATH_MAX];
+    fresh.getAiKey(buf, sizeof(buf), "");
+    CHECK(buf[0] == '\0');
+    CHECK(fs::exists(ini));
+}
+
+static void test_read_failure_without_backup_blocks_writes() {
+    const fs::path dir = g_scratch / "locked";
+    fs::create_directories(dir);
+    const fs::path ini = dir / "settings.ini";
+    const std::string original = "[Settings]\nlang=zh-CN\nai_api_key=secret\n";
+    writeBytes(ini, original);
+
+    {
+        SharedLock lock(ini, 0);
+        CHECK(lock.valid());
+        {
+            Config c(dir);
+            const Config::LoadRecovery recovery = c.takeLoadRecovery();
+            CHECK(recovery.failed);
+            CHECK(!recovery.backupCreated);
+            CHECK(c.writeBlocked());
+            c.setTabWidth(8);
+            CHECK_EQ(c.getTabWidth(), 8);
+            c.saveAll();
+        }
+    }
+    CHECK(readBytes(ini) == original);
+}
+
+// P2#7: short-lived read-only dialogs (FontDialog/ParamDialog/ShortcutCore)
+// construct Config just to read one value. A transient lock on settings.ini
+// must NOT make them back up / rename the real file or write defaults.
+// P2#6: a UTF-8 BOM settings.ini is a normal hand-edited file; its keys must
+// load, not be silently overwritten with defaults. A UTF-16 (BOM) file is
+// genuinely unreadable and must take the backup-and-recover path promised in
+// HISTORY ("内容损坏也会先备份").
+static void test_bom_settings_ini_is_handled() {
+    // UTF-8 BOM + a real key.
+    {
+        const fs::path dir = g_scratch / "bom-utf8";
+        fs::create_directories(dir);
+        const fs::path ini = dir / "settings.ini";
+        const std::string bytes =
+            "\xEF\xBB\xBF[Settings]\nlang=zh-CN\ntab_width=7\n";
+        writeBytes(ini, bytes);
+        Config c(dir);
+        CHECK_EQ(c.getTabWidth(), 7);
+        char buf[FL_PATH_MAX];
+        c.getLang(buf, sizeof(buf), "");
+        CHECK(strcmp(buf, "zh-CN") == 0);
+    }
+    // UTF-16 LE BOM: cannot be parsed as INI -> recovery backup, no clobber.
+    {
+        const fs::path dir = g_scratch / "bom-utf16";
+        fs::create_directories(dir);
+        const fs::path ini = dir / "settings.ini";
+        const std::string bytes = "\xFF\xFE[\x00S\x00e\x00t\x00t\x00i\x00n\x00g\x00s\x00]\x00";
+        writeBytes(ini, bytes);
+        Config::LoadRecovery recovery;
+        {
+            Config c(dir);
+            recovery = c.takeLoadRecovery();
+        }
+        CHECK(recovery.failed);
+        CHECK(recovery.backupCreated);
+        CHECK(fs::exists(recovery.backupPath));
+        CHECK(readBytes(recovery.backupPath) == bytes);
+    }
+}
+
+static void test_readonly_probe_never_repairs() {
+    const fs::path dir = g_scratch / "readonly-probe";
+    fs::create_directories(dir);
+    const fs::path ini = dir / "settings.ini";
+    const std::string original = "[Settings]\nlang=zh-CN\ntab_width=6\n";
+    writeBytes(ini, original);
+
+    Config::setDefaultDirForTests(dir);
+    {
+        SharedLock lock(ini, FILE_SHARE_DELETE);
+        CHECK(lock.valid());
+        Config probe(Config::ReadOnlyProbe{});
+        const Config::LoadRecovery recovery = probe.takeLoadRecovery();
+        // A probe reports no recovery and never blocks on the lock.
+        CHECK(!recovery.failed);
+        CHECK(!recovery.backupCreated);
+        CHECK_EQ(probe.getTabWidth(), 4);   // default in memory (real value unreadable)
+        probe.setTabWidth(9);
+        probe.saveAll();
+    }
+    Config::setDefaultDirForTests({});
+
+    // The real file is untouched: same bytes, no .failed.* backup created.
+    CHECK(readBytes(ini) == original);
+    for (const auto &entry : fs::directory_iterator(dir)) {
+        CHECK(entry.path().filename().string().find(".failed.") == std::string::npos);
+    }
+}
+
+static void test_read_failure_recovers_without_clobbering_disk() {
+    const fs::path dir = g_scratch / "recover-after-unlock";
+    fs::create_directories(dir);
+    const fs::path ini = dir / "settings.ini";
+    const std::string original =
+        "[Settings]\nlang=zh-CN\nai_api_key=secret\ntab_width=4\n";
+    writeBytes(ini, original);
+
+    std::unique_ptr<Config> config;
+    {
+        SharedLock lock(ini, 0);
+        CHECK(lock.valid());
+        config.reset(new Config(dir));
+        CHECK(config->writeBlocked());
+        config->setTabWidth(8);
+    }
+    CHECK(readBytes(ini) == original);
+
+    config->reloadFromDisk();
+    CHECK(!config->writeBlocked());
+    char lang[FL_PATH_MAX];
+    char key[FL_PATH_MAX];
+    config->getLang(lang, sizeof(lang), "");
+    config->getAiKey(key, sizeof(key), "");
+    CHECK(strcmp(lang, "zh-CN") == 0);
+    CHECK(strcmp(key, "secret") == 0);
+    CHECK_EQ(config->getTabWidth(), 8);
+
+    config->setUiFontSize(20);
+    config->saveAll();
+    Config fresh(dir);
+    CHECK_EQ(fresh.getTabWidth(), 8);
+    CHECK_EQ(fresh.getUiFontSize(), 20);
+    fresh.getLang(lang, sizeof(lang), "");
+    fresh.getAiKey(key, sizeof(key), "");
+    CHECK(strcmp(lang, "zh-CN") == 0);
+    CHECK(strcmp(key, "secret") == 0);
+}
+
+static void test_save_refuses_unreadable_disk_merge() {
+    const fs::path dir = g_scratch / "merge-locked";
+    fs::create_directories(dir);
+    const fs::path ini = dir / "settings.ini";
+    Config c(dir);
+    const std::string before = readBytes(ini);
+    {
+        SharedLock lock(ini, FILE_SHARE_WRITE | FILE_SHARE_DELETE);
+        CHECK(lock.valid());
+        c.setTabWidth(8);
+        c.saveAll();
+        CHECK_EQ(c.getTabWidth(), 8);
+    }
+    CHECK(readBytes(ini) == before);
+}
+
+static void test_default_dir_override() {
+    const fs::path dir = g_scratch / "default-override";
+    fs::create_directories(dir);
+    writeBytes(dir / "settings.ini", "[Settings]\ntab_width=7\n");
+    Config::setDefaultDirForTests(dir);
+    {
+        Config c;
+        CHECK_EQ(c.getTabWidth(), 7);
+        c.setTabWidth(9);
+        c.recentAdd("C:\\work\\default-override.txt");
+    }
+    CHECK(fs::exists(dir / "settings.ini"));
+    CHECK(fs::exists(dir / "recent file.ini"));
+    Config reloaded(dir);
+    CHECK_EQ(reloaded.getTabWidth(), 9);
+    char buf[FL_PATH_MAX];
+    reloaded.recentGet(0, buf, sizeof(buf));
+    CHECK(std::string(buf) == "C:\\work\\default-override.txt");
+    Config::setDefaultDirForTests({});
+}
+
+// ---------------------------------------------------------------------------
 // main
 // ---------------------------------------------------------------------------
 
@@ -401,11 +630,22 @@ static void run_all() {
     test_ai_context_turns_clamped();
     test_write_whitelist();
     test_merge_preserves_disk();
+    test_read_failure_backs_up_and_uses_defaults();
+    test_bom_settings_ini_is_handled();
+    test_readonly_probe_never_repairs();
+    test_read_failure_without_backup_blocks_writes();
+    test_read_failure_recovers_without_clobbering_disk();
+    test_save_refuses_unreadable_disk_merge();
+    test_default_dir_override();
 }
 
 int main() {
     run_all();
+    std::error_code ec;
+    fs::remove_all(g_scratch, ec);
+    if (ec) std::fprintf(stderr, "test_config scratch cleanup failed: %s\n", ec.message().c_str());
     int fails = test::failCount();
+    if (ec) ++fails;
     std::fprintf(stderr, "%d checks, %d failures\n",
                  test::checkCount(), fails);
     return fails ? 1 : 0;

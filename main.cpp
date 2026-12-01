@@ -179,6 +179,7 @@ int main(int argc, char **argv) {
     bool restoreMax = cfg.getWindowMax();
 
     MainWindow win(w, h, "Pecia");
+    MainWindow::reportConfigRecovery(cfg.takeLoadRecovery());
 
     // Parse PECIA_POS environment variable for cascading new windows
     int offsetX = 0, offsetY = 0;
@@ -226,6 +227,9 @@ int main(int argc, char **argv) {
     // (e.g. a file path passed by ShellExecuteA when detaching tabs).
     // We parse argv ourselves below.
     win.show();
+    win.cleanupDraftArtifacts();
+    const bool restoredDraft = !mcpStdio && !anotherPeciaRunning &&
+                               win.restoreCrashDrafts();
     // If a file was passed on the command line, open it. Skip any
     // argument that starts with '-' (FLTK-style switch) so we don't
     // accidentally treat e.g. "-geometry" as a filename.
@@ -271,7 +275,8 @@ int main(int argc, char **argv) {
     // 原本只会打开一个空白新文档（命令行没带文件）时，改为打开 exe 同级
     // 目录的 Test.txt；文件不存在就先建一个空文件再打开。这样开机双击
     // 就能直接记录、Ctrl+S 保存，不必再走文件对话框。
-    if (!openedFromArgs && !anotherPeciaRunning && !mcpStdio && cfg.getFixedStartupDoc()) {
+    if (!openedFromArgs && !restoredDraft && !anotherPeciaRunning && !mcpStdio &&
+        cfg.getFixedStartupDoc()) {
         std::string dir = pathutil::exeDir();
         if (!dir.empty()) {
             std::string fixedPath = dir + "/Test.txt";

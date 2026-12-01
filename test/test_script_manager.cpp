@@ -260,23 +260,34 @@ static void test_folder_without_ini_falls_back_to_name() {
     CHECK(found);
 }
 
-// scriptManagerPathIn resolves root scripts and group scripts, and
-// rejects unknown paths.
+// scriptManagerPathIn resolves only scripts present in the scanned catalog.
+// A file that merely exists outside that catalog must not become runnable.
 static void test_path_lookup() {
-    writeFile("pair.lua", "print(1)");
-    writeFile("Formatting/trim.lua", "print(2)");
+    const std::string root = g_tmpRoot + "/path_root";
+    mkDir("path_root");
+    mkDir("path_root/Formatting");
+    mkDir("path_root/Deep");
+    mkDir("path_root/Deep/Nested");
+    mkDir("path_root/Deep/Nested/Third");
+    writeFile("path_root/pair.lua", "print(1)");
+    writeFile("path_root/Formatting/trim.lua", "print(2)");
+    writeFile("path_root/Deep/Nested/Third/hidden.lua", "print(3)");
+    writeFile("outside.lua", "print(4)");
 
-    std::string p1 = scriptManagerPathIn(g_tmpRoot, "pair");
+    std::string p1 = scriptManagerPathIn(root, "pair");
     CHECK(!p1.empty());
-    CHECK(p1 == g_tmpRoot + "/pair.lua");
+    CHECK(p1 == root + "/pair.lua");
 
-    std::string p2 = scriptManagerPathIn(g_tmpRoot, "Formatting/trim");
+    std::string p2 = scriptManagerPathIn(root, "Formatting/trim");
     CHECK(!p2.empty());
-    CHECK(p2 == g_tmpRoot + "/Formatting/trim.lua");
+    CHECK(p2 == root + "/Formatting/trim.lua");
 
-    CHECK(scriptManagerPathIn(g_tmpRoot, "nope").empty());
-    CHECK(scriptManagerPathIn(g_tmpRoot, "Formatting/nope").empty());
-    CHECK(scriptManagerPathIn(g_tmpRoot, "").empty());
+    CHECK(scriptManagerPathIn(root, "nope").empty());
+    CHECK(scriptManagerPathIn(root, "Formatting/nope").empty());
+    CHECK(scriptManagerPathIn(root, "../outside").empty());
+    CHECK(scriptManagerPathIn(root, "Formatting/../pair").empty());
+    CHECK(scriptManagerPathIn(root, "Deep/Nested/Third/hidden").empty());
+    CHECK(scriptManagerPathIn(root, "").empty());
     CHECK(scriptManagerPathIn("", "pair").empty());
 }
 
@@ -442,6 +453,16 @@ static void test_parse_meta_tolerance() {
     CHECK(m.names.size() == 1);
 }
 
+static void test_display_name_uses_supplied_catalog() {
+    const std::string root = g_tmpRoot + "/display_catalog";
+    mkDir("display_catalog");
+    writeFile("display_catalog/named.lua",
+              "-- ==Meta==\n-- @name Catalog Name\n-- ==/Meta==\nprint(1)\n");
+    ScriptCatalog cat = scriptManagerScanDir(root);
+    CHECK(scriptManagerDisplayNameIn(cat, "named") == "Catalog Name");
+    CHECK(scriptManagerDisplayNameIn(cat, "missing") == "missing");
+}
+
 // ---------------------------------------------------------------------------
 
 int main() {
@@ -465,6 +486,7 @@ int main() {
     test_parse_meta_full();
     test_parse_meta_invalid();
     test_parse_meta_tolerance();
+    test_display_name_uses_supplied_catalog();
     teardown();
     if (test::failCount() == 0) {
         printf("test_script_manager: all checks passed\n");

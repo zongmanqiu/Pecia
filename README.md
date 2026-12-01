@@ -20,8 +20,8 @@
 
 ---
 
-**⬇️ 下载 1.2.0: [Gitee](https://gitee.com/qiuzongman/pecia/releases/download/1.2.0/Pecia_x64_1.2.0.zip)**
- ｜ **[GitHub](https://github.com/zongmanqiu/Pecia/releases/download/1.2.0/Pecia_x64_1.2.0.zip)**
+**⬇️ 下载 1.3.0: [Gitee](https://gitee.com/qiuzongman/pecia/releases/download/1.3.0/Pecia_x64_1.3.0.zip)**
+ ｜ **[GitHub](https://github.com/zongmanqiu/Pecia/releases/download/1.3.0/Pecia_x64_1.3.0.zip)**
 
 > 仓库: [Gitee](https://gitee.com/qiuzongman/pecia) | [GitHub](https://github.com/zongmanqiu/Pecia)
 
@@ -66,8 +66,8 @@
 REM 下载源码后,只需双击这一个脚本。
 REM 它按顺序跑完:1 体检工具链 → 2 下载 6 个第三方库 → 3 应用补丁 →
 REM 4 cargo fetch + 编两个 Rust FFI → 5 编 FLTK + CMake 编 Pecia →
-REM 运行 36 个单测。
-REM 首次耗时取决于网络与机器;之后复用缓存,增量编译 + 测试约 1-2 分钟。
+REM 默认运行 33 项无窗口门禁；设 PECIA_GUI_TESTS=1 会自动启用真实 MCP，运行全部 37 项。
+REM 首次耗时取决于网络与机器；之后复用缓存，增量编译加默认无窗口门禁约 1-2 分钟，完整 GUI 门禁更久。
 build\full.bat
 ```
 

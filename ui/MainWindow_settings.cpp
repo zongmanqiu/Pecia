@@ -693,10 +693,11 @@ void MainWindow::applyShortcuts() {
         Fl_Menu_Item *item = e.item;
         if (!item->callback_) continue;             // headers / submenu-only
         if (item->flags & FL_MENU_RADIO) continue;  // font/language radios
-        int defS = item->shortcut();
+        int defS = e.defShortcut;
         ShortcutCombo combo =
             shortcutComboFor(e.key, defS & 0xffff, defS & 0x7fff0000);
         item->shortcut(combo.key | combo.mods);
+        m_shortcutRegistry.set(e.key, combo.key, combo.mods);
         // Go To keeps its toggle-bar behavior as a handler action (the
         // menu callback only shows the bar).
         if (strcmp(e.key, "menu.edit.goto") == 0) {

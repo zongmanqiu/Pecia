@@ -52,10 +52,12 @@ const char *kSystemPrompt =    "你是 Pecia 的 AI 助手，帮助用户撰写�
 
 std::atomic<AIChatPane *> AIChatPane::s_active = nullptr;
 
-AIChatPane::AIChatPane(Config *appCfg, const Theme *theme, int w, int h)
+AIChatPane::AIChatPane(Config *appCfg, const Theme *theme, int w, int h,
+                       const std::wstring &logPath)
     : Fl_Group(0, 0, w, h)
     , m_appCfg(appCfg)
-    , m_theme(theme) {
+    , m_theme(theme)
+    , m_logPath(logPath.empty() ? ai_chat_log::defaultLogPath() : logPath) {
     begin();
     applyShortcuts();
 
@@ -220,6 +222,7 @@ AIChatPane::~AIChatPane() {
     Fl::remove_timeout(cursorBlinkCb, this);
     Fl::remove_timeout(logPollCb, this);    // cancel the log poll (dangling this otherwise)
     Fl::remove_timeout(s_timerCb, this);    // cancel the elapsed-time timer (dangling this otherwise)
+    if (m_cancelRequested) m_cancelRequested->store(true);
     if (s_active.load() == this) s_active.store(nullptr);
 }
 
@@ -322,7 +325,7 @@ void AIChatPane::pollChatLog() {
     // 的大小就是终值，轮询永远看不到"变化"——检查必须挂在加载上而不是
     // 变化上，否则窗口关闭期间的推送永远无人补发）。
     WIN32_FILE_ATTRIBUTE_DATA fa;
-    if (!GetFileAttributesExW(ai_chat_log::defaultLogPath().c_str(),
+    if (!GetFileAttributesExW(chatLogPath().c_str(),
                               GetFileExInfoStandard, &fa))
         return;   // 文件还不存在：没有历史，也没有待发记录
     long long size = ((long long)fa.nFileSizeHigh << 32) | fa.nFileSizeLow;
@@ -407,10 +410,11 @@ void AIChatPane::cbClear(Fl_Widget *, void *data) {
     }
 
     self->m_history.clear();
+    self->m_loadOmitted = 0;
     self->m_chatBuf->text("");
     // 历史日志跟着清空：文件是唯一持久层，内存清了文件不清，
     // 下次启动又全回来了（"不点清除就不消失"的反面——点了清除就消失）。
-    FILE *f = _wfopen(chatLogPath().c_str(), L"wb");
+    FILE *f = _wfopen(self->chatLogPath().c_str(), L"wb");
     if (f) fclose(f);
     self->m_logSize = 0;   // 记账归零，轮询不会把"刚清空"当成外部追加
 }
@@ -487,9 +491,6 @@ void AIChatPane::startRequest() {
     sysPrompt +=
         " Always respond in that language, unless the user explicitly "
         "asks otherwise.\n";
-    sysPrompt +=
-        "\n\n##### 提示词结束，以下是与用户的对话 #####\n";
-    msgs.push_back({"system", sysPrompt});
     // Context depth is user-configurable (r042d): turns from the AI settings
     // page, converted to messages here. The getter re-clamps, so a
     // hand-edited settings.ini cannot poison the request builder; the appCfg
@@ -499,8 +500,12 @@ void AIChatPane::startRequest() {
         int turns = m_appCfg->getAiContextTurns();
         maxMessages = (size_t)turns * 2;
     }
-    size_t start = m_history.size() > maxMessages
-                       ? m_history.size() - maxMessages : 0;
+    const size_t start = ai_chat_log::recentHistoryStart(m_history.size(), maxMessages);
+    sysPrompt = ai_chat_log::withHistoryTruncationNotice(
+        sysPrompt, m_loadOmitted + start);
+    sysPrompt +=
+        "\n\n##### 提示词结束，以下是与用户的对话 #####\n";
+    msgs.push_back({"system", sysPrompt});
     for (size_t i = start; i < m_history.size(); ++i) {
         msgs.push_back({m_history[i].first.c_str(), m_history[i].second});
     }
@@ -596,10 +601,6 @@ void AIChatPane::s_timerCb(void *data) {
 //     就不消失。不需要"窗口关闭时保存"：没有未落盘的窗口期。
 //   · 格式与容错解析见 AIChat/AiChatLog.h（有独立门禁 test_ai_chat_log）。
 // ---------------------------------------------------------------------------
-std::wstring AIChatPane::chatLogPath() {
-    return ai_chat_log::defaultLogPath();   // 与主窗口共用（见 AiChatLog.h）
-}
-
 void AIChatPane::appendChatFile(const char *role, const std::string &text) {
     SYSTEMTIME st;
     GetLocalTime(&st);
@@ -639,7 +640,8 @@ void AIChatPane::loadChatLog() {
     // UI/内存只回放最近 100 条：更早的仍留在文件里（"不点清除就不消失"），
     // 但对话窗格与发送上下文（最近 50 轮）不需要无限增长。
     const size_t total = entries.size();
-    const size_t skip = total > 100 ? total - 100 : 0;
+    const size_t skip = ai_chat_log::recentHistoryStart(total, 100);
+    m_loadOmitted = skip;
     for (size_t i = skip; i < total; ++i) {
         const ai_chat_log::Entry &e = entries[i];
         m_history.push_back({e.role, e.content});

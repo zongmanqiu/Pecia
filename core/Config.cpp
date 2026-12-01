@@ -10,6 +10,7 @@
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <ctime>
 #include <atomic>
 #include <fstream>
 #include <sstream>
@@ -32,6 +33,43 @@ static const char *SECTION = "Settings";
 static const int MAX_RECENT = 10;
 
 namespace fs = std::filesystem;
+
+static bool backupUnreadableConfig(const fs::path &source, fs::path &backup) {
+    static std::atomic<unsigned long> s_backupSeq{0};
+    const unsigned long seq = ++s_backupSeq;
+    unsigned long pid = 0;
+#if defined(_WIN32)
+    pid = static_cast<unsigned long>(::GetCurrentProcessId());
+#endif
+    const std::time_t now = std::time(nullptr);
+    std::tm local{};
+#if defined(_WIN32)
+    localtime_s(&local, &now);
+#else
+    localtime_r(&now, &local);
+#endif
+    char stamp[32] = "unknown";
+    std::strftime(stamp, sizeof(stamp), "%Y%m%d-%H%M%S", &local);
+
+    for (unsigned long attempt = 0; attempt < 100; ++attempt) {
+        fs::path candidate = source;
+        candidate += ".failed." + std::string(stamp) + "." +
+                     std::to_string(pid) + "." + std::to_string(seq + attempt);
+        std::error_code ec;
+        if (fs::exists(candidate, ec)) continue;
+#if defined(_WIN32)
+        if (!::MoveFileExW(source.wstring().c_str(), candidate.wstring().c_str(),
+                           MOVEFILE_WRITE_THROUGH))
+            return false;
+#else
+        fs::rename(source, candidate, ec);
+        if (ec) return false;
+#endif
+        backup = std::move(candidate);
+        return true;
+    }
+    return false;
+}
 
 // ---------------------------------------------------------------------------
 // Internal helpers
@@ -58,16 +96,42 @@ void Config::refreshFileTime() {
 // INI load / save (platform-agnostic, no Win32 dependency)
 // ---------------------------------------------------------------------------
 
-void Config::loadAll(std::vector<std::pair<std::string, std::string>> &entries) {
+bool Config::loadAll(std::vector<std::pair<std::string, std::string>> &entries) {
     entries.clear();
-    std::ifstream in(m_iniPath);
-    if (!in.is_open()) return;
+    std::error_code ec;
+    const bool exists = fs::exists(m_iniPath, ec);
+    if (ec) return false;
+    if (!exists) return true;
+    std::ifstream in(m_iniPath, std::ios::binary);
+    if (!in.is_open()) return false;
 
+    // UTF-16 (BOM FF FE / FE FF) is not an INI we can parse: treat it as
+    // corrupted so initFromDisk takes the backup-and-recover path (matches the
+    // HISTORY promise). UTF-8 BOM is a normal hand-edited file: strip it on
+    // the first line so its keys still load instead of being overwritten.
+    {
+        unsigned char b0 = 0, b1 = 0;
+        if (in.get((char &)b0) && in.get((char &)b1)) {
+            if ((b0 == 0xFF && b1 == 0xFE) || (b0 == 0xFE && b1 == 0xFF))
+                return false;
+        }
+        in.clear();
+        in.seekg(0, std::ios::beg);
+    }
+
+    std::vector<std::pair<std::string, std::string>> parsed;
     bool inSection = false;
+    bool firstLine = true;
     std::string line;
     while (std::getline(in, line)) {
         // Strip trailing \r (in case of CRLF line endings on Windows)
         if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (firstLine) {
+            firstLine = false;
+            if (line.size() >= 3 && (unsigned char)line[0] == 0xEF &&
+                (unsigned char)line[1] == 0xBB && (unsigned char)line[2] == 0xBF)
+                line.erase(0, 3);   // UTF-8 BOM from a hand-edited file
+        }
 
         // Skip blank lines and comments
         if (line.empty() || line[0] == ';' || line[0] == '#') continue;
@@ -116,9 +180,18 @@ void Config::loadAll(std::vector<std::pair<std::string, std::string>> &entries) 
         value = value.substr(vs);
 
         if (!key.empty()) {
-            entries.emplace_back(std::move(key), std::move(value));
+            parsed.emplace_back(std::move(key), std::move(value));
         }
     }
+    if (in.bad() || (!in.eof() && in.fail())) return false;
+    entries.swap(parsed);
+    return true;
+}
+
+Config::LoadRecovery Config::takeLoadRecovery() {
+    LoadRecovery result = m_loadRecovery;
+    m_loadRecovery = {};
+    return result;
 }
 
 // Chinese one-line description of a settings.ini key, written as a "# "
@@ -184,6 +257,9 @@ static const char *configKeyDesc(const char *key) {
 }
 
 void Config::saveAll() {
+    if (m_readOnlyProbe) return;   // 临时只读探测：绝不写 settings.ini
+    if (m_writeBlocked) return;
+
     // Make sure the parent directory exists. On a normal install the
     // exe lives in its own directory which is already there, but for
     // portability (and to support things like running from a build
@@ -225,7 +301,7 @@ void Config::saveAll() {
     std::map<std::string, std::string> merged;
     if (fileExists) {
         std::vector<std::pair<std::string, std::string>> disk;
-        loadAll(disk);
+        if (!loadAll(disk)) return;
         for (auto &kv : disk) {
             if (std::find(std::begin(s_deprecatedKeys), std::end(s_deprecatedKeys),
                           kv.first) == std::end(s_deprecatedKeys))
@@ -338,16 +414,25 @@ void Config::setWriteWhitelist(std::initializer_list<const char *> keys) {
     for (const char *k : keys) m_writeWhitelist.push_back(k ? k : "");
 }
 
+void Config::mergeDiskEntries(
+    const std::vector<std::pair<std::string, std::string>>& disk) {
+    const bool recovering = m_writeBlocked;
+    for (const auto &kv : disk) {
+        const bool sessionChange = m_dirtyKeys.count(kv.first) &&
+                                   !m_defaultDirtyKeys.count(kv.first);
+        if (!sessionChange) m_entries[kv.first] = kv.second;
+    }
+    if (recovering) {
+        m_defaultDirtyKeys.clear();
+        m_writeBlocked = false;
+    }
+}
+
 void Config::reloadFromDisk() {
     std::lock_guard<std::mutex> lock(m_ioMutex);
     std::vector<std::pair<std::string, std::string>> disk;
-    loadAll(disk);
-    for (auto &kv : disk) {
-        // Keep values modified in this session; they will be flushed by
-        // the next saveAll().
-        if (!m_dirtyKeys.count(kv.first))
-            m_entries[kv.first] = kv.second;
-    }
+    if (!loadAll(disk)) return;
+    mergeDiskEntries(disk);
 }
 
 // ---------------------------------------------------------------------------
@@ -387,6 +472,7 @@ void Config::writeInt(const char *key, int value) {
     snprintf(buf, sizeof(buf), "%d", value);
     m_entries[key] = buf;
     m_dirtyKeys.insert(key);
+    m_defaultDirtyKeys.erase(key);
     saveAll();
 }
 
@@ -394,6 +480,7 @@ void Config::writeStr(const char *key, const char *value) {
     std::lock_guard<std::mutex> lock(m_ioMutex);
     m_entries[key] = value ? value : "";
     m_dirtyKeys.insert(key);
+    m_defaultDirtyKeys.erase(key);
     saveAll();
 }
 
@@ -422,10 +509,32 @@ bool Config::validateKey(const char *key, int fallback, int minVal, int maxVal) 
 // Construction / destruction
 // ---------------------------------------------------------------------------
 
+static std::filesystem::path &defaultConfigDirOverride()
+{
+    static std::filesystem::path dir;
+    return dir;
+}
+
+void Config::setDefaultDirForTests(const std::filesystem::path &configDir)
+{
+    defaultConfigDirOverride() = configDir;
+}
+
 Config::Config() {
-    m_iniPath = getExeDir() / "settings.ini";
-    m_recentFilePath = getExeDir() / "recent file.ini";
-    initFromDisk();
+    const std::filesystem::path root = defaultConfigDirOverride();
+    m_iniPath = (root.empty() ? getExeDir() : root) / "settings.ini";
+    m_recentFilePath = (root.empty() ? getExeDir() : root) / "recent file.ini";
+    initFromDisk(false);
+}
+
+// Short-lived read-only dialogs: same paths as Config(), but a failed read
+// must not rename/overwrite the user's settings.ini (P2#7).
+Config::Config(ReadOnlyProbe) {
+    const std::filesystem::path root = defaultConfigDirOverride();
+    m_iniPath = (root.empty() ? getExeDir() : root) / "settings.ini";
+    m_recentFilePath = (root.empty() ? getExeDir() : root) / "recent file.ini";
+    m_readOnlyProbe = true;
+    initFromDisk(true);
 }
 
 // Test hook: point the config at a scratch directory so unit tests never
@@ -433,15 +542,36 @@ Config::Config() {
 Config::Config(const fs::path &configDir) {
     m_iniPath = configDir / "settings.ini";
     m_recentFilePath = configDir / "recent file.ini";
-    initFromDisk();
+    initFromDisk(false);
 }
 
-void Config::initFromDisk() {
+void Config::initFromDisk(bool readOnlyProbe) {
 
     // Step 1: Load existing INI entries from disk.
-    bool fileExisted = fs::exists(m_iniPath);
+    std::error_code ec;
+    bool fileExisted = fs::exists(m_iniPath, ec);
     std::vector<std::pair<std::string, std::string>> entries;
-    loadAll(entries);
+    if (ec) {
+        if (!readOnlyProbe) m_loadRecovery.failed = true;
+        m_writeBlocked = true;
+    } else if (fileExisted) {
+        if (!loadAll(entries)) {
+            // Read-only probes never touch the real file: no backup/rename,
+            // no defaults written, no recovery reported. Keep values in
+            // memory only and block writes.
+            if (readOnlyProbe) {
+                m_writeBlocked = true;
+            } else {
+                m_loadRecovery.failed = true;
+                if (backupUnreadableConfig(m_iniPath, m_loadRecovery.backupPath)) {
+                    m_loadRecovery.backupCreated = true;
+                    fileExisted = false;
+                } else {
+                    m_writeBlocked = true;
+                }
+            }
+        }
+    }
     for (auto &kv : entries) {
         m_entries.insert(std::move(kv));
     }
@@ -524,6 +654,7 @@ void Config::initFromDisk() {
     m_entries.erase("font_id");
     m_entries.erase("font_size");
 
+    if (m_writeBlocked) m_defaultDirtyKeys = m_dirtyKeys;
     if (needSave) saveAll();
 
     refreshFileTime();
@@ -562,15 +693,12 @@ bool Config::checkChanged() {
 void Config::reload() {
     std::lock_guard<std::mutex> lock(m_ioMutex);
     std::vector<std::pair<std::string, std::string>> entries;
-    loadAll(entries);
+    if (!loadAll(entries)) return;
     // Merge, never drop keys: the file-change notification fires while
     // another process is still writing (or right after an atomic
     // replace), so clearing m_entries first could lose keys the file
     // doesn't contain yet (e.g. lang, reverting the UI to English).
-    for (auto &kv : entries) {
-        if (!m_dirtyKeys.count(kv.first))
-            m_entries[kv.first] = kv.second;
-    }
+    mergeDiskEntries(entries);
     refreshFileTime();
 }
 

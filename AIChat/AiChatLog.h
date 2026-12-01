@@ -13,6 +13,8 @@
 // 标记行内的角色后可带时间戳（加载时原样交回，供 UI 恢复显示）。
 #pragma once
 
+#include <cstddef>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -42,7 +44,17 @@ inline bool migrateLegacyLogName(const std::wstring &dir) {
     return MoveFileW(old.c_str(), nu.c_str()) != 0;
 }
 
+inline std::wstring &defaultLogPathOverride() {
+    static std::wstring path;
+    return path;
+}
+
+inline void setDefaultLogPathForTests(const std::wstring &path) {
+    defaultLogPathOverride() = path;
+}
+
 inline std::wstring defaultLogPath() {
+    if (!defaultLogPathOverride().empty()) return defaultLogPathOverride();
     wchar_t exePath[MAX_PATH];
     DWORD n = GetModuleFileNameW(nullptr, exePath, MAX_PATH);
     if (n == 0 || n >= MAX_PATH) return L"ai_chat.txt";
@@ -60,13 +72,60 @@ struct Entry {
     std::string content;  // 可多行（不含结尾换行）
 };
 
+inline std::size_t recentHistoryStart(std::size_t total, std::size_t maxMessages) {
+    return total > maxMessages ? total - maxMessages : 0;
+}
+
+inline std::string withHistoryTruncationNotice(const std::string &systemPrompt,
+                                               std::size_t omittedMessages) {
+    if (omittedMessages == 0) return systemPrompt;
+    return systemPrompt + "\n\n【上下文说明】本次请求省略了 " +
+           std::to_string(omittedMessages) +
+           " 条更早的对话消息；这些内容不可用，请不要臆测。";
+}
+
+namespace detail {
+
+inline bool roleMarkerAt(const std::string &line, size_t at) {
+    const char *roles[] = {"user", "assistant"};
+    for (const char *role : roles) {
+        const size_t n = strlen(role);
+        if (at + n + 1 > line.size() ||
+            line.compare(at, n + 1, std::string("[") + role) != 0) continue;
+        const char after = at + n + 1 < line.size() ? line[at + n + 1] : '\0';
+        if (after == ']' || after == ' ') return true;
+    }
+    return false;
+}
+
+inline bool escapedRoleMarkerLine(const std::string &line) {
+    size_t at = 0;
+    while (at < line.size() && line[at] == '\\') ++at;
+    return at > 0 && roleMarkerAt(line, at);
+}
+
+} // namespace detail
+
 // 一条记录 → 文本块（追加进文件的最小单位）。
 inline std::string serializeTurn(const char *role, const char *ts,
                                  const std::string &text) {
     std::string out = std::string("[") + (role ? role : "");
     if (ts && *ts) { out += ' '; out += ts; }
     out += "]\n";
-    out += text;
+    size_t pos = 0;
+    while (pos <= text.size()) {
+        const size_t end = text.find('\n', pos);
+        std::string line = text.substr(pos, end == std::string::npos
+                                               ? std::string::npos : end - pos);
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        size_t markerAt = 0;
+        while (markerAt < line.size() && line[markerAt] == '\\') ++markerAt;
+        if (detail::roleMarkerAt(line, markerAt)) out += '\\';
+        out += line;
+        if (end == std::string::npos) break;
+        out += '\n';
+        pos = end + 1;
+    }
     out += "\n\n";
     return out;
 }
@@ -123,7 +182,10 @@ inline std::vector<Entry> parseChatLog(const std::string &raw) {
         }
         if (!isMarker && inEntry) {
             if (!cur.content.empty()) cur.content += '\n';
-            cur.content += line;
+            if (detail::escapedRoleMarkerLine(line))
+                cur.content += line.substr(1);
+            else
+                cur.content += line;
         }
         if (eol == std::string::npos) break;
         pos = eol + 1;

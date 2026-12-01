@@ -3,11 +3,90 @@
 #include "core/HostOps.h"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <memory>
+
+bool hostFilePathAllowed(const std::string &path, std::string *why)
+{
+    const auto reject = [why](const char *message) {
+        if (why) *why = std::string("bad_arg: ") + message;
+        return false;
+    };
+    if (path.empty()) return reject("empty path");
+
+    auto validate_component = [&](const std::string &component) -> bool {
+        if (component.empty() || component == "." || component == "..") return true;
+        if (component.find(':') != std::string::npos)
+            return reject("alternate data stream");
+        if (component.back() == '.' || component.back() == ' ')
+            return reject("trailing dot or space");
+        std::string stem = component.substr(0, component.find('.'));
+        while (!stem.empty() && stem.back() == ' ') stem.pop_back();
+        static const char *const kDevices[] = {
+            "CON", "CONIN$", "CONOUT$", "PRN", "AUX", "NUL", "CLOCK$",
+            "COM0", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7",
+            "COM8", "COM9", "LPT0", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5",
+            "LPT6", "LPT7", "LPT8", "LPT9"
+        };
+        for (char &c : stem)
+            c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+        for (const char *device : kDevices)
+            if (stem == device) return reject("reserved device name");
+        return true;
+    };
+
+    std::string p = path;
+    for (char &c : p) {
+        if (c == '/') c = '\\';
+        if (static_cast<unsigned char>(c) < 0x20)
+            return reject("control character in path");
+    }
+    if (p.rfind("\\\\.\\", 0) == 0)
+        return reject("device namespace path");
+
+    if (p.rfind("\\\\?\\", 0) == 0) {
+        p.erase(0, 4);
+        if (p.rfind("UNC\\", 0) == 0) p.replace(0, 4, "\\\\");
+    }
+
+    size_t componentStart = 0;
+    if (p.size() > 2 && std::isalpha(static_cast<unsigned char>(p[0])) &&
+        p[1] == ':' && p[2] == '\\') {
+        componentStart = 3;
+    } else if (p.rfind("\\\\", 0) == 0) {
+        const size_t serverEnd = p.find('\\', 2);
+        if (serverEnd == std::string::npos || serverEnd == 2)
+            return reject("incomplete UNC path");
+        const size_t shareEnd = p.find('\\', serverEnd + 1);
+        const std::string share = p.substr(
+            serverEnd + 1, shareEnd == std::string::npos
+                                ? std::string::npos : shareEnd - serverEnd - 1);
+        if (share.empty()) return reject("empty UNC share");
+        if (p.substr(2, serverEnd - 2).find(':') != std::string::npos ||
+            share.find(':') != std::string::npos)
+            return reject("alternate data stream");
+        const std::string server = p.substr(2, serverEnd - 2);
+        if (!validate_component(server) || !validate_component(share)) return false;
+        componentStart = shareEnd == std::string::npos ? p.size() : shareEnd + 1;
+    } else {
+        return reject("path must be absolute");
+    }
+
+    size_t start = componentStart;
+    for (;;) {
+        const size_t end = p.find('\\', start);
+        const std::string component = p.substr(
+            start, end == std::string::npos ? std::string::npos : end - start);
+        if (!validate_component(component)) return false;
+        if (end == std::string::npos) break;
+        start = end + 1;
+    }
+    return true;
+}
 
 // ---------------------------------------------------------------------------
 // value helpers
@@ -180,7 +259,7 @@ void HostRegistry::setUiExecutor(UiExecutor exec)
     executor_ = std::move(exec);
 }
 
-void HostRegistry::setWriteGate(std::function<bool()> gate)
+void HostRegistry::setWriteGate(std::function<bool(const std::string &)> gate)
 {
     std::lock_guard<std::mutex> lk(mu_);
     writeGate_ = std::move(gate);
@@ -189,14 +268,14 @@ void HostRegistry::setWriteGate(std::function<bool()> gate)
 // Evaluate the write gate. UI-THREAD ONLY (called from applyPacket): the
 // closure reads UI state that the UI thread mutates without a lock. No gate
 // installed => false: an un-armed host must fail safe, not fail open.
-bool HostRegistry::evalWriteGateUi()
+bool HostRegistry::evalWriteGateUi(const std::string &opName)
 {
-    std::function<bool()> g;
+    std::function<bool(const std::string &)> g;
     {
         std::lock_guard<std::mutex> lk(mu_);
         g = writeGate_;
     }
-    return g ? g() : false;
+    return g ? g(opName) : false;
 }
 
 HostRegistry::Stats HostRegistry::stats(const std::string &name) const
@@ -207,6 +286,32 @@ HostRegistry::Stats HostRegistry::stats(const std::string &name) const
     return Stats{};
 }
 
+struct HostRegistry::Ticket {
+    enum class State { Queued, Running, Done, Cancelled };
+    std::mutex m;
+    State state = State::Queued;
+
+    bool begin()
+    {
+        std::lock_guard<std::mutex> lk(m);
+        if (state != State::Queued) return false;
+        state = State::Running;
+        return true;
+    }
+    bool requestCancel()
+    {
+        std::lock_guard<std::mutex> lk(m);
+        if (state != State::Queued) return false;
+        state = State::Cancelled;
+        return true;
+    }
+    void finish()
+    {
+        std::lock_guard<std::mutex> lk(m);
+        if (state == State::Running) state = State::Done;
+    }
+};
+
 // The hand-off between a calling thread and the UI thread. It is shared, not
 // borrowed: the dispatcher gives up after the timeout below and its frame
 // dies, while the UI thread may still run the request minutes later (a modal
@@ -216,6 +321,7 @@ struct RunPacket {
     HostRegistry *reg = nullptr;        // re-resolves the op on the UI thread
     std::string name;
     std::map<std::string, OpValue> args;    // copied: the caller may be gone
+    HostRegistry::TicketPtr ticket;
     bool needsGate = false;             // perm != Read: gate runs on the UI thread
     OpOutcome outcome{OpOutcome::fail("internal: not run")};
     std::mutex m;
@@ -233,6 +339,14 @@ using RunPacketRef = std::shared_ptr<RunPacket>;
 // dispatcher's thread and the UI thread.
 static void applyPacket(RunPacket &pk)
 {
+    if (!pk.ticket || !pk.ticket->begin()) {
+        std::lock_guard<std::mutex> lk(pk.m);
+        pk.outcome = OpOutcome::fail("internal: request cancelled before execution");
+        pk.done = true;
+        pk.cv.notify_all();
+        return;
+    }
+
     // Look the handler up NOW, on the UI thread: the window that registered it
     // may have closed in the meantime, and every handler closure captures it.
     // The pointer stays valid even if the op was retired meanwhile (entries
@@ -254,7 +368,7 @@ static void applyPacket(RunPacket &pk)
             // the stale snapshot could run a Write handler with a Read op's
             // no-gate pass. Fail-safe: if anything disagrees, gate it.
             bool needsGateHere = pk.needsGate || (def->perm != OpPerm::Read);
-            if (needsGateHere && !pk.reg->evalWriteGateUi()) {
+            if (needsGateHere && !pk.reg->evalWriteGateUi(pk.name)) {
                 pk.outcome = OpOutcome::fail(
                     "perm_denied: document is read-only or preview-locked");
             } else {
@@ -267,6 +381,7 @@ static void applyPacket(RunPacket &pk)
         }
         lk.lock();
     }
+    pk.ticket->finish();
     pk.done = true;
     pk.cv.notify_all();
 }
@@ -279,9 +394,16 @@ static void runOnUi(void *p)
     applyPacket(**held);
 }
 
-OpOutcome HostRegistry::dispatch(const std::string &name,
-                                 const std::map<std::string, OpValue> &args)
+bool HostRegistry::cancel(const TicketPtr &ticket)
 {
+    return ticket && ticket->requestCancel();
+}
+
+OpOutcome HostRegistry::dispatch(const std::string &name,
+                                 const std::map<std::string, OpValue> &args,
+                                 TicketPtr *ticket)
+{
+    if (ticket) ticket->reset();
     // Resolve everything under ONE short lock scope, then RELEASE before
     // marshalling: the UI wait below can last seconds and holding mu_ across
     // it would block every other dispatcher (and the first version here had
@@ -331,6 +453,8 @@ OpOutcome HostRegistry::dispatch(const std::string &name,
     pk->reg = this;
     pk->name = name;
     pk->args = args;
+    pk->ticket = std::make_shared<Ticket>();
+    if (ticket) *ticket = pk->ticket;
     // M4 (m026 audit): the gate is NOT evaluated here on the caller's thread -
     // it reads UI state the UI thread mutates without a lock. The verdict
     // happens in applyPacket, on the thread that owns that state. Same

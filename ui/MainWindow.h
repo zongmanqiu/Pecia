@@ -2,6 +2,8 @@
 #pragma once
 
 #include "core/Theme.h"
+#include "core/Config.h"
+#include "core/DraftStore.h"
 #include "core/EncodingCore.h"
 #include "ui/WindowFrame.h"
 #include "core/ShortcutCore.h"
@@ -55,7 +57,6 @@ class Document;
 class SidePanel;   // ui/SidePanel.h（左侧文件树/大纲面板）
 class FindReplace;
 class GoTo;
-class Config;
 class LuaEngine;
 class PreviewPanel;
 class PreviewDivider;
@@ -80,8 +81,16 @@ class MainWindow : public Fl_Double_Window, public IToolHost {public:
 
 
 public:
-    MainWindow(int w, int h, const char *title = nullptr);
+    MainWindow(int w, int h, const char *title = nullptr,
+               std::filesystem::path draftRoot = {},
+               std::filesystem::path configDir = {},
+               std::filesystem::path tempRoot = {},
+               std::wstring aiChatLogPath = {});
     ~MainWindow();
+
+    static void reportConfigRecovery(const Config::LoadRecovery &recovery);
+    bool restoreCrashDrafts();
+    bool cleanupDraftArtifacts();
 
     // --- Custom frame support (border(0) + self-drawn title bar) ---
     // Maximized state. Tracked to sync the title bar restore/maximize
@@ -103,6 +112,8 @@ public:
     void setRestoreGeometry(int x, int y, bool maximized);
 
     Fl_Menu_Bar    *menuBar() const { return m_menu; }   // 右键菜单复用主菜单项
+    const char *menuKeyForItem(const Fl_Menu_Item *item) const;
+    Fl_Menu_Item *menuItemByKey(const char *key) const;
 
     // 右键菜单（编辑区与预览区**完全同一份**）：
     //   Edit 白名单（平铺）+ View ▶ + Markdown ▶（后两者整份复刻菜单栏）。
@@ -115,6 +126,10 @@ public:
     // （Fl::event_x/y 语义）；FLTK 的 popup() 传了 menu_button 时会自动
     // 叠加窗口偏移，这里不能再转屏幕坐标。
     void showContextMenu(int x, int y, bool readOnly);
+    // FLTK's editor has built-in Ctrl+Z/X/C/V/A bindings. Allow those only
+    // while the registry still owns the corresponding action.
+    bool nativeEditorShortcutAllowed(int key, unsigned mods) const;
+    bool hasShortcutBinding(int key, unsigned mods) const;
     bool isMenuBarVisible() const { return m_showMenuBar; }
 
     // Open a file into a new tab (or reuse an existing tab if the file
@@ -163,7 +178,7 @@ public:
     bool doSaveAs(int tabIndex);
     void closeTab(int index);
 
-    // Tab strip right-click menu (wired from handle()): close all tabs
+    // Tab strip right-click menu (wired from TitleBar): close all tabs
     // except the one under the cursor, or copy its file path.
     void showTabContextMenu(int tabIndex);
     void closeOtherTabs(int keepIndex);
@@ -412,10 +427,14 @@ protected:
     void resize(int X, int Y, int W, int H) override;
 
 private:
+    friend struct MainWindowSmokeAccess;
     struct Tab {
         Document       *doc;
         Fl_Group       *page;     // the tab page (parent of the editor)
         Editor         *editor;
+        std::string     draftId;
+        unsigned long long draftContentRev = 0;
+        bool            draftSavePending = false;
     };
 
     // --- Keyboard shortcut configuration (Settings > Shortcuts...) ---
@@ -472,6 +491,8 @@ private:
     //   判据、限制已彻底移除：能打开就能预览，慢是用户自己的选择。
     PreviewRenderGate m_previewGate;
     std::string     m_previewDir;              // 预览输出目录（exe 同级 temp/<文档名>/）
+    std::string     m_tempRootOverride;
+    std::shared_ptr<std::atomic<bool>> m_exportCancel; // 非空表示自包含导出正在后台取图
     bool            m_scrollSyncArmed = false;// 滚动同步轮询已挂起
     bool            m_scrollSyncEnabled = false; // 滚动同步开关（Markdown > Scroll Sync）
     int             m_lastEditorScroll = 0;   // 上次编辑滚动条位置（滚动同步去抖）
@@ -541,18 +562,17 @@ private:
     // 把编辑区字号换算成预览字体比例（预览比例 = 字号/基准字号）。
     // 定义在 MainWindow_preview.cpp：MainWindow.cpp 只有 PreviewPanel 的
     // 前向声明，不能直接访问它的成员。
-    void            syncPreviewFontScale();
+    void            syncPreviewFontScale(float anchorRatio = -1.0f);
     // 两栏排布。contentH = 内容区全高（含 find/go-to 栏占位），tabsH = 扣掉
     // 栏位后的可视高度；侧栏/分隔条用 contentH（不被栏位挤短）。
     void            layoutPreviewPanes(int contentTop, int contentH, int tabsH);
     // 同步 Markdown > Preview / Preview Only 两个勾选状态（语言切换后菜单项
     // 标签被重写，所以两处查找：原始英文路径 + 翻译后路径）。
     void            syncPreviewMenu();
-    // 仅预览：编辑区被隐藏且不可操作，菜单栏「编辑」按与预览右键菜单同一套
-    // 判定（isReadOnlyAllowed）置灰，只留"复制/全选/查找三项"，替换置灰
-    // （Tools > Lua Script 一并置灰；脚本栏不动，写入由能力锁兜底）；
-    // 退出时全部恢复。实现在 editor/Editor.cpp，与 buildContextMenu 共用同一条规则。
-    void            syncEditMenuReadOnly(bool readOnly);
+    // 仅预览或当前文档不可编辑：菜单栏「编辑」按与右键菜单同一套稳定
+    // action key 判定置灰，只留复制/全选/查找三项；切标签后重新同步。
+    // 实现在 editor/Editor.cpp，与 buildContextMenu 共用同一条规则。
+    void            syncEditMenuReadOnly();
     void            rebuildPreviewToc(const std::vector<PreviewHeading> &headings); // 重建目录数据
     void            showOutlineInSidePanel();   // 打开左侧面板并切到大纲页
     void            setAutoRefresh(int ms);     // 设置自动刷新间隔并持久化
@@ -566,12 +586,14 @@ private:
     void            openPreviewImageTarget(const std::string &target);
     void            exportHtmlToFile();         // 另存为自包含 HTML（文件框选路径）
 public:
+    bool            exportHtmlToDirectory(const std::string &outDir,
+        std::function<void(bool, int)> done = {}); // 渲染后后台本地化远程图，UI 线程回调
     static void  cbToggleSidePanel(Fl_Widget *, void *);  // 菜单：左侧面板开关
     static void  cbShowOutlineInPanel(Fl_Widget *, void *);  // 菜单：打开侧面板大纲
     void  scrollPreview(int dy);                // 预览垂直滚动
-    static void cleanupDeadPreviewDirs();       // 启动时清理死进程残留预览目录
+    static void cleanupDeadPreviewDirs(const std::string &root = {}); // 启动时清理死进程残留预览目录
     void  cleanupOwnPreviewDir();               // 退出时删除自己的预览目录
-    void  cleanupOldTempDirs();                 // 退出时清理 7 天前的临时文件（启用时）
+    void  cleanupOldTempDirs(const std::string &root = {}); // 退出时清理 7 天前的临时文件（启用时）
     Config         *m_cfg;
     Theme           m_theme;       // theme colors (loaded from Config)
     TitleBar       *m_titleBar;   // custom-drawn title bar (replaces OS title bar)
@@ -591,6 +613,8 @@ public:
     std::shared_ptr<std::atomic<bool>> m_alive =
         std::make_shared<std::atomic<bool>>(true);
     class AIChatPane    *m_aiChat = nullptr;      // docked pane, not a window
+    std::wstring        m_aiChatLogPath;
+    std::wstring        aiChatLogPath() const;
     // m039: the preview column and the AI column are INDEPENDENT - two flags,
     // two bars, no precedence. Opening one never closes the other.
     bool               m_aiChatDocked = false;
@@ -763,6 +787,16 @@ public:
     int  activeTabIndex() const;
     Tab *activeTab();
     void updateTabLabel(int index);
+    void scheduleDraftSave();
+    void saveUnnamedDrafts();
+    bool retireDraft(Tab &tab);
+    static void draftSaveCb(void *data);
+    // 首次出现未落盘草稿的时刻（GetTickCount64 秒）；连续输入会不断顺延
+    // 2s 防抖，用它把陈旧窗口封顶，避免草稿在长时间打字期间一直停在旧版本。
+    double m_draftPendingSince = 0.0;
+    // 已排入"强制收尾"0.2s 定时器：陈旧上限到期后，后续按键只补 pending
+    // 标记而不再 remove+add 定时器，否则按住键的 31ms 重复会饿死 0.2s 收尾。
+    bool m_draftForceFlushPending = false;
 
     // State updates
     void updateTitle();
@@ -834,6 +868,7 @@ public:
     static void applyTooltipTheme(const ThemeColors &tc, int uiFontSize);
 
     void refreshAll();
+    void applyShortcutChanges();
 
     // Persisted scheme
     void applyScheme(const char *name);
@@ -906,9 +941,14 @@ public:
     static void s_updateLinenumberWidthCb(void *data);
 
 private:
+    static void finishStandaloneExportCb(void *data);
     // Helper used by handle() to dispatch global shortcuts before FLTK
     // sends them to whichever widget has focus.
     int dispatchShortcut(int key, int state);
+    int buildContextMenu(Fl_Menu_Item *out, int cap, bool readOnly,
+                         std::vector<const Fl_Menu_Item *> *sources) const;
+    void dispatchContextMenuSelection(const Fl_Menu_Item *hit,
+                                      const Fl_Menu_Item *source);
 
     // One-shot timeout that re-applies WS_EX_APPWINDOW after the window
     // is shown (border(0) strips it, which hides the app from the
@@ -941,6 +981,7 @@ private:
     // editor_zoom_size on startup; setFontSize() keeps it in sync so
     // addTab() applies the live zoom to newly opened tabs.
     int  m_editorFontSize = 13;
+    pecia::DraftStore m_draftStore;
 
     // Render a status notice in the CURRENT UI language. The notice keeps
     // its i18n key (see StatusNotice), so this is where the wording is

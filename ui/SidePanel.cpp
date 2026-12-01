@@ -643,6 +643,10 @@ void SidePanel::toggleHeadingCollapse(const SideRow &r) {
 }
 
 void SidePanel::rebuildRows() {
+    std::string selectedHeadingKey;
+    if (m_selected >= 0 && m_selected < static_cast<int>(m_rows.size()) &&
+        m_rows[m_selected].isHeading)
+        selectedHeadingKey = m_rows[m_selected].key;
     m_rows.clear();
     m_hover = -1;
     m_selected = -1;
@@ -681,6 +685,14 @@ void SidePanel::rebuildRows() {
         // 大纲：标题数据 + 折叠集合 → 可见行（纯计算，见 ui/OutlineRows.cpp）
         m_rows = outline_rows::build(m_outlineLabels, m_outlineLevels,
                                      m_outlineIds, m_outlineCollapsed);
+        if (!selectedHeadingKey.empty()) {
+            for (int i = 0; i < static_cast<int>(m_rows.size()); ++i) {
+                if (m_rows[i].key == selectedHeadingKey) {
+                    m_selected = i;
+                    break;
+                }
+            }
+        }
         if (m_rows.empty()) {
             // 合成行要查 I18n（纯函数刻意不碰全局状态，见 OutlineRows.h）
             SideRow r;

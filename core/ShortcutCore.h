@@ -72,6 +72,9 @@ public:
     // Id currently bound to (key, mods), or nullptr.
     const std::string *find(int key, unsigned mods) const;
 
+    // Whether `id` is bound to this exact combo. Empty ids never match.
+    bool boundTo(const std::string &id, int key, unsigned mods) const;
+
     // Any id (other than `exceptId`) bound to (key, mods), or "".
     std::string conflictWith(int key, unsigned mods,
                              const std::string &exceptId = "") const;

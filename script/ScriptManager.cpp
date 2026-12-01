@@ -211,25 +211,41 @@ ScriptCatalog scriptManagerScanDir(const std::string &rootDir) {
     return catalog;
 }
 
+static std::string scriptPathInCatalog(const ScriptCatalog &cat,
+                                       const std::string &relPath) {
+    if (cat.rootPath.empty() || relPath.empty()) return std::string();
+
+    for (const std::string &name : cat.rootScripts) {
+        if (relPath == name) return cat.rootPath + "/" + relPath + ".lua";
+    }
+    for (const ScriptGroup &group : cat.groups) {
+        const std::string groupPath = group.name + "/";
+        for (const std::string &name : group.scripts) {
+            if (relPath == groupPath + name)
+                return cat.rootPath + "/" + relPath + ".lua";
+        }
+        for (const ScriptGroup &sub : group.subGroups) {
+            const std::string subPath = groupPath + sub.name + "/";
+            for (const std::string &name : sub.scripts) {
+                if (relPath == subPath + name)
+                    return cat.rootPath + "/" + relPath + ".lua";
+            }
+        }
+    }
+    return std::string();
+}
+
 std::string scriptManagerPath(const std::string &relPath) {
     if (relPath.empty()) return std::string();
     ScriptCatalog cat = scriptManagerScan();
-    if (cat.rootPath.empty()) return std::string();
-    return scriptManagerPathIn(cat.rootPath, relPath);
+    return scriptPathInCatalog(cat, relPath);
 }
 
 std::string scriptManagerPathIn(const std::string &rootDir,
                                 const std::string &relPath) {
     if (rootDir.empty() || relPath.empty()) return std::string();
-
-    // relPath may be "name" (root) or "Group/name" (subfolder).
-    std::string full = rootDir + "/" + relPath + ".lua";
-    FILE *fp = fl_fopen(full.c_str(), "rb");
-    if (fp) {
-        fclose(fp);
-        return full;
-    }
-    return std::string();
+    ScriptCatalog cat = scriptManagerScanDir(rootDir);
+    return scriptPathInCatalog(cat, relPath);
 }
 
 std::string scriptManagerNameFallback(const std::string &relPath) {
@@ -240,16 +256,25 @@ std::string scriptManagerNameFallback(const std::string &relPath) {
     return relPath.substr(p + 1);
 }
 
+static ScriptMeta scriptLoadMetaFile(const std::string &fullPath);
+
 std::string scriptManagerDisplayName(const std::string &relPath) {
-    // 1) The script's own meta block wins: current language, then "en".
-    ScriptMeta meta = scriptLoadMeta(relPath);
-    if (meta.valid) {
-        auto it = meta.names.find(I18n::currentCode());
-        if (it != meta.names.end()) return it->second;
-        it = meta.names.find("en");
-        if (it != meta.names.end()) return it->second;
+    ScriptCatalog cat = scriptManagerScan();
+    return scriptManagerDisplayNameIn(cat, relPath);
+}
+
+std::string scriptManagerDisplayNameIn(const ScriptCatalog &cat,
+                                       const std::string &relPath) {
+    const std::string full = scriptPathInCatalog(cat, relPath);
+    if (!full.empty()) {
+        ScriptMeta meta = scriptLoadMetaFile(full);
+        if (meta.valid) {
+            auto it = meta.names.find(I18n::currentCode());
+            if (it != meta.names.end()) return it->second;
+            it = meta.names.find("en");
+            if (it != meta.names.end()) return it->second;
+        }
     }
-    // 2) No (usable) meta block: fall back to the file basename.
     return scriptManagerNameFallback(relPath);
 }
 
@@ -321,8 +346,7 @@ ScriptMeta scriptParseMeta(const std::string &headerText) {
     return meta;
 }
 
-ScriptMeta scriptLoadMeta(const std::string &relPath) {
-    std::string full = scriptManagerPath(relPath);
+static ScriptMeta scriptLoadMetaFile(const std::string &full) {
     if (full.empty()) return ScriptMeta();
     FILE *fp = fl_fopen(full.c_str(), "rb");
     if (!fp) return ScriptMeta();
@@ -340,4 +364,8 @@ ScriptMeta scriptLoadMeta(const std::string &relPath) {
     }
     fclose(fp);
     return scriptParseMeta(header);
+}
+
+ScriptMeta scriptLoadMeta(const std::string &relPath) {
+    return scriptLoadMetaFile(scriptManagerPath(relPath));
 }

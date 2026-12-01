@@ -46,7 +46,8 @@ namespace {
 //     static_cast<MainWindow*>(data)，空指针会直接 return/崩）；源项已有的
 //     必须保留（Auto Refresh 的 radio 存毫秒数）。
 int cloneMenuLevel(const Fl_Menu_Item *src, Fl_Menu_Item *out, int cap,
-                   void *owner, int depth)
+                   void *owner, int depth,
+                   std::vector<const Fl_Menu_Item *> *sources)
 {
     if (!src || !out || cap < 2 || depth > 3) return -1;
     int n = 0;
@@ -56,11 +57,12 @@ int cloneMenuLevel(const Fl_Menu_Item *src, Fl_Menu_Item *out, int cap,
         if (it->flags & FL_MENU_INVISIBLE) continue;
         if (n + 2 >= cap) return -1;
         out[n] = *it;
+        if (sources) sources->push_back(it);
         if (out[n].callback_ && !out[n].user_data_) out[n].user_data_ = owner;
         if (it->flags & FL_SUBMENU) {
             ++n;
             const int sub = cloneMenuLevel(it + 1, out + n, cap - n, owner,
-                                           depth + 1);
+                                           depth + 1, sources);
             if (sub < 0) return -1;
             n += sub;
         } else {
@@ -68,45 +70,63 @@ int cloneMenuLevel(const Fl_Menu_Item *src, Fl_Menu_Item *out, int cap,
         }
     }
     out[n++] = {nullptr};
+    if (sources) sources->push_back(nullptr);
     return n;
 }
 
-// Edit 菜单里进右键的项：无快捷键的项（Search Selection / Send to AI）+ 经典
-// 编辑快捷键。Find / Replace / Go To / Time-Date 有快捷键但不是右键常见动作，
-// 不进右键（和之前编辑区右键的白名单一致）。
-bool isContextEditItem(const Fl_Menu_Item &it)
+// Edit 菜单里进右键的项按稳定 action key 判断，改键或清空快捷键不改变身份。
+bool isContextEditKey(const char *key)
 {
-    if (!it.text) return false;
-    const int s = it.shortcut();
-    if (s == 0) return true;
-    return s == (FL_COMMAND | 'z') || s == (FL_COMMAND | 'y') ||
-           s == (FL_COMMAND | 'x') || s == (FL_COMMAND | 'c') ||
-           s == (FL_COMMAND | 'v') || s == FL_Delete ||
-           s == (FL_COMMAND | 'a');
+    return key && (strcmp(key, "menu.edit.undo") == 0 ||
+                   strcmp(key, "menu.edit.redo") == 0 ||
+                   strcmp(key, "menu.edit.cut") == 0 ||
+                   strcmp(key, "menu.edit.copy") == 0 ||
+                   strcmp(key, "menu.edit.paste") == 0 ||
+                   strcmp(key, "menu.edit.delete") == 0 ||
+                   strcmp(key, "menu.edit.selectall") == 0 ||
+                   strcmp(key, "menu.edit.search") == 0 ||
+                   strcmp(key, "menu.edit.sendai") == 0);
 }
 
-// 预览只读：只保留"不改原文"的动作（复制 / 全选 + 查找三项）。仅预览下
-// 编辑区不可见，但查找仍是刚需 —— 查找改在预览的渲染文本上执行并把命中
-// 选进预览（见 MainWindow::syncEditLock 注册的预览查找回调）；替换一律置灰。
+// 只读：只保留"不改原文"的动作（复制 / 全选 + 查找三项）。替换一律置灰；
 // 跳转行（Ctrl+G）不在白名单里，因此同样保持灰色（2026-11-01 用户定）。
-bool isReadOnlyAllowed(const Fl_Menu_Item &it)
+bool isReadOnlyAllowedKey(const char *key)
 {
-    const int s = it.shortcut();
-    return s == (FL_COMMAND | 'c') || s == (FL_COMMAND | 'a') ||
-           s == (FL_COMMAND | 'f') || s == FL_F + 3 ||
-           s == (FL_F + 3 | FL_SHIFT);
+    return key && (strcmp(key, "menu.edit.copy") == 0 ||
+                   strcmp(key, "menu.edit.selectall") == 0 ||
+                   strcmp(key, "menu.edit.find") == 0 ||
+                   strcmp(key, "menu.edit.findnext") == 0 ||
+                   strcmp(key, "menu.edit.findprev") == 0);
 }
 
 }  // namespace
 
+const char *MainWindow::menuKeyForItem(const Fl_Menu_Item *item) const {
+    if (!item) return nullptr;
+    for (const MenuKeyEntry &entry : m_menuKeys)
+        if (entry.item == item) return entry.key;
+    return nullptr;
+}
+
+Fl_Menu_Item *MainWindow::menuItemByKey(const char *key) const {
+    if (!key) return nullptr;
+    for (const MenuKeyEntry &entry : m_menuKeys)
+        if (entry.key && strcmp(entry.key, key) == 0) return entry.item;
+    return nullptr;
+}
+
 int MainWindow::buildContextMenu(Fl_Menu_Item *out, int cap, bool readOnly) const {
+    return buildContextMenu(out, cap, readOnly, nullptr);
+}
+
+int MainWindow::buildContextMenu(Fl_Menu_Item *out, int cap, bool readOnly,
+                                 std::vector<const Fl_Menu_Item *> *sources) const {
+    if (sources) sources->clear();
     if (!out || cap < 12 || !m_menu) return 0;
     int n = 0;
 
     auto itemByKey = [this](const char *key) -> const Fl_Menu_Item * {
-        for (const MenuKeyEntry &e : m_menuKeys)
-            if (e.key && strcmp(e.key, key) == 0) return e.item;
-        return nullptr;
+        return menuItemByKey(key);
     };
 
     // ── Edit 白名单（平铺，不弹子菜单：这些是高频动作）─────────────────
@@ -114,14 +134,16 @@ int MainWindow::buildContextMenu(Fl_Menu_Item *out, int cap, bool readOnly) cons
     if (!edit) edit = (Fl_Menu_Item *)m_menu->find_item("Edit");
     if (edit) {
         for (const Fl_Menu_Item *it = edit + 1; it->text; ++it) {
-            if (!isContextEditItem(*it)) continue;
+            const char *key = menuKeyForItem(it);
+            if (!isContextEditKey(key)) continue;
             if (n + 2 >= cap) break;
             out[n] = *it;
+            if (sources) sources->push_back(it);
             // 灰度由这里的 readOnly 重新算，不能沿用菜单栏那一刻的状态：
-            // 仅预览时菜单栏整组已被 syncEditMenuReadOnly() 置灰，照抄会让
-            // 预览右键菜单里的"复制/全选"也一起变灰、无一项可用。
+            // 只读时菜单栏整组已被 syncEditMenuReadOnly() 置灰，照抄会让
+            // 右键菜单里的"复制/全选"也一起变灰、无一项可用。
             out[n].flags &= ~FL_MENU_INACTIVE;
-            if (readOnly && !isReadOnlyAllowed(*it)) out[n].flags |= FL_MENU_INACTIVE;
+            if (readOnly && !isReadOnlyAllowedKey(key)) out[n].flags |= FL_MENU_INACTIVE;
             ++n;
         }
     }
@@ -134,8 +156,14 @@ int MainWindow::buildContextMenu(Fl_Menu_Item *out, int cap, bool readOnly) cons
         if (!head || !head->text || n + 2 >= cap) return -1;
         const int start = n;
         out[n++] = {head->text, 0, nullptr, nullptr, FL_SUBMENU};
-        const int sub = cloneMenuLevel(head + 1, out + n, cap - n, (void *)this, 1);
-        if (sub < 0) { n = start; return -1; }   // 放不下就整段放弃
+        if (sources) sources->push_back(head);
+        const int sub = cloneMenuLevel(head + 1, out + n, cap - n, (void *)this, 1,
+                                       sources);
+        if (sub < 0) {
+            n = start;
+            if (sources) sources->resize(start);
+            return -1;
+        }
         n += sub;
         return start;
     };
@@ -146,29 +174,24 @@ int MainWindow::buildContextMenu(Fl_Menu_Item *out, int cap, bool readOnly) cons
     addSection("menu.markdown", "Markdown");
 
     out[n++] = {nullptr};   // 整份右键菜单的结尾
+    if (sources) sources->push_back(nullptr);
     return n;
 }
 
-// 仅预览：编辑区被隐藏，菜单栏「编辑」里"能看见却点不动"的动作必须自己
-// 承认这一点 —— 除"复制/全选/查找三项"外一律置灰，判定与预览右键菜单
-// **同一条**（isReadOnlyAllowed），不维护第二份白名单。
-// 实现只用 FLTK 唯一那个"禁用项"开关（FL_MENU_INACTIVE，FLTK 文档原文就是
-// "Deactivate menu item (gray out)"）：它同时决定画成灰色、鼠标选不中、
-// 快捷键派发时跳过。后两者不是额外要求，而是"这一项不可用"本身 —— 动作
-// 既然被拦住，点菜单和按 Ctrl+Z 这两个入口都会失效；反过来说，只改文字
-// 颜色的话点击仍然会执行（会真去改那份看不见的文档）。快捷键**绑定**没有
-// 被改动，这里只是运行期的项状态，退出仅预览即全部恢复。
-void MainWindow::syncEditMenuReadOnly(bool readOnly)
+// 仅预览或当前文档不可编辑：菜单栏与右键菜单共用同一条稳定 key 白名单。
+void MainWindow::syncEditMenuReadOnly()
 {
     if (!m_menu) return;
-    const Fl_Menu_Item *edit = nullptr;
-    for (const MenuKeyEntry &e : m_menuKeys)
-        if (e.key && strcmp(e.key, "menu.edit") == 0) { edit = e.item; break; }
+    Tab *tab = activeTab();
+    const bool readOnly = m_previewOnly ||
+                          (tab && tab->doc && !tab->doc->isEditable());
+    const Fl_Menu_Item *edit = menuItemByKey("menu.edit");
     if (!edit) edit = (const Fl_Menu_Item *)m_menu->find_item("Edit");
     if (!edit) return;
 
     for (Fl_Menu_Item *it = (Fl_Menu_Item *)edit + 1; it->text; ++it) {
-        if (readOnly && !isReadOnlyAllowed(*it)) it->deactivate();
+        const char *key = menuKeyForItem(it);
+        if (readOnly && !isReadOnlyAllowedKey(key)) it->deactivate();
         else it->activate();
     }
 
@@ -186,8 +209,9 @@ void MainWindow::syncEditMenuReadOnly(bool readOnly)
 void MainWindow::showContextMenu(int x, int y, bool readOnly) {
     if (!m_menu) return;
     static Fl_Menu_Item popup[128];
+    std::vector<const Fl_Menu_Item *> sources;
     const int n = buildContextMenu(
-        popup, (int)(sizeof(popup) / sizeof(popup[0])), readOnly);
+        popup, (int)(sizeof(popup) / sizeof(popup[0])), readOnly, &sources);
     if (n <= 0) return;
 
     g_popupCheckColor = m_theme.colors().highlight2;  // 勾选框用主题高亮色
@@ -195,14 +219,30 @@ void MainWindow::showContextMenu(int x, int y, bool readOnly) {
     g_popupCheckColor = 0;
     if (!hit || !hit->callback_) return;
 
-    // popup() 不执行回调、也不更新 m_menu 的 mvalue（FLTK 文档明确写死）。
-    // 但主题切换（cbSetTheme）和自动刷新档位（cbSetAutoRefresh）都是从
-    // m_menu->mvalue() 取"被点的项"：不补这一步，右键选主题/换档位会读到
-    // 上一次主菜单里的旧值（或 nullptr），表现为点了没反应。
-    if (hit->flags & FL_MENU_RADIO)
-        m_menu->value(hit);
+    const Fl_Menu_Item *source = hit;
+    for (int i = 0; i < n && i < (int)sources.size(); ++i) {
+        if (popup + i == hit) {
+            source = sources[i];
+            break;
+        }
+    }
+    dispatchContextMenuSelection(hit, source);
+}
 
+void MainWindow::dispatchContextMenuSelection(const Fl_Menu_Item *hit,
+                                              const Fl_Menu_Item *source) {
+    if (!hit || !hit->callback_ || !m_menu) return;
+    if (source) {
+        Fl_Menu_Item *mainSource = const_cast<Fl_Menu_Item *>(source);
+        if (hit->flags & (FL_MENU_RADIO | FL_MENU_TOGGLE))
+            mainSource->flags = (mainSource->flags & ~FL_MENU_VALUE) |
+                                (hit->flags & FL_MENU_VALUE);
+        m_menu->value(mainSource);
+    }
     hit->do_callback(m_menu);
+    syncPreviewMenu();
+    syncAutoRefreshMenu();
+    m_menu->redraw();
 }
 
 #if defined(_WIN32)
@@ -307,6 +347,7 @@ Editor::Editor(int X, int Y, int W, int H, SettingsProvider *settings)
       m_styleBuf(nullptr),
       m_lineHighlightOn(false),
       m_lastLineStart(-1),
+      m_lastLineEnd(-1),
       m_highlightDataSet(false),
       m_showSpaceSymbols(false),
       m_longLineMarker(0),
@@ -479,6 +520,7 @@ void Editor::applyLineHighlight() {
             m_styleBuf = nullptr;
         }
         m_lastLineStart = -1;
+        m_lastLineEnd = -1;
         m_highlightDataSet = false;
         return;
     }
@@ -495,6 +537,7 @@ void Editor::applyLineHighlight() {
         m_styleBuf->text("");
     } else {
         std::string fill(len, 'A');
+        m_styleWork.filledBytes += static_cast<unsigned long long>(len);
         m_styleBuf->text(fill.c_str());
     }
 
@@ -570,6 +613,7 @@ void Editor::applyLineHighlight() {
 
     if (len <= 0) {
         m_lastLineStart = -1;
+        m_lastLineEnd = -1;
         redraw();
         return;
     }
@@ -582,9 +626,11 @@ void Editor::applyLineHighlight() {
     int lineEnd   = buffer()->line_end(pos);
     if (lineEnd > len) lineEnd = len;
     m_lastLineStart = lineStart;
+    m_lastLineEnd = lineEnd;
 
     if (m_lineHighlightOn && lineEnd > lineStart) {
         std::string hl(lineEnd - lineStart, 'B');
+        m_styleWork.filledBytes += static_cast<unsigned long long>(hl.size());
         m_styleBuf->replace(lineStart, lineEnd, hl.c_str());
     }
 
@@ -596,6 +642,7 @@ void Editor::applyLineHighlight() {
         if (b > len) b = len;
         if (b <= a) continue;
         std::string m(b - a, 'D');
+        m_styleWork.filledBytes += static_cast<unsigned long long>(m.size());
         m_styleBuf->replace(a, b, m.c_str());
     }
 
@@ -603,6 +650,136 @@ void Editor::applyLineHighlight() {
     updateUrlHighlight();
 
     redraw();
+}
+
+void Editor::rebuildStyleRange(int start, int end)
+{
+    if (!buffer() || !m_styleBuf) return;
+    const int len = buffer()->length();
+    if (start < 0) start = 0;
+    if (end > len) end = len;
+    if (end <= start) return;
+
+    std::string out(end - start, 'A');
+    m_styleWork.filledBytes += static_cast<unsigned long long>(out.size());
+
+    int pos = insert_position();
+    if (pos < 0) pos = 0;
+    if (pos > len) pos = len;
+    const int curStart = buffer()->line_start(pos);
+    const int curEnd = buffer()->line_end(pos);
+    if (m_lineHighlightOn) {
+        const int a = (std::max)(start, curStart);
+        const int b = (std::min)(end, curEnd);
+        if (b > a) std::fill(out.begin() + (a - start), out.begin() + (b - start), 'B');
+    }
+    for (const auto &r : m_matchRanges) {
+        const int a = (std::max)(start, r.first);
+        const int b = (std::min)(end, r.second);
+        if (b > a) std::fill(out.begin() + (a - start), out.begin() + (b - start), 'D');
+    }
+
+    const bool detectUrls = !m_settings || m_settings->getDetectUrls();
+    if (detectUrls && len <= kUrlScanLimitBytes) {
+        char *text = buffer()->text_range(start, end);
+        if (text) {
+            m_styleWork.copiedBytes += static_cast<unsigned long long>(end - start);
+            m_styleWork.scannedBytes += static_cast<unsigned long long>(end - start);
+            const int span = end - start;
+            for (int i = 0; i < span; ) {
+                int protoLen = 0;
+                if (i + 8 <= span && std::strncmp(text + i, "https://", 8) == 0) protoLen = 8;
+                else if (i + 7 <= span && std::strncmp(text + i, "http://", 7) == 0) protoLen = 7;
+                if (protoLen == 0) { ++i; continue; }
+
+                int urlStart = i;
+                int urlEnd = i + protoLen;
+                while (urlEnd < span) {
+                    const char c = text[urlEnd];
+                    if (c == ' ' || c == '\t' || c == '\n' || c == '\r') break;
+                    ++urlEnd;
+                }
+                while (urlEnd > urlStart + protoLen) {
+                    const char c = text[urlEnd - 1];
+                    if (c == '.' || c == ',' || c == ';' || c == ':' ||
+                        c == '!' || c == '?' || c == ')' || c == ']' || c == '}' ||
+                        c == '"' || c == '\'' || c == '>')
+                        --urlEnd;
+                    else break;
+                }
+                if (urlEnd > urlStart + protoLen) {
+                    const int absoluteStart = start + urlStart;
+                    const int absoluteEnd = start + urlEnd;
+                    bool inMatch = false;
+                    for (const auto &r : m_matchRanges) {
+                        if (r.second <= absoluteStart) continue;
+                        if (r.first >= absoluteEnd) break;
+                        inMatch = true;
+                        break;
+                    }
+                    const char style = inMatch ? 'F' :
+                        (m_lineHighlightOn && absoluteStart < curEnd && absoluteEnd > curStart) ? 'E' : 'C';
+                    std::fill(out.begin() + urlStart, out.begin() + urlEnd, style);
+                }
+                i = urlEnd;
+            }
+            std::free(text);
+        }
+    }
+
+    m_styleBuf->replace(start, end, out.c_str(), static_cast<int>(out.size()));
+}
+
+bool Editor::applyIncrementalStyleEdit(int pos, int nInserted, int nDeleted)
+{
+    if (!buffer() || !m_styleBuf || !m_highlightDataSet || pos < 0 ||
+        nInserted < 0 || nDeleted < 0 || !m_matchRanges.empty() || m_overUrl ||
+        (m_settings && !m_settings->getDetectUrls()))
+        return false;
+    const int newLen = buffer()->length();
+    const int oldStyleLen = m_styleBuf->length();
+    if (newLen > kStyleBufLimitBytes || oldStyleLen != newLen - nInserted + nDeleted ||
+        pos > oldStyleLen || nDeleted > oldStyleLen - pos ||
+        (oldStyleLen <= kUrlScanLimitBytes) != (newLen <= kUrlScanLimitBytes))
+        return false;
+
+    const int delta = nInserted - nDeleted;
+    int oldStart = m_lastLineStart;
+    int oldEnd = m_lastLineEnd;
+    if (oldStart >= 0 && oldEnd > oldStart && oldEnd <= oldStyleLen) {
+        if (pos + nDeleted <= oldStart) {
+            oldStart += delta;
+            oldEnd += delta;
+        } else if (pos >= oldEnd) {
+            // The edit is after the old current line; its coordinates stay.
+        } else {
+            oldStart = oldEnd = -1;
+        }
+    } else {
+        oldStart = oldEnd = -1;
+    }
+
+    std::string inserted(nInserted, 'A');
+    m_styleWork.filledBytes += static_cast<unsigned long long>(inserted.size());
+    m_styleBuf->replace(pos, pos + nDeleted, inserted.c_str(), nInserted);
+
+    const int affectedStart = buffer()->line_start(pos);
+    const int affectedEnd = buffer()->line_end(pos + nInserted);
+    rebuildStyleRange(affectedStart, affectedEnd);
+    if (oldStart >= 0 && (oldEnd <= affectedStart || oldStart >= affectedEnd))
+        rebuildStyleRange(oldStart, oldEnd);
+
+    pos = insert_position();
+    if (pos < 0) pos = 0;
+    if (pos > newLen) pos = newLen;
+    const int curStart = buffer()->line_start(pos);
+    const int curEnd = buffer()->line_end(pos);
+    if (curEnd <= affectedStart || curStart >= affectedEnd)
+        rebuildStyleRange(curStart, curEnd);
+    m_lastLineStart = m_lineHighlightOn ? curStart : -1;
+    m_lastLineEnd = m_lineHighlightOn ? curEnd : -1;
+    redraw();
+    return true;
 }
 
 void Editor::updateUrlHighlight() {
@@ -623,6 +800,7 @@ void Editor::updateUrlHighlight() {
     if (!m_styleBuf) {
         m_styleBuf = new Fl_Text_Buffer(len > 0 ? len : 1);
         std::string fill(len, 'A');
+        m_styleWork.filledBytes += static_cast<unsigned long long>(len);
         m_styleBuf->text(fill.c_str());
         m_styleTable[0].color   = textColor();
         m_styleTable[0].font    = textfont();
@@ -647,6 +825,8 @@ void Editor::updateUrlHighlight() {
     }
     const char *text = buffer()->text();
     if (!text) return;
+    m_styleWork.copiedBytes += static_cast<unsigned long long>(len);
+    m_styleWork.scannedBytes += static_cast<unsigned long long>(len);
 
     // Current line span: URLs on it get the line-highlight background
     // too (style 'E'); URLs inside a search match get the match
@@ -909,6 +1089,7 @@ void Editor::setLineHighlight(bool on) {
     if (on == m_lineHighlightOn) return;
     m_lineHighlightOn = on;
     m_lastLineStart = -1;
+    m_lastLineEnd = -1;
 
     if (on) {
         applyLineHighlight();
@@ -925,6 +1106,7 @@ void Editor::setLineHighlight(bool on) {
             }
             reapplyHighlightData();
             m_lastLineStart = -1;
+            m_lastLineEnd = -1;
             updateUrlHighlight();
         } else {
             highlight_data(nullptr, nullptr, 0, 'A', 0, 0);
@@ -935,7 +1117,8 @@ void Editor::setLineHighlight(bool on) {
     redraw();
 }
 
-void Editor::refreshUrlHighlight() {
+void Editor::refreshUrlHighlight(int pos, int nInserted, int nDeleted) {
+    if (pos >= 0 && applyIncrementalStyleEdit(pos, nInserted, nDeleted)) return;
     updateUrlHighlight();
 }
 
@@ -969,6 +1152,7 @@ const char *Editor::debugStyleString() const {
 void Editor::refreshLineHighlight() {
     if (!m_lineHighlightOn) return;
     m_lastLineStart = -1;
+    m_lastLineEnd = -1;
     m_highlightDataSet = false;
     applyLineHighlight();
     damage(FL_DAMAGE_ALL);
@@ -997,46 +1181,23 @@ bool Editor::updateLineHighlight() {
     }
     if (curLineStart == m_lastLineStart) return false;
 
-    // Helper: rewrite one line, keeping search-match styles ('D') so
-    // the find-bar highlight survives cursor moves.
-    auto rewriteLine = [&](int start, int end, char style) {
-        if (end <= start) return;
-        std::string out(end - start, style);
-        const char *st = m_styleBuf->text();
-        if (st) {
-            for (int i = 0; i < end - start; ++i)
-                if (st[start + i] == 'D') out[i] = 'D';
-            ::free((void *)st);
-        }
-        m_styleBuf->replace(start, end, out.c_str());
-    };
-
-    // Revert the previously highlighted line to style 'A' (keeping
-    // match styles); URL styles there are restored by updateUrlHighlight
-    // below - otherwise the underline would vanish when the cursor
-    // leaves a URL's line and never come back.
-    if (m_lastLineStart >= 0 && m_lastLineStart < len) {
-        int oldEnd = buffer()->line_end(m_lastLineStart);
-        if (oldEnd > len) oldEnd = len;
-        rewriteLine(m_lastLineStart, oldEnd, 'A');
-    }
-
-    // Mark the new current line with style 'B' (keeping match styles).
-    int lineEnd = buffer()->line_end(pos);
-    if (lineEnd > len) lineEnd = len;
+    if (m_lastLineStart >= 0 && m_lastLineStart < len)
+        rebuildStyleRange(m_lastLineStart, m_lastLineEnd);
+    const int lineEnd = buffer()->line_end(pos);
+    rebuildStyleRange(curLineStart, lineEnd);
     m_lastLineStart = curLineStart;
-    rewriteLine(curLineStart, lineEnd, 'B');
-
-    // Re-scan URLs so lines the cursor just left keep their underlines.
-    updateUrlHighlight();
+    m_lastLineEnd = lineEnd > len ? len : lineEnd;
+    if (m_overUrl) applyUrlHoverStyles();
 
     redraw();
     return true;
 }
 
-void Editor::syncLineHighlightBuffer() {
+void Editor::syncLineHighlightBuffer(int pos, int nInserted, int nDeleted) {
     if (!m_lineHighlightOn || !buffer()) return;
+    if (pos >= 0 && applyIncrementalStyleEdit(pos, nInserted, nDeleted)) return;
     m_lastLineStart = -1;
+    m_lastLineEnd = -1;
     applyLineHighlight();
 }
 
@@ -1249,6 +1410,15 @@ float Editor::verticalScrollRatio() const {
     return v / max;
 }
 
+void Editor::setVerticalScrollRatio(float ratio) {
+    recalc_display();
+    if (!mVScrollBar || mVScrollBar->maximum() <= 0.0f) return;
+    if (ratio < 0.0f) ratio = 0.0f;
+    if (ratio > 1.0f) ratio = 1.0f;
+    const int top = (int)(ratio * mVScrollBar->maximum());
+    scroll(top, mHScrollBar ? (int)mHScrollBar->value() : 0);
+}
+
 // ---- Event handling ------------------------------------------------------
 
 int Editor::handle(int event) {
@@ -1295,7 +1465,8 @@ int Editor::handle(int event) {
         for (Fl_Widget *w = window(); w; w = w->window()) {
             if ((win = dynamic_cast<MainWindow *>(w)) != nullptr) break;
         }
-        if (win) win->showContextMenu(Fl::event_x(), Fl::event_y(), false);
+        if (win) win->showContextMenu(Fl::event_x(), Fl::event_y(),
+                                      m_doc && !m_doc->isEditable());
         return 1;
     }
 
@@ -1333,6 +1504,14 @@ int Editor::handle(int event) {
     if (event == FL_KEYBOARD) {
         int key = Fl::event_key();
         unsigned state = Fl::event_state() & (FL_SHIFT | FL_CTRL | FL_ALT | FL_META);
+
+        MainWindow *win = nullptr;
+        for (Fl_Widget *w = window(); w; w = w->window()) {
+            if ((win = dynamic_cast<MainWindow *>(w)) != nullptr) break;
+        }
+
+        if (win && !win->nativeEditorShortcutAllowed(key, state))
+            return win->hasShortcutBinding(key, state) ? 0 : 1;
 
         // 不可编辑（只读文件 / 仅预览编辑锁）：拦下一切会改文本的按键。
         // 导航/复制/全选/查找照常放行 —— 仅预览下查找是刚需（2026-11-01 用户定）。

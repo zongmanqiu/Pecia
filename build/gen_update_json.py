@@ -63,8 +63,11 @@ def build_manifest(version):
     en_path = os.path.join(MAIN, "docs", "history", "en.md")
     if not os.path.exists(en_path):
         sys.exit("缺少 docs/history/en.md（更新说明的英文来源）")
-    _, notes_en = section_from(read(en_path), r"^## @VERSION@ \(([0-9-]+)\)\s*$",
-                               "docs/history/en.md", version)
+    en_date, notes_en = section_from(read(en_path), r"^## @VERSION@ \(([0-9-]+)\)\s*$",
+                                     "docs/history/en.md", version)
+    if en_date != published:
+        sys.exit("docs/history/en.md 的 %s 小节日期（%s）与 HISTORY.md（%s）不一致"
+                 % (version, en_date, published))
     return {
         "version": version,
         "published": published,

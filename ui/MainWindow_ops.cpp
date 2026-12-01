@@ -3,7 +3,7 @@
 // Implements the core/HostOps registry entries against this MainWindow.
 // This file is the ONLY place window capabilities are described; Lua (and
 // later the MCP endpoint) project from the registry instead of holding
-// their own lists (single-source rule, .plan/m020 + m024).
+// their own lists (single-source rule).
 //
 // Threading contract: every handler below runs ON THE UI THREAD (the
 // dispatcher marshals through Fl::awake). They may therefore touch widgets
@@ -43,7 +43,7 @@
 #endif
 
 #include <string>
-#include <cctype>   // toupper / isalpha (hostPathAllowed)
+#include <cctype>
 #include <deque>
 #include <mutex>
 
@@ -154,53 +154,7 @@ struct HostHandlerScope {
 
 } // namespace
 
-// ---------------------------------------------------------------------------
-// Path gate for the host ops (m020 §3: "doc.open/save 路径校验").
-//
-// The agent may only open a real, absolute file path: not a Windows reserved
-// device name (CON, NUL, COM1 ... - those resolve to a device, not a file) and
-// not a relative path, which would resolve against whatever working directory
-// the process happens to have.
-// ---------------------------------------------------------------------------
-static bool hostPathAllowed(const std::string &path, std::string *why) {
-    if (path.empty()) {
-        if (why) *why = "bad_arg: empty path";
-        return false;
-    }
-    // Reserved device names, with or without an extension ("NUL.txt" too).
-    std::string base = path;
-    const size_t slash = base.find_last_of("/\\");
-    if (slash != std::string::npos) base = base.substr(slash + 1);
-    const size_t dot = base.find('.');
-    const std::string stem = (dot == std::string::npos) ? base : base.substr(0, dot);
-    std::string up;
-    up.reserve(stem.size());
-    for (char c : stem) up.push_back((char)toupper((unsigned char)c));
-    static const char *const kDevices[] = {
-        "CON", "PRN", "AUX", "NUL",
-        "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
-        "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"
-    };
-    for (const char *d : kDevices) {
-        if (up == d) {
-            if (why) *why = "bad_arg: reserved device name";
-            return false;
-        }
-    }
-    // Absolute path required: a drive letter ("C:\...") or a UNC path
-    // ("\\server\share\...").
-    const bool unc = path.size() > 1 && (path[0] == '\\' || path[0] == '/') &&
-                     (path[1] == '\\' || path[1] == '/');
-    const bool drive = path.size() > 2 && isalpha((unsigned char)path[0]) &&
-                       path[1] == ':' && (path[2] == '\\' || path[2] == '/');
-    if (!unc && !drive) {
-        if (why) *why = "bad_arg: path must be absolute";
-        return false;
-    }
-    return true;
-}
 #include <vector>
-#include <cctype>
 
 // Line number out of a Lua error string ("[string \"...\"]:12: syntax error
 // near 'x'"), 0 when absent. Cheap scan, no regex dependency.
@@ -270,8 +224,8 @@ void MainWindow::registerHostOps()
     });
 
     // Write/Exec gate: evaluated on the UI THREAD inside applyPacket (M4,
-    // m026 audit) - the closure below walks m_tabsList / doc->isEditable(),
-    // state the UI thread mutates without a lock, so it must never run on
+    // m026 audit) - the closure below walks m_tabsList / document lock state,
+    // which the UI thread mutates without a lock, so it must never run on
     // the dispatcher's thread (e.g. the MCP stdio endpoint). An earlier
     // version evaluated it at dispatch time for queue-race reasons; that
     // reasoning was backwards and traded one race for a worse one.
@@ -287,10 +241,11 @@ void MainWindow::registerHostOps()
     // its first act, so a stale gate fails SAFE (no writes) instead of
     // dereferencing freed memory.
     std::shared_ptr<std::atomic<bool>> alive = m_alive;
-    reg.setWriteGate([this, alive]() {
+    reg.setWriteGate([this, alive](const std::string &opName) {
         if (!alive->load()) return false;   // the owning window is gone
         Tab *t = activeTab();
         if (!t || !t->doc) return true;
+        if (opName == "doc.save") return !t->doc->isReadOnly();
         return t->doc->isEditable();
     });
 
@@ -581,12 +536,12 @@ void MainWindow::registerHostOps()
              "Open a file path in THIS window (reuses an already-open tab). Never opens "
              "a second window and never prompts: refuses when the active document has "
              "unsaved changes. Returns true.",
-             {{"path", "string", "absolute file path"}},
+             {{"path", "string", "absolute safe Windows file path"}},
              OpPerm::Write,
              [this](const std::map<std::string, OpValue> &a) -> OpOutcome {
         const std::string &path = a.at("path").getString();
         std::string why;
-        if (!hostPathAllowed(path, &why)) return OpOutcome::fail(why);
+        if (!hostFilePathAllowed(path, &why)) return OpOutcome::fail(why);
         std::string err;
         if (!openFileForHost(path.c_str(), &err))
             return OpOutcome::fail(err.empty() ? std::string("io: cannot open the file") : err);
@@ -987,8 +942,9 @@ void MainWindow::registerHostOps()
              "Last assistant reply in the built-in AI chat log (\"\" when none). Returns str.",
              {},
              OpPerm::Read,
-             [](const std::map<std::string, OpValue> &) -> OpOutcome {
-        FILE *fp = _wfopen(ai_chat_log::defaultLogPath().c_str(), L"rb");
+             [this](const std::map<std::string, OpValue> &) -> OpOutcome {
+        const std::wstring logPath = aiChatLogPath();
+        FILE *fp = _wfopen(logPath.c_str(), L"rb");
         if (!fp) return OpOutcome::success(OpValue::makeStr(std::string()));
         std::string raw;
         {

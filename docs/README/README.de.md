@@ -5,8 +5,8 @@
 
 ---
 
-**⬇️ herunterladen 1.2.0: [Gitee](https://gitee.com/qiuzongman/pecia/releases/download/1.2.0/Pecia_x64_1.2.0.zip)**
- ｜ **[GitHub](https://github.com/zongmanqiu/Pecia/releases/download/1.2.0/Pecia_x64_1.2.0.zip)**
+**⬇️ herunterladen 1.3.0: [Gitee](https://gitee.com/qiuzongman/pecia/releases/download/1.3.0/Pecia_x64_1.3.0.zip)**
+ ｜ **[GitHub](https://github.com/zongmanqiu/Pecia/releases/download/1.3.0/Pecia_x64_1.3.0.zip)**
 
 > Repo: [Gitee](https://gitee.com/qiuzongman/pecia) | [GitHub](https://github.com/zongmanqiu/Pecia)
 
@@ -46,7 +46,7 @@
 REM Nach dem Herunterladen des Quellcodes einfach dieses eine Skript doppelklicken.
 REM Es führt der Reihe nach aus: 1 Toolchain-Check → 2 Herunterladen von 6 Drittanbieter-Bibliotheken → 3 Anwenden von Patches →
 REM 4 cargo fetch + Kompilieren zweier Rust-FFIs → 5 Kompilieren von FLTK + CMake-Kompilierung von Pecia →
-REM Ausführen von 36 Unit-Tests.
+REM Standard: 33 Tests ohne Fenster; PECIA_GUI_TESTS=1 führt alle 37 aus (GUI + echtes MCP).
 REM Die Dauer des ersten Builds hängt von Netzwerk und Hardware ab; danach wird Cache wiederverwendet, inkrementelle Kompilierung + Test dauert ca. 1-2 Minuten.
 build\full.bat
 ```

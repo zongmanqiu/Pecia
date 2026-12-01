@@ -68,27 +68,6 @@ int MainWindow::handle(int event) {
         }
     }
 
-    // --- Tab strip right-click context menu ---
-    // Fl_Tabs only handles the left button; right-clicks bubble up to the
-    // window. Hit-test the tab header strip here (TABS_H from Layout.h;
-    // Fl_Tabs::tab_height() itself is protected) and open the context
-    // menu (close others / copy path) for the tab under the cursor.
-    if (event == FL_PUSH && Fl::event_button() == FL_RIGHT_MOUSE && m_tabs &&
-        m_cfg && m_cfg->getMultiTab()) {
-        int mx = Fl::event_x(), my = Fl::event_y();
-        if (mx >= m_tabs->x() && mx < m_tabs->x() + m_tabs->w() &&
-            my >= m_tabs->y() && my < m_tabs->y() + TABS_H) {
-            if (Fl_Widget *tab = m_tabs->which(mx, my)) {
-                for (int i = 0; i < (int)m_tabsList.size(); ++i) {
-                    if (m_tabsList[i].page == tab) {
-                        showTabContextMenu(i);
-                        return 1;
-                    }
-                }
-            }
-        }
-    }
-
     // --- Global shortcut dispatch ---
     // We handle FL_KEYDOWN AND FL_SHORTCUT (which is the menu shortcut
     // event). Catching both ensures shortcuts work even when the
@@ -202,6 +181,43 @@ int MainWindow::handle(int event) {
     int result = Fl_Double_Window::handle(event);
 
     return result;
+}
+
+bool MainWindow::nativeEditorShortcutAllowed(int key, unsigned mods) const {
+    struct NativeEditorKey {
+        int key;
+        unsigned mods;
+        const char *id;
+        int factoryKey;
+        unsigned factoryMods;
+    };
+    static const NativeEditorKey keys[] = {
+        { 'z', FL_CTRL, "menu.edit.undo", 'z', FL_CTRL },
+        { 'z', FL_CTRL | FL_SHIFT, "menu.edit.redo", 'y', FL_CTRL },
+        { 'y', FL_CTRL, "menu.edit.redo", 'y', FL_CTRL },
+        { '/', FL_CTRL, "menu.edit.undo", 'z', FL_CTRL },
+        { '?', FL_CTRL, "menu.edit.redo", 'y', FL_CTRL },
+        { 'x', FL_CTRL, "menu.edit.cut", 'x', FL_CTRL },
+        { FL_Delete, FL_SHIFT, "menu.edit.cut", 'x', FL_CTRL },
+        { 'c', FL_CTRL, "menu.edit.copy", 'c', FL_CTRL },
+        { FL_Insert, FL_CTRL, "menu.edit.copy", 'c', FL_CTRL },
+        { 'v', FL_CTRL, "menu.edit.paste", 'v', FL_CTRL },
+        { FL_Insert, FL_SHIFT, "menu.edit.paste", 'v', FL_CTRL },
+        { 'a', FL_CTRL, "menu.edit.selectall", 'a', FL_CTRL },
+    };
+    for (const auto &entry : keys) {
+        if (entry.key != key || entry.mods != mods) continue;
+        if (m_shortcutRegistry.boundTo(entry.id, key, mods)) return true;
+        if ((entry.key != entry.factoryKey || entry.mods != entry.factoryMods) &&
+            m_shortcutRegistry.boundTo(entry.id, entry.factoryKey, entry.factoryMods))
+            return true;
+        return false;
+    }
+    return true;
+}
+
+bool MainWindow::hasShortcutBinding(int key, unsigned mods) const {
+    return m_shortcutRegistry.find(key, mods) != nullptr;
 }
 
 int MainWindow::dispatchShortcut(int key, int state) {

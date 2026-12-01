@@ -5,8 +5,8 @@
 
 ---
 
-**⬇️ ダウンロード 1.2.0: [Gitee](https://gitee.com/qiuzongman/pecia/releases/download/1.2.0/Pecia_x64_1.2.0.zip)**
- ｜ **[GitHub](https://github.com/zongmanqiu/Pecia/releases/download/1.2.0/Pecia_x64_1.2.0.zip)**
+**⬇️ ダウンロード 1.3.0: [Gitee](https://gitee.com/qiuzongman/pecia/releases/download/1.3.0/Pecia_x64_1.3.0.zip)**
+ ｜ **[GitHub](https://github.com/zongmanqiu/Pecia/releases/download/1.3.0/Pecia_x64_1.3.0.zip)**
 
 > リポジトリ: [Gitee](https://gitee.com/qiuzongman/pecia) | [GitHub](https://github.com/zongmanqiu/Pecia)
 
@@ -46,7 +46,7 @@
 REM ソースコードをダウンロード後、このスクリプトをダブルクリックするだけです。
 REM 以下の順序で実行されます：① ツールチェーン検査 → ② サードパーティライブラリ6つのダウンロード → ③ パッチ適用 →
 REM ④ cargo fetch + Rust FFI 2つのコンパイル → ⑤ FLTK + CMake で Pecia をビルド →
-REM 36件のユニットテストを実行。
+REM 既定は窓なし33件。PECIA_GUI_TESTS=1 でGUIと実MCPを含む37件を実行。
 REM 初回の所要時間はネットワークとマシンに依存。2回目以降はキャッシュを再利用し、
 REM インクリメンタルビルド + テストで約1〜2分。
 build\full.bat

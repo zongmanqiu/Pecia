@@ -229,11 +229,14 @@ FLTK 从旧源码重编、源码随后恢复，而 `5_build_pecia.bat` 看到"�
    > 不再全量重编。`ensure_header_deps.ps1` 仅保留为手动清理工具，构建脚本不再调用。
    > 历史：旧做法依赖 `.obj.d`，但 `cl /utf-8` 输出 UTF-8、CMake 写入 ANSI，
    > 前缀永不匹配（`.obj.d` 全空），陈旧对象按旧类布局访问新头文件会 0xC0000005。
-6. `[7/7]` `ctest --output-on-failure` 运行全部单元测试。
+6. `[7/7]` 默认 `ctest -LE gui --output-on-failure` 运行 33 项无窗口门禁；
+   设 `PECIA_GUI_TESTS=1` 时运行完整 37 项（含 4 项 GUI），并自动设置
+   `PECIA_MCP_GATE=1`，不会把 MCP 握手自身的 `SKIP` 当作通过。
    **这一步是门禁（GATE），不是报告**：任一测试失败 → 脚本 `exit /b 1`，
    `full.bat` 随即中止并报 `[ERROR] 5_build_pecia.bat shi bai`。
-   > 理由：`README.md` / `目录结构说明.md` / 本文档都把"全部测试全绿"
-   > 当作可交付标准，所以测试红了就不该报"全部完成"。
+   > 理由：默认门禁避免可见窗口和重型 GUI 冒烟；完整发布仍要求 37 项全绿，
+   > `full.bat` 同时设置 `PECIA_MCP_GATE=1`，让 MCP 握手真正启动 Pecia，
+   > 不能把测试自身的 `SKIP` 当作通过。
    > 只想快速编一遍不看测试：设 `PECIA_SKIP_TESTS=1`（如
    > `set PECIA_SKIP_TESTS=1 && 5_build_pecia.bat`）。
 
@@ -253,6 +256,8 @@ FLTK 从旧源码重编、源码随后恢复，而 `5_build_pecia.bat` 看到"�
 | `PECIA_SKIP_PATCH=1` | ⑤ 不再重复跑 ③ |
 | `PECIA_SKIP_RUST=1` | ⑤ 不再重复跑 ④ |
 | `PECIA_SKIP_TESTS=1` | ⑤ 只编译不跑 `ctest`（快速本地迭代用） |
+| `PECIA_GUI_TESTS=1` | ⑤ 运行完整 37 项（含 4 项 GUI），自动启用真实 MCP 握手；`full.bat` 也设置 |
+| `PECIA_MCP_GATE=1` | MCP stdio 握手测试真正启动 Pecia；完整 GUI 门禁与 `full.bat` 自动设置 |
 
 ### 可选：只重编 Rust FFI（`4_build_rust.bat`）
 若只改了 FFI 壳代码，可直接跑它，跳过 FLTK/Pecia 重编。
@@ -273,7 +278,7 @@ FLTK 从旧源码重编、源码随后恢复，而 `5_build_pecia.bat` 看到"�
 build/
 ├── Pecia.exe          主程序（AI 对话是同进程窗口，m025 起不再各自一个 exe；
 │                      Lua 无窗口，草稿在 script.last.txt，m037）
-├── test_*.exe         ×36 单元测试可执行（含 test_docs 文档一致性门禁）
+├── test_*.exe         ×34 单元测试可执行；CTest 共 37 项（含 MCP 握手）
 ├── lang/  theme/  script/  运行时资源（构建时从 main/ 复制）
 ├── LICENSE / THIRD-PARTY-NOTICES.md   （由 CMake 目标 pecia_copy_licenses 复制）
 └── licenses/          各直接链接库的许可证原文（自 .thirdparty/ 拷贝 ×7）
@@ -290,7 +295,7 @@ build/
 （注意上游文件名不统一：FLTK 是 `COPYING`、Lua 的 MIT 声明在 `doc/readme.html`）。
 **因此 `build/` 目录本身即可直接分发**，与 `release/` 内容一致。
 
-- **质量门禁**：零警告（`/W4 /WX`）、36 个测试全绿、文档一致性（`test_docs`）通过。
+- **质量门禁**：零警告（`/W4 /WX`）、默认 33 项无窗口门禁通过；完整发布另跑 37 项全绿（含真实 MCP 握手），文档一致性（`test_docs`）通过。
 - **分发打包**：本仓库不提供打包脚本，**手动**把上列内容（去掉 `test_*.exe`）
   复制到 `release/<版本>/` 并压成 `Pecia_x64_<版本>.zip`；命名规则见
   `docs/RELEASE_CHECKLIST.md` 第三节，写错会让自动更新 404。

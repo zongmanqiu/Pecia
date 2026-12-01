@@ -17,6 +17,7 @@ REM   PECIA_CHAINED=1      suppress the final "press any key" (set by full.bat)
 REM   PECIA_SKIP_PATCH=1   do not re-run 3_patch.bat (full.bat already did)
 REM   PECIA_SKIP_RUST=1    do not re-run 4_build_rust.bat (full.bat already did)
 REM   PECIA_SKIP_TESTS=1   compile only, skip ctest (quick local iteration)
+REM   PECIA_GUI_TESTS=1   run the full 37-test release gate (GUI + real MCP)
 REM
 REM Run from main\build\. Plain cmd is fine.
 REM ============================================================================
@@ -274,9 +275,9 @@ echo   gou jian wan cheng
 echo.
 
 REM ---- 5. tests --------------------------------------------------------------
-REM ctest is a GATE, not a report: docs (README / 目录结构说明.md / build_readme.md)
-REM all call "36 tests green" an admission criterion, so a failing test must fail
-REM the build. Set PECIA_SKIP_TESTS=1 to run the compile only (quick local loop).
+REM ctest is a GATE, not a report. The default gate excludes tests labelled gui so
+REM normal builds create no visible windows. Set PECIA_GUI_TESTS=1 for the full
+REM 37-test release gate, or PECIA_SKIP_TESTS=1 for compile-only iteration.
 if "%PECIA_SKIP_TESTS%"=="1" (
     echo [7/7] ce shi - tiao guo - PECIA_SKIP_TESTS=1
     echo.
@@ -289,8 +290,14 @@ if "%PECIA_SKIP_TESTS%"=="1" (
     exit /b 0
 )
 
-echo [7/7] yun xing ce shi...
-ctest --output-on-failure
+if "%PECIA_GUI_TESTS%"=="1" (
+    echo [7/7] yun xing wan zheng ce shi - bao kuo GUI he zhen shi MCP...
+    set "PECIA_MCP_GATE=1"
+    ctest --output-on-failure
+) else (
+    echo [7/7] yun xing wu chuang kou ce shi - gui ce shi tiao guo...
+    ctest -LE gui --output-on-failure
+)
 if !ERRORLEVEL! neq 0 (
     echo.
     echo   [ERROR] ce shi shi bai - gou jian bu tong guo

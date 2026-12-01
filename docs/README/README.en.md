@@ -5,8 +5,8 @@
 
 ---
 
-**⬇️ Download 1.2.0: [Gitee](https://gitee.com/qiuzongman/pecia/releases/download/1.2.0/Pecia_x64_1.2.0.zip)**
- ｜ **[GitHub](https://github.com/zongmanqiu/Pecia/releases/download/1.2.0/Pecia_x64_1.2.0.zip)**
+**⬇️ Download 1.3.0: [Gitee](https://gitee.com/qiuzongman/pecia/releases/download/1.3.0/Pecia_x64_1.3.0.zip)**
+ ｜ **[GitHub](https://github.com/zongmanqiu/Pecia/releases/download/1.3.0/Pecia_x64_1.3.0.zip)**
 
 > Repo: [Gitee](https://gitee.com/qiuzongman/pecia) | [GitHub](https://github.com/zongmanqiu/Pecia)
 
@@ -46,8 +46,8 @@
 REM After downloading the source, just double-click this single script.
 REM It runs everything in sequence: 1 check toolchain → 2 download 6 third-party libraries → 3 apply patches →
 REM 4 cargo fetch + compile two Rust FFI libraries → 5 compile FLTK + CMake builds Pecia →
-REM run 36 unit tests.
-REM First build time depends on network and machine; subsequent builds reuse the cache, incremental compile + test takes about 1-2 minutes.
+REM default: 33 windowless checks; PECIA_GUI_TESTS=1 also enables the real MCP gate and runs all 37.
+REM First build time depends on network and machine; subsequent builds reuse the cache, and incremental compile + default tests take about 1-2 minutes.
 build\full.bat
 ```
 

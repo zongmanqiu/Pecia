@@ -22,22 +22,40 @@
 // layout/paint contracts live in the per-module gates (vscroll_geom,
 // vscroll_reach, export_e2e, match_highlight).
 
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+
+#include <atomic>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
+
 #include "test_assert.h"
 #include "core/HostOps.h"
 #include <map>
 
 #include "core/Config.h"
+#include "core/DraftStore.h"
 #include "core/I18n.h"
+#include "core/OpLog.h"
 #include "core/Theme.h"
 #include "ui/Layout.h"
 #include "ui/MainWindow.h"
+#include "ui/ShortcutDialog.h"
 #include "editor/Document.h"
 #include "editor/Editor.h"
 #include "ui/SidePanel.h"
+#include "ui/TitleBar.h"
 #include "AIChat/AIChatPane.h"
+#include "AIChat/AiChatLog.h"
 #include "ui/SmokeTest.h"
 #include "ui/ScriptDialogs.h"
+#include "script/ScriptManager.h"
 #include "mdview/container.h"
+#include "mdview/image_export.h"
 #include "mdview/preview_panel.h"
 
 #include <FL/Fl.H>
@@ -68,19 +86,16 @@
 #include <windows.h>
 
 namespace fs = std::filesystem;
+static fs::path g_smokeRoot;
 
-// MainWindow creates its Config through the production default constructor,
-// which resolves to <exe dir>/settings.ini - here that is build/settings.ini,
-// the same file a developer's Pecia.exe uses. Constructing the window writes
-// theme.name into it, so without this guard running the test would quietly
-// rewrite the local build's theme choice. Snapshot the two config files and
-// put them back on scope exit (including on a failed CHECK that returns early).
+// Nested test cases temporarily change keys in the shared scratch config.
+// Snapshot those two files and restore them on scope exit so one case cannot
+// silently change the next case's inputs.
 class ScopedConfigBackup {
 public:
     ScopedConfigBackup() {
-        wchar_t exe[MAX_PATH];
-        if (!GetModuleFileNameW(nullptr, exe, MAX_PATH)) return;
-        m_dir = fs::path(exe).parent_path();
+        if (g_smokeRoot.empty()) return;
+        m_dir = g_smokeRoot;
         for (const char *n : {"settings.ini", "recent file.ini"}) {
             const fs::path p = m_dir / n;
             std::error_code ec;
@@ -92,19 +107,20 @@ public:
             m_saved.push_back({p, data});
         }
     }
-    ~ScopedConfigBackup() {
+    ~ScopedConfigBackup() { restoreNow(); }
+    void restoreNow() {
         std::error_code ec;
         for (const auto &kv : m_saved) {
             std::ofstream out(kv.first, std::ios::binary | std::ios::trunc);
             if (out) out.write(kv.second.data(), (std::streamsize)kv.second.size());
         }
+        m_saved.clear();
     }
 
-    // Force a key to a value in <exe dir>/settings.ini.
+    // Force a key in the scratch settings.ini shared by this test process.
     //
-    // The window's behaviour depends on settings.ini next to the exe
-    // (MainWindow builds its own Config from it), so a leftover value
-    // on a developer's machine silently changes what the test asserts.
+    // A leftover value from an earlier case would otherwise silently change
+    // what the next case asserts.
     // multi_tab=1 in particular: newFile() then ADDS a tab instead of
     // replacing the current one, so "close the last tab -> the window
     // hides" no longer holds and the test fails for reasons that have
@@ -116,9 +132,11 @@ public:
         {
             std::ifstream in(p, std::ios::binary);
             if (!in) {
-                // No settings.ini yet: create a minimal one.
+                // No settings.ini yet: create a minimal one WITH the [Settings]
+                // section header — without it Config's parser sees no section
+                // and treats the key as missing, overwriting it with a default.
                 std::ofstream out(p, std::ios::binary | std::ios::trunc);
-                out << key << "=" << value << "\n";
+                out << "[Settings]\n" << key << "=" << value << "\n";
                 return;
             }
             data.assign((std::istreambuf_iterator<char>(in)),
@@ -156,10 +174,137 @@ private:
     std::vector<std::pair<fs::path, std::string>> m_saved;
 };
 
+class SmokeMainWindow : public MainWindow {
+public:
+    SmokeMainWindow(int w, int h, const char *title, fs::path draftRoot = {})
+        : MainWindow(w, h, title,
+                     draftRoot.empty() ? g_smokeRoot / "pecia-drafts" : std::move(draftRoot),
+                     g_smokeRoot, g_smokeRoot / "temp",
+                     (g_smokeRoot / "ai_chat.txt").wstring()) {}
+};
+
+struct MainWindowSmokeAccess {
+    static Editor *activeEditor(MainWindow &w) {
+        MainWindow::Tab *tab = w.activeTab();
+        return tab ? tab->editor : nullptr;
+    }
+    static void applyShortcuts(MainWindow &w) { w.applyShortcuts(); }
+    static std::vector<ShortcutDialogRow> shortcutRows(MainWindow &w) {
+        return w.buildShortcutRows();
+    }
+    static void syncPreviewMenu(MainWindow &w) { w.syncPreviewMenu(); }
+    static void runScrollSync(MainWindow &w) { MainWindow::scrollSyncCb(&w); }
+    static const std::string &previewDir(MainWindow &w) { return w.m_previewDir; }
+    static Fl_Menu_Item *menuItem(MainWindow &w, const char *key) {
+        for (const MainWindow::MenuKeyEntry &entry : w.m_menuKeys)
+            if (entry.key && std::strcmp(entry.key, key) == 0) return entry.item;
+        return nullptr;
+    }
+    static int buildContextMenu(MainWindow &w, Fl_Menu_Item *out, int cap,
+                                bool readOnly,
+                                std::vector<const Fl_Menu_Item *> *sources) {
+        return w.buildContextMenu(out, cap, readOnly, sources);
+    }
+    static void selectContextMenuItem(MainWindow &w, const Fl_Menu_Item *hit,
+                                      const Fl_Menu_Item *source) {
+        w.dispatchContextMenuSelection(hit, source);
+    }
+    static void syncAutoRefreshMenu(MainWindow &w) { w.syncAutoRefreshMenu(); }
+    static void restoreScrollSync(MainWindow &w, bool on) {
+        w.m_scrollSyncEnabled = on;
+        if (on) w.startScrollSync();
+        else w.stopScrollSync();
+        w.m_cfg->setPreviewScrollSync(on);
+    }
+    static void applyShortcutChanges(MainWindow &w) { w.applyShortcutChanges(); }
+    static int tabCount(MainWindow &w) { return (int)w.m_tabsList.size(); }
+    static int addTab(MainWindow &w, Document *doc, const char *label) {
+        return w.addTab(doc, label);
+    }
+    static void switchToTab(MainWindow &w, int index) { w.switchToTab(index); }
+    static bool detachExtraTabs(MainWindow &w) {
+        return w.detachExtraTabsToNewWindows();
+    }
+    static void windowClose(MainWindow &w) { MainWindow::cbWindowClose(nullptr, &w); }
+};
+
 // Pump the event loop briefly so the 0-second startup timers (firstFrameFixCb /
 // fixTaskbarCb, which finish the frame + shadow hand-off) actually run. Using
 // Fl::wait with a small timeout keeps the test headless-ish: no user input.
 static void settle(double seconds = 0.05) { Fl::wait(seconds); }
+
+static void settleElapsed(double seconds)
+{
+    // Fl::wait(timeout) pumps once on Windows rather than waiting for the timeout.
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::duration<double>(seconds);
+    while (std::chrono::steady_clock::now() < deadline)
+        Fl::wait(0.05);
+}
+
+static void test_mainwindow_runtime_paths_are_isolated()
+{
+    const fs::path scratch = fs::temp_directory_path() /
+        ("pecia-smoke-paths-" + std::to_string(GetCurrentProcessId()) + "-" +
+         std::to_string(GetTickCount64()));
+    std::error_code ec;
+    fs::create_directories(scratch, ec);
+    CHECK(!ec);
+
+    wchar_t exe[MAX_PATH];
+    GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    const fs::path realSettings = fs::path(exe).parent_path() / "settings.ini";
+    const bool realSettingsExists = fs::exists(realSettings, ec);
+    CHECK(!ec);
+    fs::file_time_type realSettingsTime{};
+    std::string realSettingsContent;
+    if (realSettingsExists) {
+        realSettingsTime = fs::last_write_time(realSettings, ec);
+        CHECK(!ec);
+        std::ifstream in(realSettings, std::ios::binary);
+        realSettingsContent.assign((std::istreambuf_iterator<char>(in)),
+                                    std::istreambuf_iterator<char>());
+        CHECK(in);
+    }
+
+    {
+        MainWindow w(800, 600, "smoke-runtime-paths", scratch / "pecia-drafts", scratch,
+                     scratch / "temp", (scratch / "ai_chat.txt").wstring());
+        w.show();
+        w.newFile();
+        CHECK(w.insertAiText("# Isolated runtime paths\n\nBody.\n"));
+        MainWindow::cbTogglePreviewOnly(&w, &w);
+        MainWindow::cbAIChat(&w, &w);
+        settle(0.2);
+
+        CHECK(fs::exists(scratch / "settings.ini", ec));
+        CHECK(!ec);
+        CHECK(w.m_aiChat != nullptr);
+        if (w.m_aiChat)
+            CHECK(w.m_aiChat->logPath() == (scratch / "ai_chat.txt").wstring());
+        CHECK(w.sendToAiChat("isolated chat send", nullptr));
+        CHECK(fs::exists(scratch / "ai_chat.txt", ec));
+        CHECK(!ec);
+        CHECK(!fs::exists(g_smokeRoot / "wrong-ai-chat.txt", ec));
+        CHECK(!ec);
+        const std::string &previewDir = MainWindowSmokeAccess::previewDir(w);
+        CHECK(previewDir.rfind((scratch / "temp").string(), 0) == 0);
+        if (realSettingsExists) {
+            CHECK(fs::last_write_time(realSettings, ec) == realSettingsTime);
+            CHECK(!ec);
+            std::ifstream after(realSettings, std::ios::binary);
+            const std::string afterContent((std::istreambuf_iterator<char>(after)),
+                                             std::istreambuf_iterator<char>());
+            CHECK(after);
+            CHECK(afterContent == realSettingsContent);
+        } else {
+            CHECK(!fs::exists(realSettings, ec));
+            CHECK(!ec);
+        }
+        w.hide();
+    }
+    fs::remove_all(scratch, ec);
+}
 
 // ---------------------------------------------------------------------------
 // m025 gate: a window that dies with its preview OPEN must take the panel
@@ -174,7 +319,7 @@ static void test_preview_panel_dies_with_window()
 {
     std::fprintf(stderr, "[gate] preview_teardown\n");
     {
-        MainWindow w(800, 600, "smoke-preview-teardown");
+        SmokeMainWindow w(800, 600, "smoke-preview-teardown");
         w.show();
         settle();
         CHECK(w.insertAiText("# Teardown sample\n\nBody text.\n"));
@@ -183,7 +328,7 @@ static void test_preview_panel_dies_with_window()
     }
     // 面板若还活着，它的 30ms 泵就落在这几次事件循环里。
     for (int i = 0; i < 6; ++i) Fl::wait(0.1);
-    MainWindow after(640, 480, "smoke-after-teardown");
+    SmokeMainWindow after(640, 480, "smoke-after-teardown");
     after.show();
     settle(0.2);
     CHECK(after.visible());
@@ -219,7 +364,7 @@ static void test_columns_independent()
     std::string md = "# Column sample\n\n";
     for (int i = 1; i <= 60; ++i)
         md += "## Section " + std::to_string(i) + "\n\nBody text.\n\n";
-    MainWindow w(1200, 700, "smoke-columns");
+    SmokeMainWindow w(1200, 700, "smoke-columns");
     w.show();
     settle();
     CHECK(w.insertAiText(md));
@@ -366,27 +511,38 @@ static void test_columns_independent()
     std::fprintf(stderr, "c.9\n");
     // 9. The wheel scrolls the column under the pointer, not the other one.
     {
-        settle(0.3);              // a render still landing would move scroll_y
-        const int beforePrev = panel->view()->scroll_y();
-        const int aiMid = w.m_aiChat->x() + w.m_aiChat->w() / 2;
-        const int prevMid = panel->view()->x() + panel->view()->w() / 2;
-        Fl::e_dy = 3;
-        Fl::e_x = aiMid;
-        Fl::e_y = w.m_aiChat->y() + 40;
-        Fl::e_state = 0;
-        static_cast<Fl_Widget *>(&w)->handle(FL_MOUSEWHEEL);
-        settle();
-        const int afterChat = panel->view()->scroll_y();
-        CHECK(afterChat == beforePrev);                      // chat, not preview
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while ((!panel->hasContent() || panel->view()->content_height() <= panel->view()->h())
+               && std::chrono::steady_clock::now() < deadline)
+            Fl::wait(0.02);
+        const bool scrollable = panel->hasContent()
+                             && panel->view()->content_height() > panel->view()->h();
+        CHECK(scrollable);
+        std::fprintf(stderr, "wheel ready: content=%d height=%d viewport=%d\n",
+                     panel->hasContent() ? 1 : 0,
+                     panel->view()->content_height(), panel->view()->h());
+        if (scrollable) {
+            const int beforePrev = panel->view()->scroll_y();
+            const int aiMid = w.m_aiChat->x() + w.m_aiChat->w() / 2;
+            const int prevMid = panel->view()->x() + panel->view()->w() / 2;
+            Fl::e_dy = 3;
+            Fl::e_x = aiMid;
+            Fl::e_y = w.m_aiChat->y() + 40;
+            Fl::e_state = 0;
+            static_cast<Fl_Widget *>(&w)->handle(FL_MOUSEWHEEL);
+            settle();
+            const int afterChat = panel->view()->scroll_y();
+            CHECK(afterChat == beforePrev);                  // chat, not preview
 
-        Fl::e_x = prevMid;                                   // over the preview
-        static_cast<Fl_Widget *>(&w)->handle(FL_MOUSEWHEEL);
-        settle();
-        const int afterPrev = panel->view()->scroll_y();
-        CHECK(afterPrev > beforePrev);
-        std::fprintf(stderr, "wheel band: prev=%d chatX=%d prevX=%d afterChat=%d afterPrev=%d\n",
-                     beforePrev, aiMid, prevMid, afterChat, afterPrev);
-        Fl::e_dy = 0;
+            Fl::e_x = prevMid;                               // over the preview
+            static_cast<Fl_Widget *>(&w)->handle(FL_MOUSEWHEEL);
+            settle();
+            const int afterPrev = panel->view()->scroll_y();
+            CHECK(afterPrev > beforePrev);
+            std::fprintf(stderr, "wheel band: prev=%d chatX=%d prevX=%d afterChat=%d afterPrev=%d\n",
+                         beforePrev, aiMid, prevMid, afterChat, afterPrev);
+            Fl::e_dy = 0;
+        }
     }
 
     std::fprintf(stderr, "c.10\n");
@@ -789,9 +945,12 @@ static void test_preview_toggle_gdi() {
     // dir, so writing there dropped a stray index.html beside Pecia.exe -
     // which then ends up in the release package.
     std::error_code ec;
-    const std::string buildDir =
-        (fs::temp_directory_path() / "pecia_smoke_preview").string();
+    const fs::path previewScratch = fs::temp_directory_path() /
+        ("pecia_smoke_preview-" + std::to_string(GetCurrentProcessId()) + "-" +
+         std::to_string(GetTickCount64()));
+    const std::string buildDir = previewScratch.string();
     fs::create_directories(buildDir, ec);
+    CHECK(!ec);
 
     // Warm-up: the first cycle populates one-time process caches (fonts,
     // theme), which must not count against the toggle loop.
@@ -817,6 +976,8 @@ static void test_preview_toggle_gdi() {
     // build stays flat. The bound is loose enough for driver-level jitter
     // but far below the leak rate.
     CHECK(after - base <= 8);
+    fs::remove_all(previewScratch, ec);
+    if (ec) CHECK(false);
 }
 
 // ---------------------------------------------------------------------------
@@ -830,7 +991,7 @@ static void test_preview_toggle_gdi() {
 static void test_preview_only_menu_and_status()
 {
     std::fprintf(stderr, "[gate] preview_only_menu\n");
-    MainWindow w(800, 600, "smoke-preview-only");
+    SmokeMainWindow w(800, 600, "smoke-preview-only");
     w.show();
     settle();
 
@@ -894,15 +1055,23 @@ static void test_preview_only_menu_and_status()
         CHECK(bright == 2);
     }
 
-    // 状态栏：编码与大小里都没有冒号，所以"整串不含 ':'"就是没有 line:col
-    // （经窗口自己的取文本接口读，不再在控件树里找 "Size"——状态栏是本地化的，
-    //   按内容找只在一个语言下成立）
+    // 样本是 34 个 ASCII 字节；大小标签已删除，状态栏必须以裸字节数段结尾。
+    // 旧实现会在分隔空格与数值之间插入 Size/大小，因此这条断言会红。
+    auto checkBareSizeAtEnd = [&w]() {
+        const std::string bar = w.statusBarText();
+        const std::string suffix = "     34 B";
+        CHECK(bar.size() >= suffix.size());
+        CHECK(bar.compare(bar.size() - suffix.size(), suffix.size(), suffix) == 0);
+    };
+
+    // 状态栏：编码与字节数里都没有冒号，所以"整串不含 ':'"就是没有 line:col
+    // （经窗口自己的取文本接口读，不在控件树里按本地化文案查找）
     w.tick();
+    checkBareSizeAtEnd();
     {
         const std::string bar = w.statusBarText();
         CHECK(!bar.empty());
         CHECK(std::strchr(bar.c_str(), ':') == nullptr);
-        CHECK(std::strstr(bar.c_str(), I18n::get("status.size")) != nullptr);
     }
 
     // 退出仅预览：菜单栏全部恢复可用，状态栏回到 line:col
@@ -914,6 +1083,7 @@ static void test_preview_only_menu_and_status()
             if (it->flags & FL_MENU_INACTIVE) ++stillGray;
     CHECK(stillGray == 0);
     w.tick();
+    checkBareSizeAtEnd();
     {
         const std::string bar = w.statusBarText();
         CHECK(!bar.empty());
@@ -948,7 +1118,7 @@ static Editor *findEditor(Fl_Group *g)
 static void test_preview_only_edit_lock()
 {
     std::fprintf(stderr, "[gate] preview_only_lock\n");
-    MainWindow w(800, 600, "smoke-preview-only-lock");
+    SmokeMainWindow w(800, 600, "smoke-preview-only-lock");
     w.show();
     settle();
     CHECK(w.insertAiText("# Locked sample\n\nBody text.\n"));
@@ -1036,7 +1206,7 @@ static void test_host_lua_ops()
         return o.ok ? o.value.getString() : std::string("<ERR>");
     };
 
-    MainWindow w(900, 650, "smoke-lua-ops");
+    SmokeMainWindow w(900, 650, "smoke-lua-ops");
     w.show();
     settle();
     CHECK(w.insertAiText("# Ops sample\n\nBody text.\n", nullptr));
@@ -1298,6 +1468,51 @@ static void test_host_lua_ops()
         CHECK(o.err.find("not_found:") == 0);
     }
 
+    // ---- script.run: a file outside the installed catalog cannot run -----
+    {
+        ScriptCatalog cat = scriptManagerScan();
+        CHECK(!cat.rootPath.empty());
+        if (!cat.rootPath.empty()) {
+            fs::path parent = fs::path(cat.rootPath).parent_path();
+            if (parent.empty()) parent = ".";
+            wchar_t tempPath[MAX_PATH] = {};
+            const BOOL made = GetTempFileNameW(parent.wstring().c_str(), L"psr", 0, tempPath);
+            CHECK(made != 0);
+            if (made) {
+                fs::path reserved(tempPath);
+                fs::path scriptPath = reserved;
+                scriptPath += ".lua";
+                std::error_code ec;
+                fs::rename(reserved, scriptPath, ec);
+                CHECK(!ec);
+                if (!ec) {
+                    struct Cleanup {
+                        fs::path path;
+                        ~Cleanup() { std::error_code ignored; fs::remove(path, ignored); }
+                    } cleanup{scriptPath};
+                    bool wrote = false;
+                    {
+                        std::ofstream out(scriptPath, std::ios::binary | std::ios::trunc);
+                        out << "return 'ESCAPED'";
+                        wrote = out.good();
+                    }
+                    CHECK(wrote);
+                    if (wrote) {
+                        const std::string before = docText();
+                        std::map<std::string, OpValue> a;
+                        a["name"] = OpValue::makeStr("../" + scriptPath.stem().string());
+                        OpOutcome o = call("script.run", a);
+                        CHECK(!o.ok);
+                        CHECK(o.err.find("not_found:") == 0);
+                        CHECK(docText() == before);
+                    }
+                } else {
+                    fs::remove(reserved, ec);
+                }
+            }
+        }
+    }
+
     // ---- doc.api: the loop's very first step ------------------------------
     // The instructions tell every agent to read lua_api.txt before writing a
     // script. It ships as script/lua_api.txt (RELEASE_CHECKLIST §三), not next
@@ -1342,9 +1557,19 @@ static void test_host_lua_ops_locked()
         return o.ok ? o.value.getString() : std::string("<ERR>");
     };
 
-    MainWindow w(800, 600, "smoke-lua-ops-lock");
+    const fs::path savedFile = fs::temp_directory_path() /
+        ("pecia-smoke-locked-save-" + std::to_string(GetCurrentProcessId()) + "-" +
+         std::to_string(GetTickCount64()) + ".md");
+    {
+        std::ofstream out(savedFile, std::ios::binary | std::ios::trunc);
+        out << "initial\n";
+    }
+    SmokeMainWindow w(800, 600, "smoke-lua-ops-lock");
     w.show();
     settle();
+    CHECK(w.activeTab() && w.activeTab()->doc);
+    if (w.activeTab() && w.activeTab()->doc)
+        CHECK(w.activeTab()->doc->loadFile(savedFile.string().c_str()));
     CHECK(w.insertAiText("# Locked ops sample\n\nBody text.\n", nullptr));
     settle();
     const std::string before = docText();
@@ -1377,8 +1602,29 @@ static void test_host_lua_ops_locked()
     CHECK(s.err.find("perm_denied:") == 0);
     CHECK(docText() == before);
 
+    OpOutcome saved = call("doc.save", {});
+    CHECK(saved.ok);
+    if (saved.ok) {
+        const OpValue *savedFlag = saved.value.find("saved");
+        CHECK(savedFlag && savedFlag->getBool());
+        CHECK(w.activeTab() && !w.activeTab()->doc->isDirty());
+        std::ifstream in(savedFile, std::ios::binary);
+        const std::string disk((std::istreambuf_iterator<char>(in)),
+                               std::istreambuf_iterator<char>());
+        CHECK(disk == before);
+    }
+    if (w.activeTab() && w.activeTab()->doc)
+        w.activeTab()->doc->setReadOnly(true);
+    OpOutcome readOnlySave = call("doc.save", {});
+    CHECK(!readOnlySave.ok);
+    CHECK(readOnlySave.err.find("perm_denied:") == 0);
+    if (w.activeTab() && w.activeTab()->doc)
+        w.activeTab()->doc->setReadOnly(false);
+
     w.hide();
     settle();
+    std::error_code ec;
+    fs::remove(savedFile, ec);
 }
 
 // ---------------------------------------------------------------------------
@@ -1402,7 +1648,7 @@ static void test_doc_get_text_is_byte_faithful()
     // other, never nested.
     {
         // LF document written through the host itself
-        MainWindow w(900, 650, "smoke-get-text-lf");
+        SmokeMainWindow w(900, 650, "smoke-get-text-lf");
         w.show();
         settle();
 
@@ -1412,6 +1658,21 @@ static void test_doc_get_text_is_byte_faithful()
             OpOutcome o = call("doc.get_text", {});
             CHECK(o.ok);
             CHECK(o.value.getString() == "# One\n\nTwo\n");
+        }
+
+        // Unsafe Windows paths must be rejected before the dirty-document
+        // guard; otherwise the caller cannot tell a bad path from a save conflict.
+        const char *unsafePaths[] = {
+            R"(C:\work\CON\file.txt)",
+            R"(C:\work\a.txt:stream)",
+            R"(C:\work\a.txt.)"
+        };
+        for (const char *unsafePath : unsafePaths) {
+            std::map<std::string, OpValue> badArgs;
+            badArgs["path"] = OpValue::makeStr(unsafePath);
+            const OpOutcome bad = call("doc.open", badArgs);
+            CHECK(!bad.ok);
+            CHECK(bad.err.rfind("bad_arg:", 0) == 0);
         }
 
         // doc.open must REFUSE while the active document has unsaved
@@ -1446,7 +1707,7 @@ static void test_doc_get_text_is_byte_faithful()
         // CRLF document loaded from disk: line ends must come back intact.
         // A FRESH window, so the document is clean and doc.open may replace
         // it in place.
-        MainWindow w(900, 650, "smoke-get-text-crlf");
+        SmokeMainWindow w(900, 650, "smoke-get-text-crlf");
         w.show();
         settle();
 
@@ -1512,7 +1773,7 @@ static void test_deferred_script_run_stops_with_window()
 
     // ---- A: live window, the deferred run lands on the next tick ---------
     {
-        MainWindow w(800, 600, "smoke-defer-alive");
+        SmokeMainWindow w(800, 600, "smoke-defer-alive");
         w.show();
         settle();
         w.user_data(&w);
@@ -1532,7 +1793,7 @@ static void test_deferred_script_run_stops_with_window()
 
     // ---- B: window dies before the tick; the token must stop it ----------
     {
-        MainWindow *w = new MainWindow(800, 600, "smoke-defer-dead");
+        MainWindow *w = new SmokeMainWindow(800, 600, "smoke-defer-dead");
         w->show();
         settle();
         w->user_data(w);
@@ -1550,7 +1811,7 @@ static void test_deferred_script_run_stops_with_window()
     }
 
     // The event loop and a fresh window must still be sound afterwards.
-    MainWindow after(700, 500, "smoke-defer-after");
+    SmokeMainWindow after(700, 500, "smoke-defer-after");
     after.show();
     settle();
     CHECK(after.visible());
@@ -1570,7 +1831,7 @@ static void test_script_dialog_measurement()
         return reg.dispatch(name, args);
     };
 
-    MainWindow w(800, 600, "smoke-ui-measure");
+    SmokeMainWindow w(800, 600, "smoke-ui-measure");
     w.show();
     settle();
 
@@ -1685,6 +1946,1541 @@ static void test_script_dialog_measurement()
     settle();
 }
 
+static std::string readSmallFile(const fs::path &path)
+{
+    std::ifstream in(path, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(in),
+                       std::istreambuf_iterator<char>());
+}
+
+static bool writeSmallFile(const fs::path &path, const std::string &bytes)
+{
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    if (!out) return false;
+    out.write(bytes.data(), (std::streamsize)bytes.size());
+    return out.good();
+}
+
+class TwoResponseImageServer {
+public:
+    TwoResponseImageServer()
+    {
+        m_wsaOk = WSAStartup(MAKEWORD(2, 2), &m_wsa) == 0;
+        if (!m_wsaOk) return;
+        m_listen = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (m_listen == INVALID_SOCKET) return;
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = 0;
+        if (bind(m_listen, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0 ||
+            listen(m_listen, 2) != 0)
+            return;
+        int len = sizeof(addr);
+        if (getsockname(m_listen, reinterpret_cast<sockaddr *>(&addr), &len) != 0)
+            return;
+        m_port = ntohs(addr.sin_port);
+        m_thread = std::thread([this] { run(); });
+    }
+
+    ~TwoResponseImageServer()
+    {
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_releaseFirst = true;
+        }
+        m_cv.notify_all();
+        if (m_listen != INVALID_SOCKET) closesocket(m_listen);
+        if (m_thread.joinable()) m_thread.join();
+        if (m_wsaOk) WSACleanup();
+    }
+
+    bool started() const { return m_port != 0; }
+    std::string url(const std::string &name) const
+    {
+        return "http://127.0.0.1:" + std::to_string(m_port) + "/" + name;
+    }
+    bool waitForFirst(DWORD timeoutMs = 5000)
+    {
+        return waitFlag(m_firstSeen, timeoutMs);
+    }
+    bool waitForSecond(DWORD timeoutMs = 5000)
+    {
+        return waitFlag(m_secondSeen, timeoutMs);
+    }
+    bool waitForFirstDone(DWORD timeoutMs = 5000)
+    {
+        return waitFlag(m_firstDone, timeoutMs);
+    }
+    void releaseFirst()
+    {
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_releaseFirst = true;
+        }
+        m_cv.notify_all();
+    }
+
+private:
+    static void readRequest(SOCKET s)
+    {
+        char buf[4096];
+        size_t used = 0;
+        while (used + 1 < sizeof(buf)) {
+            const int got = recv(s, buf + used, (int)(sizeof(buf) - used - 1), 0);
+            if (got <= 0) return;
+            used += (size_t)got;
+            buf[used] = '\0';
+            if (std::strstr(buf, "\r\n\r\n")) return;
+        }
+    }
+
+    static bool sendAll(SOCKET s, const std::string &data)
+    {
+        size_t sent = 0;
+        while (sent < data.size()) {
+            const int n = send(s, data.data() + sent,
+                               (int)(data.size() - sent), 0);
+            if (n <= 0) return false;
+            sent += (size_t)n;
+        }
+        return true;
+    }
+
+    static void sendResponse(SOCKET s, const std::string &body)
+    {
+        const std::string header =
+            "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: " +
+            std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n";
+        sendAll(s, header + body);
+        shutdown(s, SD_SEND);
+    }
+
+    void signal(bool &flag)
+    {
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            flag = true;
+        }
+        m_cv.notify_all();
+    }
+
+    bool waitFlag(bool &flag, DWORD timeoutMs)
+    {
+        std::unique_lock<std::mutex> lock(m_mutex);
+        return m_cv.wait_for(lock, std::chrono::milliseconds(timeoutMs),
+                             [&flag] { return flag; });
+    }
+
+    void run()
+    {
+        SOCKET first = accept(m_listen, nullptr, nullptr);
+        if (first == INVALID_SOCKET) return;
+        readRequest(first);
+        signal(m_firstSeen);
+
+        SOCKET second = accept(m_listen, nullptr, nullptr);
+        if (second == INVALID_SOCKET) {
+            closesocket(first);
+            signal(m_firstDone);
+            return;
+        }
+        readRequest(second);
+        sendResponse(second, "NEW");
+        signal(m_secondSeen);
+        {
+            std::unique_lock<std::mutex> lock(m_mutex);
+            m_cv.wait_for(lock, std::chrono::seconds(5), [this] {
+                return m_releaseFirst;
+            });
+        }
+        sendResponse(first, "OLD");
+        closesocket(first);
+        closesocket(second);
+        signal(m_firstDone);
+    }
+
+    WSADATA m_wsa{};
+    bool m_wsaOk = false;
+    SOCKET m_listen = INVALID_SOCKET;
+    unsigned short m_port = 0;
+    std::thread m_thread;
+    std::mutex m_mutex;
+    std::condition_variable m_cv;
+    bool m_firstSeen = false;
+    bool m_secondSeen = false;
+    bool m_firstDone = false;
+    bool m_releaseFirst = false;
+};
+
+static void test_remote_image_url_identity()
+{
+    std::fprintf(stderr, "[gate] remote_image_url_identity\n");
+    const std::string tag = std::to_string(GetCurrentProcessId()) + "-" +
+                            std::to_string(GetTickCount64());
+    const std::string a = "https://remote-name-test.invalid/a/logo.png?t=" + tag;
+    const std::string b = "https://remote-name-test.invalid/b/logo.png?t=" + tag;
+    const fs::path cacheA(remote_image_cache_file(a));
+    const fs::path cacheB(remote_image_cache_file(b));
+    const fs::path dir = g_smokeRoot / "temp" / ("remote-image-names-" + tag);
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir);
+    ensure_remote_image_cache_dir();
+    CHECK(writeSmallFile(cacheA, "OLD"));
+    CHECK(writeSmallFile(cacheB, "NEW"));
+
+    auto container = std::make_shared<MyContainer>();
+    container->set_asset_dir(dir.string());
+    container->load_image(a.c_str(), nullptr, false);
+    container->load_image(b.c_str(), nullptr, false);
+
+    CHECK(fs::exists(dir / "logo.png"));
+    CHECK(fs::exists(dir / "logo_2.png"));
+    CHECK(readSmallFile(dir / "logo.png") == "OLD");
+    CHECK(readSmallFile(dir / "logo_2.png") == "NEW");
+    CHECK(container->image_open_target(a) == (dir / "logo.png").string());
+    CHECK(container->image_open_target(b) == (dir / "logo_2.png").string());
+
+    fs::remove(cacheA, ec);
+    fs::remove(cacheB, ec);
+    fs::remove_all(dir, ec);
+}
+
+static void test_remote_image_generation_gate()
+{
+    std::fprintf(stderr, "[gate] remote_image_generation\n");
+    TwoResponseImageServer server;
+    CHECK(server.started());
+    if (!server.started()) return;
+
+    const std::string tag = std::to_string(GetCurrentProcessId()) + "-" +
+                            std::to_string(GetTickCount64());
+    const std::string url = server.url("logo.png?t=" + tag);
+    const fs::path cache(remote_image_cache_file(url));
+    const fs::path dir = g_smokeRoot / "temp" / ("remote-image-generation-" + tag);
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir);
+    fs::remove(cache, ec);
+
+    auto container = std::make_shared<MyContainer>();
+    container->set_asset_dir(dir.string());
+    container->load_image(url.c_str(), nullptr, false);
+    const bool firstSeen = server.waitForFirst();
+    CHECK(firstSeen);
+    if (firstSeen) {
+        container->clear_images();
+        container->load_image(url.c_str(), nullptr, false);
+        const bool secondSeen = server.waitForSecond();
+        CHECK(secondSeen);
+        if (secondSeen) {
+            bool newArrived = false;
+            for (int i = 0; i < 500 && !newArrived; ++i) {
+                Fl::wait(0.01);
+                newArrived = readSmallFile(dir / "logo.png") == "NEW";
+            }
+            CHECK(newArrived);
+            server.releaseFirst();
+            CHECK(server.waitForFirstDone());
+            Fl::wait(0.5);
+            CHECK(readSmallFile(dir / "logo.png") == "NEW");
+            CHECK(readSmallFile(cache) == "NEW");
+        }
+    }
+
+    fs::remove(cache, ec);
+    fs::remove_all(dir, ec);
+}
+
+static void test_outline_selection_refresh()
+{
+    Fl_Window host(300, 500);
+    SidePanel panel(0, 0, 300, 500);
+    host.add(&panel);
+    host.show();
+    panel.setTab(SidePanel::Outline);
+
+    const std::vector<std::string> labels{"Alpha", "Beta", "Gamma"};
+    const std::vector<int> levels{1, 1, 1};
+    const std::vector<std::string> ids{"toc-0", "toc-1", "toc-2"};
+    panel.setOutline(labels, levels, ids, {});
+    panel.rowClicked(1, 1000);
+    const std::string selected = panel.selectedHeadingKey();
+    CHECK(!selected.empty());
+
+    const std::vector<std::string> inserted{"New", "Alpha", "Beta", "Gamma"};
+    const std::vector<std::string> insertedIds{"toc-0", "toc-1", "toc-2", "toc-3"};
+    panel.setOutline(inserted, levels, insertedIds, {});
+    CHECK(panel.selectedHeadingKey() == selected);
+
+    panel.setOutline({"Other"}, {1}, {"toc-0"}, {});
+    CHECK(panel.selectedHeadingKey().empty());
+
+    panel.setOutline(labels, levels, ids, {});
+    panel.rowClicked(1, 1000);
+    CHECK(!panel.selectedHeadingKey().empty());
+    panel.setCurrentPath("C:\\changed-document.md");
+    CHECK(panel.selectedHeadingKey().empty());
+    host.hide();
+}
+
+static void test_preview_scroll_anchor()
+{
+    PreviewPanel panel;
+    panel.view()->resize(0, 0, 800, 600);
+    int applied = 0;
+    panel.setHeadingsCallback(
+        [&](const std::vector<PreviewHeading> &) { ++applied; });
+    auto scrollRange = [&]() {
+        const int range = panel.view()->content_height() - panel.view()->h();
+        return range > 0 ? range : 1;
+    };
+    auto scrollRatio = [&]() {
+        return (float)panel.view()->scroll_y() / (float)scrollRange();
+    };
+    auto waitForApplied = [&](int count) {
+        for (int i = 0; i < 500 && applied < count; ++i) settle(0.01);
+        return applied >= count;
+    };
+    auto permilleDelta = [](float a, float b) {
+        int d = (int)(a * 1000.0f) - (int)(b * 1000.0f);
+        return d < 0 ? -d : d;
+    };
+
+    std::string md;
+    for (int i = 0; i < 60; ++i)
+        md += "Paragraph " + std::to_string(i) + " has enough text to wrap across several lines.\n\n";
+    panel.renderAsync(md, "", "", false);
+    CHECK(waitForApplied(1));
+    CHECK(panel.view()->content_height() > panel.view()->h() * 2);
+    panel.view()->scroll_to((int)(0.25f * scrollRange()));
+    const float before = scrollRatio();
+    CHECK(before > 0.20f && before < 0.30f);
+
+    std::string refreshedMd;
+    for (int i = 0; i < 120; ++i)
+        refreshedMd += "Refreshed paragraph " + std::to_string(i) +
+                       " changes the total and scrollable heights.\n\n";
+    panel.renderAsync(refreshedMd, "", "", false);
+    CHECK(waitForApplied(2));
+    const float afterRefresh = scrollRatio();
+    std::fprintf(stderr, "preview refresh anchor: %.4f->%.4f\n", before, afterRefresh);
+    CHECK(permilleDelta(afterRefresh, before) <= 20);
+
+    panel.setFontScale(panel.fontScale() + 0.5f);
+    const float afterScale = scrollRatio();
+    std::fprintf(stderr, "preview scale anchor: %.4f->%.4f\n", afterRefresh, afterScale);
+    CHECK(permilleDelta(afterScale, before) <= 20);
+}
+
+static void test_scroll_sync_reaches_preview_bottom()
+{
+    std::fprintf(stderr, "[gate] scroll_sync_range\n");
+    SmokeMainWindow w(1000, 700, "smoke-scroll-sync-range");
+    w.show();
+    settle();
+    w.newFile();
+    std::string md = "# Sync bottom\n\n";
+    for (int i = 0; i < 300; ++i) md += "Paragraph " + std::to_string(i) + "\n\n";
+    CHECK(w.insertAiText(md));
+    if (!w.previewPanel()) MainWindow::cbTogglePreview(&w, &w);
+    settle(0.2);
+    for (int i = 0; i < 500; ++i) {
+        if (w.previewPanel() && w.previewPanel()->hasContent() &&
+            w.previewPanel()->scrollRange() > 0)
+            break;
+        settle(0.01);
+    }
+    auto *panel = w.previewPanel();
+    CHECK(panel && panel->view());
+    if (!panel || !panel->view()) return;
+    for (int stable = 0; stable < 20; ++stable) {
+        const int first = panel->scrollRange();
+        settle(0.05);
+        if (first > 0 && first == panel->scrollRange()) break;
+    }
+
+    auto *editor = MainWindowSmokeAccess::activeEditor(w);
+    CHECK(editor != nullptr);
+    if (editor) editor->setVerticalScrollRatio(0.8f);
+    for (int stable = 0; stable < 20 && editor &&
+         (editor->verticalScrollRatio() < 0.79f ||
+          editor->verticalScrollRatio() > 0.81f); ++stable)
+        settle(0.05);
+
+    MainWindowSmokeAccess::restoreScrollSync(w, true);
+    MainWindowSmokeAccess::runScrollSync(w);
+    settle(0.1);
+    const int range = panel->scrollRange();
+    const int actual = panel->view()->scroll_y();
+    const float editorRatio = editor ? editor->verticalScrollRatio() : 0.0f;
+    const float ratio = range > 0 ? (float)actual / (float)range : 0.0f;
+    std::fprintf(stderr, "scroll sync: range=%d actual=%d editor=%.4f ratio=%.4f\n",
+                 range, actual, editorRatio, ratio);
+    CHECK(ratio > 0.78f && ratio < 0.82f);
+    MainWindowSmokeAccess::restoreScrollSync(w, false);
+    w.hide();
+    settle(0.1);
+}
+
+static void test_zoom_anchor(ScopedConfigBackup &cfgBackup)
+{
+    cfgBackup.forceSetting("preview_scroll_sync", "0");
+    cfgBackup.forceSetting("multi_tab", "0");
+    cfgBackup.forceSetting("ui_font_size", "13");
+    cfgBackup.forceSetting("editor_zoom_size", "0");
+    SmokeMainWindow w(1000, 700, "smoke-zoom-anchor");
+    w.show();
+    w.newFile();
+    std::string md;
+    for (int i = 0; i < 160; ++i) {
+        md += "## Section " + std::to_string(i) + "\n\n";
+        md += "A long paragraph with enough words to wrap differently when the editor "
+              "and preview font sizes change.\n\n";
+    }
+    CHECK(w.insertAiText(md, nullptr));
+    if (!w.previewPanel()) MainWindow::cbTogglePreview(&w, &w);
+    settle(0.2);
+    for (int i = 0; i < 500; ++i) {
+        if (w.previewPanel() && w.previewPanel()->hasContent() &&
+            w.previewPanel()->view()->content_height() > w.previewPanel()->view()->h())
+            break;
+        settle(0.01);
+    }
+    CHECK(w.previewPanel() != nullptr);
+    CHECK(w.activeTab() != nullptr);
+    if (!w.previewPanel() || !w.activeTab()) return;
+
+    MainWindow::cbToggleScrollSync(&w, &w);
+    Editor *editor = w.activeTab()->editor;
+    editor->scroll(400, 0);
+    for (int i = 0; i < 100; ++i) {
+        settle(0.02);
+        if (w.previewPanel()->view()->scroll_y() > 0) break;
+    }
+    const float editorBefore = editor->verticalScrollRatio();
+    CHECK(editorBefore > 0.05f && editorBefore < 0.95f);
+
+    auto previewScrollRange = [](ViewWidget *view) {
+        const int range = view->content_height() - view->h();
+        return range > 0 ? range : 1;
+    };
+    auto previewScrollRatio = [&]() {
+        return (float)w.previewPanel()->view()->scroll_y() /
+               (float)previewScrollRange(w.previewPanel()->view());
+    };
+    w.previewPanel()->view()->scroll_to((int)(0.25f * previewScrollRange(w.previewPanel()->view())));
+    const float previewBefore = previewScrollRatio();
+    CHECK(previewBefore > 0.20f && previewBefore < 0.30f);
+
+    const int oldSize = w.fontSize();
+    const int newSize = oldSize >= 48 ? 43 : oldSize + 5;
+    w.setFontSize(newSize);
+    CHECK(w.fontSize() == newSize);
+    settle(0.4);
+    const float editorAfter = editor->verticalScrollRatio();
+    const float previewAfter = previewScrollRatio();
+    auto permilleDelta = [](float a, float b) {
+        int d = (int)(a * 1000.0f) - (int)(b * 1000.0f);
+        return d < 0 ? -d : d;
+    };
+    std::fprintf(stderr,
+                 "zoom anchor: editor %.4f->%.4f preview %.4f->%.4f size %d->%d\n",
+                 editorBefore, editorAfter, previewBefore, previewAfter,
+                 oldSize, newSize);
+    CHECK(permilleDelta(editorAfter, editorBefore) <= 20);
+    CHECK(permilleDelta(previewAfter, editorBefore) <= 20);
+    w.hide();
+}
+
+// 第五轮复核 P2#5：滚动同步关闭时，缩放必须用预览自身的可滚动比例，
+// 不能被陈旧的编辑区比例拽走。旧实现 setFontSize 无条件把编辑区
+// verticalScrollRatio 传给 syncPreviewFontScale，仅预览/同步关闭时编辑区
+// 隐藏或比例陈旧，缩放后预览被拉回编辑区位置。
+static void test_zoom_anchor_sync_off(ScopedConfigBackup &cfgBackup)
+{
+    cfgBackup.forceSetting("preview_scroll_sync", "0");
+    cfgBackup.forceSetting("multi_tab", "0");
+    cfgBackup.forceSetting("ui_font_size", "13");
+    cfgBackup.forceSetting("editor_zoom_size", "0");
+    SmokeMainWindow w(1000, 700, "smoke-zoom-anchor-sync-off");
+    w.show();
+    w.newFile();
+    std::string md;
+    for (int i = 0; i < 160; ++i) {
+        md += "## Section " + std::to_string(i) + "\n\n";
+        md += "A long paragraph with enough words to wrap differently when the editor "
+              "and preview font sizes change.\n\n";
+    }
+    CHECK(w.insertAiText(md, nullptr));
+    if (!w.previewPanel()) MainWindow::cbTogglePreview(&w, &w);
+    settle(0.2);
+    for (int i = 0; i < 500; ++i) {
+        if (w.previewPanel() && w.previewPanel()->hasContent() &&
+            w.previewPanel()->view()->content_height() > w.previewPanel()->view()->h())
+            break;
+        settle(0.01);
+    }
+    CHECK(w.previewPanel() != nullptr);
+    CHECK(w.activeTab() != nullptr);
+    if (!w.previewPanel() || !w.activeTab()) { w.hide(); return; }
+
+    // 明确保持滚动同步关闭（不开 cbToggleScrollSync）。
+    MainWindowSmokeAccess::restoreScrollSync(w, false);
+
+    auto previewScrollRange = [](ViewWidget *view) {
+        const int range = view->content_height() - view->h();
+        return range > 0 ? range : 1;
+    };
+    auto previewScrollRatio = [&]() {
+        return (float)w.previewPanel()->view()->scroll_y() /
+               (float)previewScrollRange(w.previewPanel()->view());
+    };
+
+    // 预览定在 0.25，编辑器滚到明显不同的位置（0.75）。
+    w.previewPanel()->view()->scroll_to((int)(0.25f * previewScrollRange(w.previewPanel()->view())));
+    Editor *editor = w.activeTab()->editor;
+    editor->setVerticalScrollRatio(0.75f);
+    settle(0.1);
+    const float previewBefore = previewScrollRatio();
+    const float editorBefore = editor->verticalScrollRatio();
+    CHECK(previewBefore > 0.20f && previewBefore < 0.30f);
+    CHECK(editorBefore > 0.70f && editorBefore < 0.80f);
+
+    const int oldSize = w.fontSize();
+    const int newSize = oldSize >= 48 ? 43 : oldSize + 5;
+    w.setFontSize(newSize);
+    settle(0.4);
+    const float previewAfter = previewScrollRatio();
+    auto permilleDelta = [](float a, float b) {
+        int d = (int)(a * 1000.0f) - (int)(b * 1000.0f);
+        return d < 0 ? -d : d;
+    };
+    std::fprintf(stderr,
+                 "zoom anchor sync-off: editor %.4f preview %.4f->%.4f size %d->%d\n",
+                 editorBefore, previewBefore, previewAfter, oldSize, newSize);
+    CHECK(permilleDelta(previewAfter, previewBefore) <= 20);
+    w.hide();
+}
+
+static void test_unnamed_draft_lifecycle()
+{
+    const std::string tag = std::to_string(GetCurrentProcessId()) + "-" +
+                            std::to_string(GetTickCount64());
+    const fs::path scratch = fs::temp_directory_path() / ("pecia-smoke-drafts-" + tag);
+    const fs::path draftRoot = scratch / "drafts";
+    std::error_code ec;
+    fs::remove_all(scratch, ec);
+    fs::create_directories(scratch);
+    pecia::DraftStore drafts(draftRoot);
+
+    {
+        SmokeMainWindow w(800, 600, "smoke-drafts", draftRoot);
+        w.show();
+        CHECK(w.insertAiText("only an unnamed document", nullptr));
+        settleElapsed(0.3);
+        CHECK(drafts.scan().empty());
+        CHECK(w.activeTab() != nullptr && w.activeTab()->draftSavePending);
+        CHECK(w.activeTab() != nullptr && w.activeTab()->draftId.empty());
+        settleElapsed(1.9);
+        CHECK(w.activeTab() != nullptr);
+        CHECK(w.activeTab() != nullptr && w.activeTab()->doc->isDirty());
+        CHECK(w.activeTab() != nullptr && !w.activeTab()->draftId.empty());
+        const auto saved = drafts.scan();
+        CHECK(saved.size() == 1);
+        if (saved.size() == 1) {
+            pecia::DraftRecord restored;
+            CHECK(drafts.load(saved[0], restored));
+            CHECK(restored.text == "only an unnamed document");
+        }
+
+        ui::g_smokeConfirmResult = 2;
+        CHECK(!w.checkSaveBeforeClose(0));
+        CHECK(drafts.scan().size() == 1);
+        HANDLE lockedDraft = CreateFileW(saved[0].wstring().c_str(),
+                                         GENERIC_READ, FILE_SHARE_READ,
+                                         nullptr, OPEN_EXISTING,
+                                         FILE_ATTRIBUTE_NORMAL, nullptr);
+        CHECK(lockedDraft != INVALID_HANDLE_VALUE);
+        ui::g_smokeConfirmResult = 1;
+        CHECK(!w.checkSaveBeforeClose(0));
+        CHECK(drafts.scan().size() == 1);
+        CHECK(w.activeTab() != nullptr);
+        CHECK(w.activeDocumentText() == "only an unnamed document");
+        if (lockedDraft != INVALID_HANDLE_VALUE) CloseHandle(lockedDraft);
+        CHECK(w.checkSaveBeforeClose(0));
+        CHECK(drafts.scan().empty());
+        settleElapsed(2.2);
+        CHECK(drafts.scan().empty());
+        CHECK(w.activeTab() != nullptr && w.activeTab()->draftId.empty());
+        ui::g_smokeConfirmResult = -1;
+        w.hide();
+    }
+
+    {
+        SmokeMainWindow w(800, 600, "smoke-draft-clean", draftRoot);
+        w.show();
+        settleElapsed(2.2);
+        CHECK(drafts.scan().empty());
+        w.hide();
+    }
+
+    {
+        SmokeMainWindow w(800, 600, "smoke-draft-replace", draftRoot);
+        w.show();
+        CHECK(w.insertAiText("recover before replacement", nullptr));
+        settleElapsed(2.2);
+        CHECK(drafts.scan().size() == 1);
+        ui::g_smokeConfirmResult = 0;
+        CHECK(!w.replaceActiveTabWithFile((scratch / "missing.txt").u8string().c_str()));
+        ui::g_smokeConfirmResult = -1;
+        CHECK(drafts.scan().size() == 1);
+
+        const fs::path target = scratch / "existing.txt";
+        {
+            std::ofstream out(target, std::ios::binary | std::ios::trunc);
+            out << "saved on disk\n";
+        }
+        CHECK(w.replaceActiveTabWithFile(target.u8string().c_str()));
+        CHECK(drafts.scan().empty());
+        w.hide();
+    }
+
+    {
+        SmokeMainWindow w(800, 600, "smoke-draft-multiple", draftRoot);
+        w.show();
+        CHECK(w.insertAiText("first pending", nullptr));
+        settleElapsed(0.3);
+        const int first = w.activeTabIndex();
+        CHECK(first >= 0);
+        w.addTab(new Document(), "second");
+        CHECK(w.insertAiText("second pending", nullptr));
+        settleElapsed(0.3);
+        CHECK(first >= 0 && first < (int)w.m_tabsList.size());
+        CHECK(first >= 0 && first < (int)w.m_tabsList.size() &&
+              w.m_tabsList[first].draftSavePending);
+        settleElapsed(1.9);
+        CHECK(drafts.scan().size() == 2);
+        w.hide();
+    }
+
+    {
+        const fs::path switchRoot = scratch / "switch-drafts";
+        Document *dirty = new Document();
+        dirty->buffer()->text("dirty before tab");
+        SmokeMainWindow w(800, 600, "smoke-draft-switch", switchRoot);
+        w.show();
+        const int dirtyIndex = w.addTab(dirty, "dirty");
+        w.addTab(new Document(), "idle");
+        w.switchToTab(dirtyIndex);
+        settleElapsed(2.2);
+        CHECK_EQ(pecia::DraftStore(switchRoot).scan().size(), 1u);
+        w.hide();
+    }
+
+    {
+        const fs::path closeRoot = scratch / "close-drafts";
+        SmokeMainWindow w(800, 600, "smoke-draft-close-pending", closeRoot);
+        w.show();
+        CHECK(w.insertAiText("keep first pending", nullptr));
+        settleElapsed(0.3);
+        w.addTab(new Document(), "second");
+        CHECK(w.insertAiText("discard second", nullptr));
+        settleElapsed(0.3);
+        ui::g_smokeConfirmResult = 1;
+        CHECK(w.checkSaveBeforeClose(w.activeTabIndex()));
+        settleElapsed(2.2);
+        pecia::DraftStore closeDrafts(closeRoot);
+        const auto saved = closeDrafts.scan();
+        CHECK_EQ(saved.size(), 1u);
+        if (saved.size() == 1) {
+            pecia::DraftRecord restored;
+            CHECK(closeDrafts.load(saved[0], restored));
+            CHECK(restored.text == "keep first pending");
+        }
+        ui::g_smokeConfirmResult = -1;
+        w.hide();
+    }
+
+    {
+        const fs::path namedRoot = scratch / "named-drafts";
+        const fs::path named = scratch / "named.txt";
+        {
+            std::ofstream out(named, std::ios::binary | std::ios::trunc);
+            out << "named on disk\n";
+        }
+        SmokeMainWindow w(800, 600, "smoke-draft-named", namedRoot);
+        w.show();
+        CHECK(w.replaceActiveTabWithFile(named.u8string().c_str()));
+        CHECK(w.insertAiText("named dirty", nullptr));
+        settleElapsed(2.2);
+        CHECK(pecia::DraftStore(namedRoot).scan().empty());
+        w.hide();
+    }
+
+    fs::remove_all(scratch, ec);
+}
+
+// 关窗流程：草稿回收必须推迟到"退出已确认"之后。第一个标签选"不保存"、
+// 后面的标签选"取消"时退出中止，窗口与脏文档都还在，草稿一个都不能少；
+// 全部确认后（都选不保存）才统一回收。
+static void test_window_close_defers_draft_retire()
+{
+    const std::string tag = std::to_string(GetCurrentProcessId()) + "-" +
+                            std::to_string(GetTickCount64());
+    const fs::path scratch = fs::temp_directory_path() / ("pecia-smoke-close-" + tag);
+    const fs::path draftRoot = scratch / "drafts";
+    std::error_code ec;
+    fs::remove_all(scratch, ec);
+    fs::create_directories(scratch);
+
+    {
+        SmokeMainWindow w(800, 600, "smoke-close-hold", draftRoot);
+        w.show();
+        CHECK(w.insertAiText("first unsaved", nullptr));
+        settleElapsed(2.2);
+        w.addTab(new Document(), "second");
+        CHECK(w.insertAiText("second unsaved", nullptr));
+        settleElapsed(2.2);
+        CHECK(pecia::DraftStore(draftRoot).scan().size() == 2);
+
+        // 标签 0 选"不保存"，标签 1 选"取消"：退出必须中止，草稿必须都在。
+        ui::g_smokeConfirmSequence.push_back(1);
+        ui::g_smokeConfirmSequence.push_back(2);
+        MainWindowSmokeAccess::windowClose(w);
+        ui::g_smokeConfirmSequence.clear();
+        CHECK(pecia::DraftStore(draftRoot).scan().size() == 2);
+        CHECK(w.activeTab() != nullptr && !w.activeTab()->draftId.empty());
+
+        // 再次关窗并全部"不保存"：退出提交，草稿统一回收。
+        ui::g_smokeConfirmSequence.push_back(1);
+        ui::g_smokeConfirmSequence.push_back(1);
+        MainWindowSmokeAccess::windowClose(w);
+        ui::g_smokeConfirmSequence.clear();
+        CHECK(pecia::DraftStore(draftRoot).scan().empty());
+        w.hide();
+    }
+    fs::remove_all(scratch, ec);
+}
+
+// 防抖必须有陈旧上限：连续输入不断顺延 2 秒定时器，若没有上限，草稿在
+// 整段输入期间一直停在旧版本。每 1 秒补一次输入，4 秒上限内的强制落盘
+// 必须发生。
+static void test_draft_debounce_has_stale_cap()
+{
+    const std::string tag = std::to_string(GetCurrentProcessId()) + "-" +
+                            std::to_string(GetTickCount64());
+    const fs::path scratch = fs::temp_directory_path() / ("pecia-smoke-debounce-" + tag);
+    const fs::path draftRoot = scratch / "drafts";
+    std::error_code ec;
+    fs::remove_all(scratch, ec);
+    fs::create_directories(scratch);
+
+    {
+        SmokeMainWindow w(800, 600, "smoke-debounce-cap", draftRoot);
+        w.show();
+        CHECK(w.insertAiText("typing start", nullptr));
+        for (int i = 0; i < 6; ++i) {
+            settleElapsed(1.0);
+            CHECK(w.insertAiText(" more", nullptr));
+        }
+        settleElapsed(1.0);
+        CHECK(pecia::DraftStore(draftRoot).scan().size() == 1);
+        w.hide();
+    }
+    fs::remove_all(scratch, ec);
+}
+
+// 第五轮复核 P2#4：31ms 间隔连续输入（模拟按住键）不得饿死 4 秒陈旧上限。
+// 旧实现每次按键都 remove+add 0.2s 定时器，31ms 间隔下永远到不了期——
+// 整段持续输入期间草稿零落盘。陈旧上限一旦进入强制收尾，后续输入不得顺延。
+static void test_draft_debounce_stale_cap_not_starved()
+{
+    const std::string tag = std::to_string(GetCurrentProcessId()) + "-" +
+                            std::to_string(GetTickCount64());
+    const fs::path scratch = fs::temp_directory_path() / ("pecia-smoke-stale-cap-" + tag);
+    const fs::path draftRoot = scratch / "drafts";
+    std::error_code ec;
+    fs::remove_all(scratch, ec);
+    fs::create_directories(scratch);
+
+    {
+        SmokeMainWindow w(800, 600, "smoke-stale-cap-rapid", draftRoot);
+        w.show();
+        CHECK(w.insertAiText("typing start", nullptr));
+        // 100 次 × ~50ms ≈ 5 秒 > 4 秒上限；输入间隔 50ms < 200ms 强制定时器，
+        // 旧实现会被持续饿死。用 settleElapsed 按墙上时钟等待（Fl::wait 单次
+        // pump 不保证真的等满 timeout）。
+        for (int i = 0; i < 100; ++i) {
+            settleElapsed(0.05);
+            CHECK(w.insertAiText("x", nullptr));
+        }
+        // 仍在输入节奏里，尚未停手 2 秒：强制收尾应已落盘至少一份草稿。
+        CHECK(pecia::DraftStore(draftRoot).scan().size() == 1);
+        w.hide();
+    }
+    fs::remove_all(scratch, ec);
+}
+
+static void test_crash_draft_recovery()
+{
+    const std::string tag = std::to_string(GetCurrentProcessId()) + "-" +
+                            std::to_string(GetTickCount64());
+    const fs::path scratch = fs::temp_directory_path() / ("pecia-smoke-recovery-" + tag);
+    const fs::path draftRoot = scratch / "drafts";
+    std::error_code ec;
+    fs::remove_all(scratch, ec);
+    fs::create_directories(scratch);
+    pecia::DraftStore drafts(draftRoot);
+    auto seed = [&](const char *id, const char *text, std::uint64_t pid,
+                    std::uint64_t created) {
+        pecia::DraftRecord record{id, text, Encoding::UTF8_BOM, EOL::LF, pid, created};
+        CHECK(drafts.save(record));
+    };
+    seed("a", "first", 0xFFFFFFFFu, 0);
+    seed("b", "second", 0xFFFFFFFFu, 0);
+    seed("alive", "another process", GetCurrentProcessId(),
+         pecia::DraftStore::currentProcessCreationTime());
+    {
+        std::ofstream broken(draftRoot / "broken.draft", std::ios::binary | std::ios::trunc);
+        broken << "not a draft";
+    }
+
+    {
+        SmokeMainWindow w(800, 600, "smoke-recovery-cancel", draftRoot);
+        w.show();
+        ui::g_smokeConfirmResult = 2;
+        CHECK(!w.restoreCrashDrafts());
+        CHECK(drafts.scan().size() == 4);
+        CHECK(w.activeDocumentText().empty());
+        ui::g_smokeConfirmResult = -1;
+        w.hide();
+    }
+
+    {
+        SmokeMainWindow w(800, 600, "smoke-recovery-discard", draftRoot);
+        w.show();
+        ui::g_smokeConfirmResult = 1;
+        CHECK(!w.restoreCrashDrafts());
+        CHECK(!fs::exists(draftRoot / "a.draft", ec));
+        CHECK(!fs::exists(draftRoot / "b.draft", ec));
+        CHECK(fs::exists(draftRoot / "alive.draft", ec));
+        CHECK(fs::exists(draftRoot / "broken.draft", ec));
+        seed("a", "first", 0xFFFFFFFFu, 0);
+        seed("b", "second", 0xFFFFFFFFu, 0);
+        ui::g_smokeConfirmResult = -1;
+        w.hide();
+    }
+
+    {
+        SmokeMainWindow w(800, 600, "smoke-recovery-restore", draftRoot);
+        w.show();
+        ui::g_smokeConfirmResult = 0;
+        CHECK(w.restoreCrashDrafts());
+        CHECK(w.activeDocumentText() == "second");
+        pecia::DraftRecord claimed;
+        CHECK(drafts.load(draftRoot / "b.draft", claimed));
+        CHECK(claimed.ownerPid == GetCurrentProcessId());
+        CHECK(claimed.ownerCreatedTime == pecia::DraftStore::currentProcessCreationTime());
+        CHECK(w.activeTab() != nullptr);
+        if (w.activeTab()) {
+            CHECK(w.activeTab()->doc->encoding() == Encoding::UTF8_BOM);
+            CHECK(w.activeTab()->doc->eol() == EOL::LF);
+        }
+        CHECK(fs::exists(draftRoot / "a.draft", ec));
+        CHECK(fs::exists(draftRoot / "b.draft", ec));
+        ui::g_smokeConfirmResult = 1;
+        CHECK(w.checkSaveBeforeClose(w.activeTabIndex()));
+        CHECK(!fs::exists(draftRoot / "b.draft", ec));
+        CHECK(fs::exists(draftRoot / "a.draft", ec));
+        settleElapsed(2.2);
+        CHECK(!fs::exists(draftRoot / "b.draft", ec));
+        ui::g_smokeConfirmResult = -1;
+        w.hide();
+    }
+
+    fs::remove_all(scratch, ec);
+}
+
+static void test_restore_dedupes_identical_drafts()
+{
+    // Crashes of the same unnamed document leave one byte-identical draft
+    // file per session. Restoring each copy opened the same number of
+    // identical tabs, and closing the window then asked the same "save
+    // changes?" question once per duplicate - to the user it never went
+    // away. Restore must collapse identical content to a single draft and
+    // delete the redundant files.
+    ScopedConfigBackup localBackup;
+    localBackup.forceSetting("multi_tab", "1");
+    const std::string tag = std::to_string(GetCurrentProcessId()) + "-" +
+                            std::to_string(GetTickCount64());
+    const fs::path scratch = fs::temp_directory_path() / ("pecia-smoke-dedupe-" + tag);
+    const fs::path draftRoot = scratch / "drafts";
+    std::error_code ec;
+    fs::remove_all(scratch, ec);
+    fs::create_directories(scratch);
+    pecia::DraftStore drafts(draftRoot);
+    auto seed = [&](const char *id, const char *text) {
+        pecia::DraftRecord record{id, text, Encoding::UTF8, EOL::LF, 0xFFFFFFFFu, 0};
+        CHECK(drafts.save(record));
+    };
+    seed("aaa", "same body");
+    seed("bbb", "same body");
+    seed("ccc", "same body");
+    seed("ddd", "unique body");
+    {
+        SmokeMainWindow w(800, 600, "smoke-restore-dedupe", draftRoot);
+        w.show();
+        ui::g_smokeConfirmResult = 0;
+        CHECK(w.restoreCrashDrafts());
+        ui::g_smokeConfirmResult = -1;
+        CHECK(MainWindowSmokeAccess::tabCount(w) == 2);
+        CHECK(w.activeDocumentText() == "unique body");
+        CHECK(fs::exists(draftRoot / "aaa.draft", ec));
+        CHECK(!fs::exists(draftRoot / "bbb.draft", ec));
+        CHECK(!fs::exists(draftRoot / "ccc.draft", ec));
+        CHECK(fs::exists(draftRoot / "ddd.draft", ec));
+        w.hide();
+    }
+    fs::remove_all(scratch, ec);
+}
+
+static void test_restore_single_tab_newest_only()
+{
+    // multi_tab=0 hides the tab strip; restoring several DISTINCT drafts as
+    // stacked pages would leave every page but the active one unreachable.
+    // Single-tab mode restores the newest draft and keeps the others on
+    // disk for a later launch.
+    ScopedConfigBackup localBackup;
+    localBackup.forceSetting("multi_tab", "0");
+    const std::string tag = std::to_string(GetCurrentProcessId()) + "-" +
+                            std::to_string(GetTickCount64());
+    const fs::path scratch = fs::temp_directory_path() / ("pecia-smoke-single-" + tag);
+    const fs::path draftRoot = scratch / "drafts";
+    std::error_code ec;
+    fs::remove_all(scratch, ec);
+    fs::create_directories(scratch);
+    pecia::DraftStore drafts(draftRoot);
+    auto seed = [&](const char *id, const char *text) {
+        pecia::DraftRecord record{id, text, Encoding::UTF8, EOL::LF, 0xFFFFFFFFu, 0};
+        CHECK(drafts.save(record));
+    };
+    seed("old", "older body");
+    seed("new", "newer body");
+    const auto now = fs::file_time_type::clock::now();
+    fs::last_write_time(draftRoot / "old.draft", now - std::chrono::hours(2), ec);
+    CHECK(!ec);
+    fs::last_write_time(draftRoot / "new.draft", now, ec);
+    CHECK(!ec);
+    {
+        SmokeMainWindow w(800, 600, "smoke-restore-single", draftRoot);
+        w.show();
+        ui::g_smokeConfirmResult = 0;
+        CHECK(w.restoreCrashDrafts());
+        ui::g_smokeConfirmResult = -1;
+        CHECK(MainWindowSmokeAccess::tabCount(w) == 1);
+        CHECK(w.activeDocumentText() == "newer body");
+        CHECK(fs::exists(draftRoot / "old.draft", ec));
+        CHECK(fs::exists(draftRoot / "new.draft", ec));
+        w.hide();
+    }
+    fs::remove_all(scratch, ec);
+}
+
+static void test_crash_drafts_survive_temp_cleanup(ScopedConfigBackup &cfgBackup)
+{
+    const fs::path scratch = fs::temp_directory_path() /
+        ("pecia-smoke-cleanup-" + std::to_string(GetCurrentProcessId()) + "-" +
+         std::to_string(GetTickCount64()));
+    const fs::path tempRoot = scratch / "temp";
+    const fs::path draftRoot = tempRoot / "pecia-drafts";
+    const fs::path keep = draftRoot / "keep.draft";
+    const fs::path oldDir = tempRoot / "old-dir";
+    const fs::path oldFile = tempRoot / "old.log";
+    const fs::path recentFile = tempRoot / "recent.log";
+    std::error_code ec;
+    fs::remove_all(scratch, ec);
+    fs::create_directories(draftRoot, ec);
+    fs::create_directories(oldDir, ec);
+    CHECK(!ec);
+    for (const fs::path &path : {keep, oldDir / "child.txt", oldFile, recentFile}) {
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        out << "sample";
+    }
+
+    SYSTEMTIME oldSystem{};
+    oldSystem.wYear = 2000;
+    oldSystem.wMonth = 1;
+    oldSystem.wDay = 1;
+    FILETIME old{};
+    CHECK(SystemTimeToFileTime(&oldSystem, &old));
+    auto setOld = [&](const fs::path &path, bool directory) {
+        HANDLE handle = CreateFileW(path.wstring().c_str(), FILE_WRITE_ATTRIBUTES,
+                                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                    nullptr, OPEN_EXISTING,
+                                    directory ? FILE_FLAG_BACKUP_SEMANTICS
+                                              : FILE_ATTRIBUTE_NORMAL,
+                                    nullptr);
+        CHECK(handle != INVALID_HANDLE_VALUE);
+        if (handle != INVALID_HANDLE_VALUE) {
+            CHECK(SetFileTime(handle, nullptr, nullptr, &old));
+            CloseHandle(handle);
+        }
+    };
+    setOld(keep, false);
+    setOld(oldDir, true);
+    setOld(oldFile, false);
+
+    cfgBackup.forceSetting("cleanup_temp_old", "1");
+    {
+        SmokeMainWindow w(800, 600, "smoke-draft-cleanup");
+        w.show();
+        w.cleanupOldTempDirs(tempRoot.string());
+        CHECK(fs::exists(keep, ec));
+        CHECK(!fs::exists(oldDir, ec));
+        CHECK(!fs::exists(oldFile, ec));
+        CHECK(fs::exists(recentFile, ec));
+        w.m_cfg->setCleanupTempOld(false);
+        w.hide();
+    }
+
+    fs::remove_all(scratch, ec);
+}
+
+static void test_detach_preserves_tabs_on_save_or_launch_failure()
+{
+    std::fprintf(stderr, "[gate] detach_failure_preserves_tabs\n");
+    ui::g_smokeConfirmResult = 0;
+    const std::string tag = std::to_string(GetCurrentProcessId()) + "-" +
+                            std::to_string(GetTickCount64());
+    const fs::path scratch = fs::temp_directory_path() /
+        ("pecia-smoke-detach-" + tag);
+    std::error_code ec;
+    fs::create_directories(scratch, ec);
+    const fs::path lockedFile = scratch / "locked.md";
+    {
+        std::ofstream out(lockedFile, std::ios::binary | std::ios::trunc);
+        out << "original\n";
+    }
+    SetFileAttributesW(lockedFile.wstring().c_str(), FILE_ATTRIBUTE_READONLY);
+    {
+        SmokeMainWindow w(800, 600, "smoke-detach-save-failure");
+        w.show();
+        Document *doc = new Document();
+        CHECK(doc->loadFile(lockedFile.u8string().c_str()));
+        doc->buffer()->text("unsaved changes\n");
+        CHECK(MainWindowSmokeAccess::addTab(w, doc, "locked.md") >= 0);
+        MainWindowSmokeAccess::switchToTab(w, 0);
+        CHECK(!MainWindowSmokeAccess::detachExtraTabs(w));
+        CHECK(MainWindowSmokeAccess::tabCount(w) == 2);
+        CHECK(w.activeDocumentText().empty());
+        bool found = false;
+        for (const auto &tab : w.m_tabsList) {
+            if (tab.doc && tab.doc->filePath()[0] &&
+                fs::path(tab.doc->filePath()) == lockedFile) {
+                found = true;
+                CHECK(tab.doc->buffer()->text() == std::string("unsaved changes\n"));
+            }
+        }
+        CHECK(found);
+        w.hide();
+    }
+    SetFileAttributesW(lockedFile.wstring().c_str(), FILE_ATTRIBUTE_NORMAL);
+
+    const fs::path cleanFile = scratch / "clean.md";
+    {
+        std::ofstream out(cleanFile, std::ios::binary | std::ios::trunc);
+        out << "clean\n";
+    }
+    {
+        SmokeMainWindow w(800, 600, "smoke-detach-launch-failure");
+        w.show();
+        Document *doc = new Document();
+        CHECK(doc->loadFile(cleanFile.u8string().c_str()));
+        CHECK(MainWindowSmokeAccess::addTab(w, doc, "clean.md") >= 0);
+        MainWindowSmokeAccess::switchToTab(w, 0);
+        CHECK(!MainWindowSmokeAccess::detachExtraTabs(w));
+        CHECK(MainWindowSmokeAccess::tabCount(w) == 2);
+        w.hide();
+    }
+    fs::remove_all(scratch, ec);
+    ui::g_smokeConfirmResult = -1;
+}
+
+static void test_export_reports_rejected_work()
+{
+    std::fprintf(stderr, "[gate] export_rejected_callback\n");
+    const fs::path out = fs::temp_directory_path() /
+        ("pecia-smoke-export-rejected-" + std::to_string(GetCurrentProcessId()) + "-" +
+         std::to_string(GetTickCount64()));
+    std::error_code ec;
+    fs::create_directories(out, ec);
+    CHECK(!ec);
+    struct Result { bool called = false; bool ok = true; int remaining = -1; };
+    Result result;
+    {
+        SmokeMainWindow w(800, 600, "smoke-export-rejected");
+        w.show();
+        settle();
+        auto done = [&result](bool ok, int left) {
+            result.called = true;
+            result.ok = ok;
+            result.remaining = left;
+        };
+        result.called = false;
+        CHECK(!w.exportHtmlToDirectory(std::string(), done));
+        CHECK(result.called);
+        CHECK(!result.ok);
+        CHECK_EQ(result.remaining, 0);
+
+        result.called = false;
+        if (w.activeTab() && w.activeTab()->doc && w.activeTab()->doc->buffer())
+            w.activeTab()->doc->buffer()->text("");
+        CHECK(!w.exportHtmlToDirectory(out.string(), done));
+        CHECK(result.called);
+        CHECK(!result.ok);
+        w.hide();
+    }
+    fs::remove_all(out, ec);
+}
+
+static void test_export_html_to_directory_async()
+{
+    std::fprintf(stderr, "[gate] export_async\n");
+    ScopedConfigBackup cfgBackup;
+    cfgBackup.forceSetting("multi_tab", "0");
+    const fs::path out = fs::temp_directory_path() /
+        ("pecia-smoke-export-" + std::to_string(GetCurrentProcessId()) + "-" +
+         std::to_string(GetTickCount64()));
+    std::error_code ec;
+    fs::remove_all(out, ec);
+    fs::create_directories(out, ec);
+    struct Result { bool completed = false; bool ok = false; int remaining = -1; };
+    auto result = std::make_shared<Result>();
+    {
+        SmokeMainWindow w(800, 600, "smoke-export-async");
+        w.show();
+        settle();
+        CHECK(w.activeTab() != nullptr);
+        if (w.activeTab() && w.activeTab()->doc && w.activeTab()->doc->buffer())
+            w.activeTab()->doc->buffer()->text(
+                "# Async export\n\n"
+                "Body text.\n\n"
+                "<script>window.__peciaExportProbe = 1;</script>\n\n"
+                "[click](JavaScript:alert(1))\n\n"
+                "<img src=\"data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==\" "
+                "onerror=\"window.__peciaExportProbe = 2\">\n");
+        auto done = [result](bool success, int left) {
+            result->ok = success;
+            result->remaining = left;
+            result->completed = true;
+        };
+        CHECK(w.exportHtmlToDirectory(out.string(), done));
+        CHECK(!result->completed);
+        for (int i = 0; i < 300 && !result->completed; ++i) Fl::wait(0.02);
+        CHECK(result->completed);
+        CHECK(result->ok);
+        CHECK_EQ(result->remaining, 0);
+        if (result->completed) {
+            const fs::path index = out / "index.html";
+            CHECK(fs::exists(index, ec));
+            if (fs::exists(index, ec)) {
+                std::ifstream in(index, std::ios::binary);
+                const std::string html((std::istreambuf_iterator<char>(in)),
+                                       std::istreambuf_iterator<char>());
+                CHECK(html.find("Async export") != std::string::npos);
+                CHECK(html.find("Body text.") != std::string::npos);
+                CHECK(html.find("<script") == std::string::npos);
+                CHECK(html.find("onerror=") == std::string::npos);
+                CHECK(html.find("JavaScript:") == std::string::npos);
+                CHECK(html.find("about:blank") != std::string::npos);
+            }
+        }
+        w.hide();
+    }
+    if (result->completed) fs::remove_all(out, ec);
+}
+
+static void test_export_cancels_with_window()
+{
+    std::fprintf(stderr, "[gate] export_cancel\n");
+    ScopedConfigBackup cfgBackup;
+    cfgBackup.forceSetting("multi_tab", "0");
+    const fs::path out = fs::temp_directory_path() /
+        ("pecia-smoke-export-cancel-" + std::to_string(GetCurrentProcessId()) + "-" +
+         std::to_string(GetTickCount64()));
+    std::error_code ec;
+    fs::remove_all(out, ec);
+    fs::create_directories(out, ec);
+    {
+        std::ofstream oldIndex(out / "index.html", std::ios::binary);
+        oldIndex << "OLD";
+    }
+    struct Result {
+        std::atomic<bool> finished{false};
+        bool ok = true;
+        int remaining = -1;
+    };
+    auto result = std::make_shared<Result>();
+    {
+        SmokeMainWindow w(800, 600, "smoke-export-cancel");
+        w.show();
+        settle();
+        if (w.activeTab() && w.activeTab()->doc && w.activeTab()->doc->buffer())
+            w.activeTab()->doc->buffer()->text(
+                "![remote](http://127.0.0.1:1/cancel.png)\n");
+        CHECK(w.exportHtmlToDirectory(out.string(),
+            [result](bool ok, int left) {
+                result->ok = ok;
+                result->remaining = left;
+                result->finished.store(true);
+            }));
+        CHECK(!w.exportHtmlToDirectory(out.string()));
+        w.hide();
+    }
+    for (int i = 0; i < 500 && !result->finished.load(); ++i) Fl::wait(0.01);
+    CHECK(result->finished.load());
+    if (!result->finished.load()) return;
+    CHECK(!result->ok);
+    CHECK_EQ(result->remaining, 0);
+    CHECK(fs::exists(out / "index.html", ec));
+    if (fs::exists(out / "index.html", ec)) {
+        std::ifstream in(out / "index.html", std::ios::binary);
+        const std::string html((std::istreambuf_iterator<char>(in)),
+                               std::istreambuf_iterator<char>());
+        CHECK(html == "OLD");
+    }
+    fs::remove_all(out, ec);
+}
+
+static void test_shortcut_action_identity_coverage()
+{
+    std::fprintf(stderr, "[gate] shortcut_action_coverage\n");
+    SmokeMainWindow w(800, 600, "smoke-shortcut-action-coverage");
+    auto rows = MainWindowSmokeAccess::shortcutRows(w);
+    std::map<std::string, int> counts;
+    for (const ShortcutDialogRow &row : rows) {
+        CHECK(!row.id.empty());
+        ++counts[row.id];
+    }
+    for (const auto &kv : counts) CHECK(kv.second == 1);
+    CHECK(counts.count("menu.edit.copy") == 1);
+    CHECK(counts.count("menu.markdown.scrollsync") == 1);
+    CHECK(counts.count("win.button.ok") == 1);
+    CHECK(counts.count("menu.help.about") == 0);
+    CHECK(counts.count("menu.view.multitab") == 0);
+
+    ShortcutDialog dlg(520, 560, "smoke-shortcut-default-conflicts",
+                       w.m_cfg, &w.m_theme, w.m_cfg->getUiFontSize());
+    dlg.setRows(rows);
+    const std::size_t conflicts = dlg.conflictCount();
+    if (conflicts) {
+        for (size_t i = 0; i < rows.size(); ++i)
+            std::fprintf(stderr, "shortcut row %zu: %s\n", i, rows[i].id.c_str());
+    }
+    CHECK(conflicts == 0);
+}
+
+static int smokeNativeKeyHits = 0;
+
+static int smokeNativeKey(int, Fl_Text_Editor *) {
+    ++smokeNativeKeyHits;
+    return 1;
+}
+
+static void test_native_editor_shortcuts_follow_registry()
+{
+    std::fprintf(stderr, "[gate] native_editor_shortcuts\n");
+    SmokeMainWindow w(800, 600, "smoke-native-editor-keys");
+    Editor *ed = MainWindowSmokeAccess::activeEditor(w);
+    CHECK(ed != nullptr);
+    if (!ed) return;
+    Fl_Text_Editor *native = static_cast<Fl_Text_Editor *>(ed);
+    native->add_key_binding('a', FL_CTRL, smokeNativeKey);
+    native->add_key_binding('z', FL_CTRL, smokeNativeKey);
+    native->add_key_binding('y', FL_CTRL, smokeNativeKey);
+
+    auto sendKey = [](Editor *editor, int key, unsigned state) {
+        Fl::e_keysym = key;
+        Fl::e_state = (int)state;
+        const int handled = static_cast<Fl_Text_Editor *>(editor)->handle(FL_KEYBOARD);
+        Fl::e_keysym = 0;
+        Fl::e_state = 0;
+        return handled;
+    };
+
+    smokeNativeKeyHits = 0;
+    w.m_cfg->setShortcut("menu.edit.selectall", "");
+    MainWindowSmokeAccess::applyShortcuts(w);
+    CHECK(sendKey(ed, 'a', FL_CTRL) == 1);
+    CHECK(smokeNativeKeyHits == 0);
+
+    w.m_cfg->setShortcut("menu.edit.selectall", "Ctrl+A");
+    MainWindowSmokeAccess::applyShortcuts(w);
+    CHECK(sendKey(ed, 'a', FL_CTRL) == 1);
+    CHECK(smokeNativeKeyHits == 1);
+
+    smokeNativeKeyHits = 0;
+    w.m_cfg->setShortcut("menu.edit.undo", "");
+    MainWindowSmokeAccess::applyShortcuts(w);
+    CHECK(sendKey(ed, 'z', FL_CTRL) == 1);
+    CHECK(smokeNativeKeyHits == 0);
+
+    w.m_cfg->setShortcut("menu.edit.undo", "Ctrl+Z");
+    MainWindowSmokeAccess::applyShortcuts(w);
+    CHECK(sendKey(ed, 'z', FL_CTRL) == 1);
+    CHECK(smokeNativeKeyHits == 1);
+
+    smokeNativeKeyHits = 0;
+    w.m_cfg->setShortcut("menu.edit.redo", "");
+    MainWindowSmokeAccess::applyShortcuts(w);
+    CHECK(sendKey(ed, 'y', FL_CTRL) == 1);
+    CHECK(smokeNativeKeyHits == 0);
+
+    w.m_cfg->setShortcut("menu.edit.redo", "Ctrl+Y");
+    MainWindowSmokeAccess::applyShortcuts(w);
+    CHECK(sendKey(ed, 'y', FL_CTRL) == 1);
+    CHECK(smokeNativeKeyHits == 1);
+
+    smokeNativeKeyHits = 0;
+    w.m_cfg->setShortcut("menu.edit.redo", "Ctrl+U");
+    w.m_cfg->setShortcut("menu.edit.selectall", "Ctrl+Y");
+    MainWindowSmokeAccess::applyShortcuts(w);
+    CHECK(sendKey(ed, 'y', FL_CTRL) == 0);
+    CHECK(smokeNativeKeyHits == 0);
+
+    Fl_Text_Buffer *buf = ed->buffer();
+    buf->text("abc");
+    buf->select(0, 0);
+    Fl::focus(ed);
+    Fl::e_keysym = 'y';
+    Fl::e_state = FL_CTRL;
+    CHECK(Fl::handle(FL_KEYBOARD, static_cast<Fl_Window *>(&w)) == 1);
+    Fl::e_keysym = 0;
+    Fl::e_state = 0;
+    int selStart = 0, selEnd = 0;
+    CHECK(buf->selection_position(&selStart, &selEnd));
+    CHECK(selStart == 0 && selEnd == 3);
+    CHECK(smokeNativeKeyHits == 0);
+
+    w.m_cfg->setShortcut("menu.edit.selectall", "Ctrl+A");
+    w.m_cfg->setShortcut("menu.edit.redo", "Ctrl+Y");
+    MainWindowSmokeAccess::applyShortcuts(w);
+}
+
+static void test_context_menu_uses_action_identity_and_document_state()
+{
+    std::fprintf(stderr, "[gate] context_menu_identity\n");
+    SmokeMainWindow w(800, 600, "smoke-context-menu-identity");
+    Fl_Menu_Item *copy = MainWindowSmokeAccess::menuItem(w, "menu.edit.copy");
+    CHECK(copy != nullptr);
+    if (!copy) return;
+    const int originalShortcut = copy->shortcut();
+    copy->shortcut(0);
+
+    Fl_Menu_Item pm[128];
+    std::memset(pm, 0, sizeof(pm));
+    CHECK(w.buildContextMenu(pm, 128, true) > 0);
+    const Fl_Menu_Item *popupCopy = nullptr;
+    for (const Fl_Menu_Item *it = pm; it->text; it = it->next(1)) {
+        if (!(it->flags & (FL_SUBMENU | FL_SUBMENU_POINTER)) &&
+            std::strcmp(it->text, copy->text) == 0) {
+            popupCopy = it;
+            break;
+        }
+    }
+    CHECK(popupCopy != nullptr);
+    if (popupCopy) CHECK((popupCopy->flags & FL_MENU_INACTIVE) == 0);
+    copy->shortcut(originalShortcut);
+
+    Editor *ed = MainWindowSmokeAccess::activeEditor(w);
+    CHECK(ed != nullptr);
+    if (!ed || !ed->doc()) return;
+    Fl_Menu_Item *undo = MainWindowSmokeAccess::menuItem(w, "menu.edit.undo");
+    CHECK(undo != nullptr);
+    ed->doc()->setReadOnly(true);
+    MainWindowSmokeAccess::syncPreviewMenu(w);
+    if (undo) CHECK((undo->flags & FL_MENU_INACTIVE) != 0);
+    CHECK((copy->flags & FL_MENU_INACTIVE) == 0);
+
+    ed->doc()->setReadOnly(false);
+    MainWindowSmokeAccess::syncPreviewMenu(w);
+    if (undo) CHECK((undo->flags & FL_MENU_INACTIVE) == 0);
+}
+
+static void test_titlebar_right_click_does_not_run_left_actions()
+{
+    std::fprintf(stderr, "[gate] titlebar_right_click\n");
+    Fl_Window win(500, TITLE_H);
+    TitleBar *bar = new TitleBar(0, 0, 500, TITLE_H);
+    win.add(bar);
+    win.end();
+    bar->setMultiTab(true);
+    bar->setTabData({{"A"}, {"B"}}, 0);
+
+    int switched = 0, contexts = 0, closed = 0;
+    bar->setOnSwitchToTab([&](int) { ++switched; });
+    bar->setOnTabContextMenu([&](int, int, int) { ++contexts; });
+    bar->setOnCloseWindow([&]() { ++closed; });
+    win.show();
+    Fl::flush();
+
+    Fl::e_x = 40;
+    Fl::e_y = TITLE_H / 2;
+    Fl::e_keysym = FL_Button + FL_RIGHT_MOUSE;
+    bar->handle(FL_PUSH);
+    bar->handle(FL_RELEASE);
+    CHECK(contexts == 1);
+    CHECK(switched == 0);
+
+    Fl::e_x = 484;
+    Fl::e_keysym = FL_Button + FL_RIGHT_MOUSE;
+    bar->handle(FL_PUSH);
+    bar->handle(FL_RELEASE);
+    CHECK(closed == 0);
+
+    Fl::e_x = 40;
+    Fl::e_keysym = FL_Button + FL_LEFT_MOUSE;
+    bar->handle(FL_PUSH);
+    bar->handle(FL_RELEASE);
+    CHECK(switched == 1);
+
+    Fl::e_x = 160;   // the '+' cell after two 60px tabs
+    Fl::e_keysym = FL_Button + FL_RIGHT_MOUSE;
+    bar->handle(FL_PUSH);
+    bar->handle(FL_RELEASE);
+    CHECK(contexts == 1);
+    CHECK(switched == 1);
+    CHECK(closed == 0);
+    Fl::e_keysym = 0;
+    win.hide();
+}
+
+static void test_context_menu_sources_match_after_capacity_failure()
+{
+    std::fprintf(stderr, "[gate] context_menu_source_capacity\n");
+    SmokeMainWindow w(800, 600, "smoke-context-menu-capacity");
+    std::vector<const Fl_Menu_Item *> sources;
+    Fl_Menu_Item pm[128];
+    std::memset(pm, 0, sizeof(pm));
+    const int n = MainWindowSmokeAccess::buildContextMenu(w, pm, 14, false, &sources);
+    CHECK(n > 0);
+    CHECK((int)sources.size() == n);
+    if (n <= 0 || (int)sources.size() != n) return;
+    for (int i = 0; i < n; ++i) {
+        if (!pm[i].text) {
+            CHECK(sources[i] == nullptr);
+            continue;
+        }
+        if (pm[i].flags & FL_SUBMENU) {
+            CHECK(sources[i] != nullptr);
+            CHECK(std::strcmp(pm[i].text, sources[i]->text) == 0);
+        } else if (sources[i]) {
+            CHECK(std::strcmp(pm[i].text, sources[i]->text) == 0);
+        }
+    }
+}
+
+static void test_context_menu_selection_syncs_main_menu()
+{
+    std::fprintf(stderr, "[gate] context_menu_state\n");
+    SmokeMainWindow w(800, 600, "smoke-context-menu-state");
+    std::vector<const Fl_Menu_Item *> sources;
+    Fl_Menu_Item pm[128];
+    std::memset(pm, 0, sizeof(pm));
+    const int n = MainWindowSmokeAccess::buildContextMenu(w, pm, 128, false, &sources);
+    CHECK(n > 0);
+    CHECK((int)sources.size() == n);
+    if (n <= 0) return;
+
+    Fl_Menu_Item *mainScroll = MainWindowSmokeAccess::menuItem(w, "menu.markdown.scrollsync");
+    CHECK(mainScroll != nullptr);
+    const bool scrollBefore = w.m_cfg->getPreviewScrollSync();
+    bool selectedScroll = false;
+    const Fl_Menu_Item *scrollSource = nullptr;
+    for (int i = 0; i < n; ++i) {
+        if (!pm[i].text || (pm[i].flags & (FL_SUBMENU | FL_SUBMENU_POINTER))) continue;
+        if (mainScroll && std::strcmp(pm[i].text, mainScroll->text) == 0) {
+            scrollSource = sources[i];
+            MainWindowSmokeAccess::selectContextMenuItem(w, pm + i, scrollSource);
+            selectedScroll = true;
+            break;
+        }
+    }
+    CHECK(selectedScroll);
+    CHECK(w.menuBar()->mvalue() == scrollSource);
+    CHECK(w.m_cfg->getPreviewScrollSync() == !scrollBefore);
+    if (mainScroll)
+        CHECK(((mainScroll->flags & FL_MENU_VALUE) != 0) == !scrollBefore);
+
+    const int autoBefore = w.m_cfg->getPreviewAutoRefreshMs();
+    const char *targetLabel = autoBefore == 5000 ? "10s" : "5s";
+    const int targetMs = autoBefore == 5000 ? 10000 : 5000;
+    bool selectedAuto = false;
+    for (int i = 0; i < n; ++i) {
+        if (!pm[i].text || (pm[i].flags & (FL_SUBMENU | FL_SUBMENU_POINTER))) continue;
+        if (std::strcmp(pm[i].text, targetLabel) == 0) {
+            MainWindowSmokeAccess::selectContextMenuItem(w, pm + i, sources[i]);
+            selectedAuto = true;
+            break;
+        }
+    }
+    CHECK(selectedAuto);
+    CHECK(w.m_cfg->getPreviewAutoRefreshMs() == targetMs);
+    MainWindowSmokeAccess::syncAutoRefreshMenu(w);
+    int checkedAuto = 0;
+    for (const char *label : {"Off", "1s", "5s", "10s", "30s"}) {
+        for (int i = 0; i < n; ++i) {
+            if (pm[i].text && std::strcmp(pm[i].text, label) == 0 &&
+                sources[i] && (sources[i]->flags & FL_MENU_VALUE))
+                ++checkedAuto;
+        }
+    }
+    CHECK(checkedAuto == 1);
+
+    MainWindowSmokeAccess::restoreScrollSync(w, scrollBefore);
+    w.m_cfg->setPreviewAutoRefreshMs(autoBefore);
+    MainWindowSmokeAccess::syncAutoRefreshMenu(w);
+}
+
+static void test_language_refresh_and_dialog_ok_cache()
+{
+    std::fprintf(stderr, "[gate] language_refresh_ok_cache\n");
+    SmokeMainWindow w(800, 600, "smoke-language-refresh");
+    char originalLang[32] = "en";
+    w.m_cfg->getLang(originalLang, sizeof(originalLang));
+
+    w.m_cfg->setLang("en");
+    w.refreshAll();
+    Fl_Menu_Item *file = MainWindowSmokeAccess::menuItem(w, "menu.file");
+    CHECK(file != nullptr);
+    w.m_cfg->setLang("zh-CN");
+    MainWindow::cbRefreshAll(&w, &w);
+    if (file) CHECK(std::strcmp(file->text, "File") == 0);
+    settle();
+    if (file) {
+        CHECK(std::strcmp(file->text, I18n::get("menu.file")) == 0);
+        CHECK(std::strcmp(file->text, "File") != 0);
+    }
+    w.m_cfg->setLang(originalLang);
+    w.refreshAll();
+
+    const std::string originalOk = w.m_cfg->getShortcut("win.button.ok");
+    shortcutCore_resetDialogOkCache();
+    w.m_cfg->setShortcut("win.button.ok", "Ctrl+Enter");
+    CHECK(dialogOkShortcutMatches(FL_Enter, FL_CTRL));
+    w.m_cfg->setShortcut("win.button.ok", "Ctrl+Alt+O");
+    MainWindowSmokeAccess::applyShortcutChanges(w);
+    CHECK(dialogOkShortcutMatches('o', FL_CTRL | FL_ALT));
+    CHECK(!dialogOkShortcutMatches(FL_Enter, FL_CTRL));
+
+    w.m_cfg->setShortcut("win.button.ok",
+                         originalOk.empty() ? "Ctrl+Enter" : originalOk.c_str());
+    MainWindowSmokeAccess::applyShortcutChanges(w);
+    shortcutCore_resetDialogOkCache();
+}
+
 int main() {
     // A crash must not swallow the checkpoint that was running: stderr is
     // unit-buffered here, so the last line printed IS the last line reached.
@@ -1708,23 +3504,44 @@ int main() {
     Fl::scheme("gtk+");
     ui::g_smokeMode = true;   // no modal loops / detached service threads
 
-    // Snapshot build/settings.ini before MainWindow writes theme.name into it.
+    g_smokeRoot = fs::temp_directory_path() /
+        ("pecia-mainwindow-smoke-" + std::to_string(GetCurrentProcessId()) + "-" +
+         std::to_string(GetTickCount64()));
+    std::error_code smokeRootEc;
+    fs::create_directories(g_smokeRoot, smokeRootEc);
+    CHECK(!smokeRootEc);
+    Config::setDefaultDirForTests(g_smokeRoot);
+    ai_chat_log::setDefaultLogPathForTests((g_smokeRoot / "wrong-ai-chat.txt").wstring());
+    opLogSetRootForTests((g_smokeRoot / "temp").string().c_str());
+    remote_image_cache_setRootForTests((g_smokeRoot / "remote-cache").string());
+    CHECK(remote_image_cache_dir() == (g_smokeRoot / "remote-cache").string());
+    CHECK(fs::path(opLogPathForTests()).parent_path() == g_smokeRoot / "temp");
     ScopedConfigBackup cfgBackup;
     // Pin the tab mode this test asserts on: the "close the last tab hides
     // the window" rule only holds in single-tab mode (see forceSetting).
     cfgBackup.forceSetting("multi_tab", "0");
+    cfgBackup.forceSetting("lang", "en");
+    cfgBackup.forceSetting("cleanup_temp_old", "0");
+    cfgBackup.forceSetting("ai_api_key", "");
 
-    Config cfg;
-    initLayoutHeights(cfg);
+    {
+        Config cfg(g_smokeRoot);
+        initLayoutHeights(cfg);
+    }
     I18n::load("en");
 
+    test_mainwindow_runtime_paths_are_isolated();
+    test_shortcut_action_identity_coverage();
+    test_native_editor_shortcuts_follow_registry();
+    test_context_menu_uses_action_identity_and_document_state();
+    test_titlebar_right_click_does_not_run_left_actions();
+    test_context_menu_sources_match_after_capacity_failure();
+    test_context_menu_selection_syncs_main_menu();
+    test_language_refresh_and_dialog_ok_cache();
 
     // Seed 10 recent files BEFORE the window is constructed so its Config
     // loads them; the Recent Files submenu labels are checked below.
-    wchar_t exePath[MAX_PATH];
-    GetModuleFileNameW(nullptr, exePath, MAX_PATH);
-    const fs::path exeDir = fs::path(exePath).parent_path();
-    const fs::path recentPath = exeDir / "recent file.ini";
+    const fs::path recentPath = g_smokeRoot / "recent file.ini";
     std::error_code recentEc;
     const bool hadRecentFile = fs::exists(recentPath, recentEc);
     {
@@ -1734,7 +3551,8 @@ int main() {
     }
 
     // ── Construct + show: frame, title bar, menu bar, tabs, editor, status ──
-    MainWindow win(1000, 700, "smoke-main");
+    {
+    SmokeMainWindow win(1000, 700, "smoke-main");
     CHECK(win.w() > 0 && win.h() > 0);
     CHECK(win.children() > 0);
 
@@ -1946,7 +3764,7 @@ int main() {
     // WORSE regression is caught; see docs/STRESS_TEST_PLAN.md (D2 row).
     {
         cfgBackup.forceSetting("multi_tab", "1");
-        MainWindow win2(1000, 700, "smoke-d2");
+        SmokeMainWindow win2(1000, 700, "smoke-d2");
         win2.show();
         settle();
         for (int i = 0; i < 9; ++i) { win2.newFile(); settle(); }
@@ -2023,6 +3841,7 @@ int main() {
     // ── Hide ───────────────────────────────────────────────────────────────
     win.hide();
     CHECK(!win.visible());
+    }
 
     // ── Preview edit-refresh gate (A5) ────────────────────────────────────
     test_preview_edit_refresh();
@@ -2038,6 +3857,25 @@ int main() {
     // ── 预览面板不得活过它的窗口（pump 定时器 UAF 回归）────────────────────
     test_preview_panel_dies_with_window();
     test_columns_independent();
+    test_remote_image_url_identity();
+    test_remote_image_generation_gate();
+    test_export_reports_rejected_work();
+    test_export_html_to_directory_async();
+    test_export_cancels_with_window();
+    test_outline_selection_refresh();
+    test_unnamed_draft_lifecycle();
+    test_window_close_defers_draft_retire();
+    test_draft_debounce_has_stale_cap();
+    test_draft_debounce_stale_cap_not_starved();
+    test_crash_draft_recovery();
+    test_restore_dedupes_identical_drafts();
+    test_restore_single_tab_newest_only();
+    test_crash_drafts_survive_temp_cleanup(cfgBackup);
+    test_detach_preserves_tabs_on_save_or_launch_failure();
+    test_preview_scroll_anchor();
+    test_scroll_sync_reaches_preview_bottom();
+    test_zoom_anchor(cfgBackup);
+    test_zoom_anchor_sync_off(cfgBackup);
 
     // ── m025：Lua 执行 ops（MCP 客户端看到的同一张注册表）─────────────────
     test_host_lua_ops();
@@ -2045,6 +3883,11 @@ int main() {
     test_doc_get_text_is_byte_faithful();
     test_deferred_script_run_stops_with_window();
     test_script_dialog_measurement();
+
+    cfgBackup.restoreNow();
+    fs::remove_all(g_smokeRoot, smokeRootEc);
+    CHECK(!smokeRootEc);
+    CHECK(!fs::exists(g_smokeRoot, smokeRootEc));
 
     int fails = test::failCount();
     std::fprintf(stderr, "%d checks, %d failures\n", test::checkCount(), fails);

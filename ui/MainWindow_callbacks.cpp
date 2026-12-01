@@ -17,6 +17,7 @@
 #include "editor/Editor.h"
 #include "ui/FindReplace.h"
 #include "ui/GoTo.h"
+#include "ui/SidePanel.h"
 #include "ui/SettingsDialog.h"
 #include "ui/ShortcutDialog.h"
 #include "ui/ConfirmDialog.h"
@@ -431,6 +432,10 @@ void MainWindow::cbSendToAi(Fl_Widget * /*w*/, void *data) {
 // 窗口在运行——窗口开着就由它的 0.15s 文件轮询发现并自动发送；窗口关着
 // 则重启它，启动加载时看到尾部未回复的 user 记录同样自动补发。
 // 不需要任何窗口间推送管道（原 AiPushServer 已删除）。
+std::wstring MainWindow::aiChatLogPath() const {
+    return m_aiChatLogPath.empty() ? ai_chat_log::defaultLogPath() : m_aiChatLogPath;
+}
+
 bool MainWindow::sendToAiChat(const std::string &text, std::string *errMsg) {
     if (text.empty()) {
         if (errMsg) *errMsg = "empty text";
@@ -444,7 +449,8 @@ bool MainWindow::sendToAiChat(const std::string &text, std::string *errMsg) {
              st.wYear, st.wMonth, st.wDay,
              st.wHour, st.wMinute, st.wSecond);
     std::string block = ai_chat_log::serializeTurn("user", ts, text);
-    FILE *f = _wfopen(ai_chat_log::defaultLogPath().c_str(), L"ab");
+    const std::wstring logPath = aiChatLogPath();
+    FILE *f = _wfopen(logPath.c_str(), L"ab");
     if (!f) {
         if (errMsg) *errMsg = "cannot open chat log";
         opLog("sendtoai: log append FAILED");
@@ -554,6 +560,12 @@ void MainWindow::refreshAll() {
     char lang[32] = "en";
     m_cfg->getLang(lang, sizeof(lang));
     I18n::load(lang);
+    applyLanguageToMenu();
+    refreshThemeMenuLabels();
+    if (m_sidePanel) m_sidePanel->refreshLanguage();
+    updateTitle();
+    updateStatusBar();
+    if (m_findBar) m_findBar->refreshLabels();
 
     // 4. Reload the color theme and apply to all UI.
     m_theme.load(*m_cfg);
@@ -571,10 +583,29 @@ void MainWindow::refreshAll() {
     redraw();
 }
 
+namespace {
+
+struct DeferredRefreshAll {
+    MainWindow *window;
+    std::shared_ptr<std::atomic<bool>> alive;
+};
+
+void runDeferredRefreshAll(void *data) {
+    auto *task = static_cast<DeferredRefreshAll *>(data);
+    if (!task) return;
+    if (task->alive->load()) task->window->refreshAll();
+    delete task;
+}
+
+} // namespace
+
 void MainWindow::cbRefreshAll(Fl_Widget * /*w*/, void *data) {
     MainWindow *self = static_cast<MainWindow *>(data);
-    if (!self) return;
-    self->refreshAll();
+    if (!self || !self->m_alive->load()) return;
+    // Menu text pointers belong to m_menuTexts; replace them after the
+    // pulldown callback that requested the refresh has returned.
+    auto *task = new DeferredRefreshAll{self, self->m_alive};
+    Fl::awake(runDeferredRefreshAll, task);
 }
 
 // Open the exe-adjacent script/ folder in Explorer so the user can add,
@@ -792,6 +823,12 @@ void MainWindow::cbCheckUpdates(Fl_Widget * /*w*/, void *data) {
     dlg.run();
 }
 
+void MainWindow::applyShortcutChanges() {
+    applyShortcuts();
+    shortcutCore_resetDialogOkCache();
+    rebuildScriptBar();
+}
+
 // Settings > Shortcuts - opens the shortcut customization dialog.
 // On OK the dialog has already written every row to Config; here we
 // rebuild the menu labels and the dispatch registry so the change
@@ -806,10 +843,7 @@ void MainWindow::cbShortcuts(Fl_Widget * /*w*/, void *data) {
                        self->m_cfg->getUiFontSize());
     dlg.setRows(self->buildShortcutRows());
     if (!dlg.runModal()) return;   // cancelled
-    self->applyShortcuts();
-    // Rebuild the script bar so script shortcut labels (added / cleared)
-    // show up in the toolbar popups immediately.
-    self->rebuildScriptBar();
+    self->applyShortcutChanges();
 }
 
 // AI 对话窗（同进程）——通过 Tools 菜单触发（cbAIChat）。
@@ -859,16 +893,18 @@ void MainWindow::cbModify(int pos, int nInserted, int nDeleted,
         self->m_cursorVisible = true;
         Tab *t2 = self->activeTab();
         if (t2) {
+            if (!t2->doc->filePath()[0] && t2->doc->isDirty())
+                self->scheduleDraftSave();
             t2->editor->show_cursor(1);
             t2->editor->damage(FL_DAMAGE_CHILD);
             // Markdown 预览：内容变化由固定间隔循环定时器检测（此处无需干预）
             // Sync line highlight style buffer with text buffer changes
             if (self->m_cfg->getHighlightCurrentLine()) {
-                t2->editor->syncLineHighlightBuffer();
+                t2->editor->syncLineHighlightBuffer(pos, nInserted, nDeleted);
             } else {
                 // While line highlighting is off, the style buffer still
                 // exists (created on-demand) — refresh URL highlights.
-                t2->editor->refreshUrlHighlight();
+                t2->editor->refreshUrlHighlight(pos, nInserted, nDeleted);
             }
         }
         // Defer line number width update so it doesn't run on every
@@ -896,9 +932,17 @@ void MainWindow::cbWindowClose(Fl_Widget * /*w*/, void *data) {
 
     // Walk through all tabs. For each dirty one, switch to it so the
     // user sees what they're being asked about, then prompt.
+    //
+    // 草稿回收推迟到"确认退出"之后统一做：用户对某个标签选了"不保存"
+    // 之后，如果后面的标签 Cancel 或保存失败中止了退出，窗口和这些文档
+    // 都还在——先删草稿会破坏"脏未命名文档必有草稿"这条崩溃保护不变量。
+    std::vector<int> retireAfterExit;
     for (int i = 0; i < (int)self->m_tabsList.size(); ++i) {
         Document *doc = self->m_tabsList[i].doc;
-        if (!doc->isDirty()) continue;
+        if (!doc->isDirty()) {
+            retireAfterExit.push_back(i);
+            continue;
+        }
         self->switchToTab(i);
         int r = ConfirmDialog(I18n::get("confirm.unsaved.title"),
             I18n::get("confirm.unsaved.msg"),
@@ -907,9 +951,12 @@ void MainWindow::cbWindowClose(Fl_Widget * /*w*/, void *data) {
         if (r == 2) return;                       // Cancel -> abort exit
         if (r == 0) {
             if (!self->doSave(i)) return;          // Save failed/cancelled
+        } else if (r == 1) {
+            retireAfterExit.push_back(i);
         }
         // r == 1 -> Don't Save, continue（按钮顺序：Save=0 / Don't Save=1 / Cancel=2）
     }
+    for (int i : retireAfterExit) self->retireDraft(self->m_tabsList[i]);
     Fl::hide_all_windows();
 }
 

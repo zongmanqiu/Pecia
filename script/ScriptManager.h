@@ -50,8 +50,8 @@ ScriptCatalog scriptManagerScan();
 // Non-existent directories yield an empty catalog.
 ScriptCatalog scriptManagerScanDir(const std::string &rootDir);
 
-// Full path of a script by slash-separated relative path, e.g.
-// "pair" or "Formatting/trim" (no extension). Returns "" if not found.
+// Full path of a catalog-listed script by slash-separated relative path, e.g.
+// "pair" or "Formatting/trim" (no extension). Returns "" if not listed.
 std::string scriptManagerPath(const std::string &relPath);
 
 // Like scriptManagerPath() but rooted at an explicit directory (tests).
@@ -67,6 +67,11 @@ std::string scriptManagerNameFallback(const std::string &relPath);
 // to the file basename when the script has no (usable) meta block.
 // Scripts carry their own translations - no built-in i18n keys.
 std::string scriptManagerDisplayName(const std::string &relPath);
+
+// Same lookup without rescanning: callers that already own a catalog pass it
+// here so rebuilding a large toolbar performs one directory scan, not one per script.
+std::string scriptManagerDisplayNameIn(const ScriptCatalog &catalog,
+                                       const std::string &relPath);
 
 // Script metadata parsed from the script's Tampermonkey-style header
 // block (Lua comments):

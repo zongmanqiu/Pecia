@@ -25,6 +25,15 @@
 // could interleave lines or one thread's trim could clobber another's
 // append. Best-effort logging, but never corrupt.
 static std::mutex g_opLogMu;
+static std::string g_opLogRootOverride;
+static unsigned long long g_opLogRootEpoch = 0;
+
+void opLogSetRootForTests(const char *root)
+{
+    std::lock_guard<std::mutex> lock(g_opLogMu);
+    g_opLogRootOverride = root ? root : "";
+    ++g_opLogRootEpoch;
+}
 
 // Run inside the normal process lifetime (not the crash handler), so
 // std::wstring allocations are safe here.
@@ -43,7 +52,8 @@ static std::wstring widen(const char *utf8) {
 static const char *logFileName() {
     static char path[1024];
     static bool inited = false;
-    if (!inited) {
+    static unsigned long long cachedEpoch = ~0ull;
+    if (!inited || cachedEpoch != g_opLogRootEpoch) {
         wchar_t exeW[MAX_PATH];
         DWORD n = GetModuleFileNameW(NULL, exeW, MAX_PATH);
         int u8n = (n == 0 || n >= MAX_PATH)
@@ -52,6 +62,7 @@ static const char *logFileName() {
                                             sizeof(path), NULL, NULL);
         if (u8n <= 0) {
             strcpy_s(path, "pecia_ops.log");
+            cachedEpoch = g_opLogRootEpoch;
             inited = true;
             return path;
         }
@@ -66,11 +77,13 @@ static const char *logFileName() {
 
         // temp/ 目录（与预览缓存同一根，7 天统一清理）
         char dir[1024];
-        strcpy_s(dir, exeU8);
-        char *slash = strrchr(dir, '\\');
-        if (!slash) strcpy_s(dir, ".");
-        else *slash = 0;
-        {
+        if (!g_opLogRootOverride.empty()) {
+            strcpy_s(dir, g_opLogRootOverride.c_str());
+        } else {
+            strcpy_s(dir, exeU8);
+            char *slash = strrchr(dir, '\\');
+            if (!slash) strcpy_s(dir, ".");
+            else *slash = 0;
             size_t len = strlen(dir);
             snprintf(dir + len, sizeof(dir) - len, "\\temp");
         }
@@ -82,9 +95,15 @@ static const char *logFileName() {
         snprintf(path, sizeof(path), "%s\\%s_ops-%04u%02u%02u_%02u%02u%02u.log",
                  dir, base,
                  st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+        cachedEpoch = g_opLogRootEpoch;
         inited = true;
     }
     return path;
+}
+
+const char *opLogPathForTests() {
+    std::lock_guard<std::mutex> lock(g_opLogMu);   // logFileName 的首次解析受此锁保护
+    return logFileName();
 }
 
 // 1 MB 兜底：超限时重写为尾部（保留最近一半），防御异常循环。

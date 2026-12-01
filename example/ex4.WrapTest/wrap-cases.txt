@@ -51,7 +51,7 @@ https://example.com/api/v2/resources/documents/2026/10/24/very-long-segment-name
 
 
 [10] 超长 Windows 路径
-E:\tmp\AI.Agent\Pecia\main\example\ex4.WrapTest\a-very-long-directory-name-created-only-for-line-wrapping-tests\another-deeply-nested-folder\wrap-cases-with-an-extremely-long-file-name.txt 这个路径没有任何空格，所以在分隔符处断行或在必要处按字符断行都可以接受，但不应该把整条路径直接丢到下一行。
+C:\work\line-wrapping-samples\a-very-long-directory-name-created-only-for-line-wrapping-tests\another-deeply-nested-folder\wrap-cases-with-an-extremely-long-file-name.txt 这个路径没有任何空格，所以在分隔符处断行或在必要处按字符断行都可以接受，但不应该把整条路径直接丢到下一行。
 
 
 [11] 标点与断行的边界情况

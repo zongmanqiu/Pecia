@@ -466,6 +466,14 @@ int TitleBar::handle(int event) {
           return 1;
     case FL_PUSH: {
         m_hover = hitTest(Fl::event_x(), Fl::event_y());
+        if (Fl::event_button() == FL_RIGHT_MOUSE) {
+            int index = -1;
+            if (m_hover >= HIT_TAB_BASE && m_hover < HIT_CLOSE_BASE)
+                index = m_hover - HIT_TAB_BASE;
+            if (index >= 0 && m_onTabContextMenu)
+                m_onTabContextMenu(index, Fl::event_x(), Fl::event_y());
+            return 1;
+        }
         m_pressed = m_hover;
         if (m_pressed != BTN_NONE) {
             redraw();

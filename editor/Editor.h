@@ -72,7 +72,9 @@ public:
     bool lineHighlight() const { return m_lineHighlightOn; }
 
     // Refresh URL highlights in the style buffer (called from cbModify).
-    void refreshUrlHighlight();
+    // Edit coordinates enable the localized path; no coordinates means a
+    // deliberate full refresh.
+    void refreshUrlHighlight(int pos = -1, int nInserted = 0, int nDeleted = 0);
 
     // Enable or disable space-symbol dots.
     void setShowSpaceSymbols(bool on);
@@ -92,6 +94,7 @@ public:
 
     // Vertical scroll ratio in [0,1] (Markdown preview scroll sync).
     float verticalScrollRatio() const;
+    void setVerticalScrollRatio(float ratio);
 
     // IME in-place composition. Shared with every other text widget through
     // ui/ImeInPlace (single window-proc hook, single caret renderer). The
@@ -120,6 +123,15 @@ public:
     // plus the hover variants 'G'/'H'/'I').
     const char *debugStyleString() const;
 
+    struct StyleWork {
+        unsigned long long filledBytes = 0;
+        unsigned long long copiedBytes = 0;
+        unsigned long long scannedBytes = 0;
+    };
+    StyleWork debugStyleWork() const { return m_styleWork; }
+    int debugStyleLength() const { return m_styleBuf ? m_styleBuf->length() : 0; }
+    void resetDebugStyleWork() { m_styleWork = {}; }
+
     // Call after directly modifying the buffer from handle(): cbModify
     // runs inside buf->insert()/remove() and sees the *old* cursor
     // position, so the status bar / line highlight would land on the
@@ -131,9 +143,9 @@ public:
     // the cursor actually moved to a *different* line.
     bool updateLineHighlight();
 
-    // Called when buffer text changes — lengths may differ, so we
-    // must do a full rebuild.
-    void syncLineHighlightBuffer();
+    // Called when buffer text changes. Edit coordinates allow a localized
+    // style update; no coordinates retains the full-rebuild fallback.
+    void syncLineHighlightBuffer(int pos = -1, int nInserted = 0, int nDeleted = 0);
 
     // Set a callback to be invoked when cursor position changes
     // (used by MainWindow to update status bar).
@@ -196,6 +208,9 @@ private:
     // the current line with style 'B'.
     void applyLineHighlight();
 
+    bool applyIncrementalStyleEdit(int pos, int nInserted, int nDeleted);
+    void rebuildStyleRange(int start, int end);
+
     // Scan the buffer for http:// / https:// URLs and mark them
     // with style 'C' (underline) in the style buffer.
     void updateUrlHighlight();
@@ -243,6 +258,7 @@ private:
     Fl_Text_Buffer *m_styleBuf = nullptr;
     bool            m_lineHighlightOn = false;
     int             m_lastLineStart = -1;
+    int             m_lastLineEnd = -1;
     bool            m_highlightDataSet = false;  // true after first highlight_data() call
     bool            m_showSpaceSymbols = false;  // draw a small dot for each space character
     int             m_longLineMarker = 0;        // 0 = off, >0 = column for vertical guide line
@@ -250,6 +266,7 @@ private:
     bool            m_overUrl = false;           // mouse is over a detected URL
     int             m_urlHoverStart = -1;        // hovered URL byte range [start, end)
     int             m_urlHoverEnd = -1;
+    StyleWork       m_styleWork;
 
     // 光标绝对显示行号缓存（换行折行也按显示行计，1 基）。
     // position_to_line() 只能给出视口内的行号；光标滚出视口后改用

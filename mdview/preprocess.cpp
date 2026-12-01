@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cerrno>
 #include <cstdint>
 #include <cctype>
 #include <sstream>
@@ -123,6 +124,28 @@ static bool html_attr_sep(unsigned char c)
     return c <= ' ' || c == 0x7f;
 }
 
+static bool html_attr_start(unsigned char c)
+{
+    return html_attr_sep(c) || c == '/';
+}
+
+// 从 p 推进到属性名起点；p 必须是分隔符（'/' 也算），或者是紧跟在带引号
+// 值收尾引号之后的名字首字符 —— HTML5 允许 src="x"onerror=alert(1)，不
+// 要求引号与下一个属性名之间有分隔符，只查分隔符会让这种写法整体绕过
+// on* 剥离和 URL 中和。
+static size_t html_attr_name_begin(const std::string& html, size_t p, size_t gt)
+{
+    if (html_attr_start((unsigned char)html[p])) {
+        while (p < gt && html_attr_start((unsigned char)html[p])) ++p;
+        return p < gt ? p : std::string::npos;
+    }
+    if (p > 0 && (html[p - 1] == '"' || html[p - 1] == '\'') &&
+        (isalnum((unsigned char)html[p]) || html[p] == '_' ||
+         html[p] == '-' || html[p] == ':'))
+        return p;
+    return std::string::npos;
+}
+
 static int hex_digit(char c)
 {
     if (c >= '0' && c <= '9') return c - '0';
@@ -133,6 +156,12 @@ static int hex_digit(char c)
 
 // 标签结尾：跳过引号内的 '>'。否则 title=">" onclick="..." 会把后面的
 // 属性藏到标签外，按 find('>') 截断的净化就看不见它了。
+//
+// 引号永不闭合时（手误或恶意构造都能触发）退化到第一个 '>'，绝不返回
+// npos 让调用方放弃：以前调用方拿到 npos 直接 break，从那个标签起整篇
+// 文档都不再净化，一个引号就能整体绕过净化器。未闭合引号说明标签结构
+// 已不可信，按第一个 '>' 截断只会把浏览器当属性文本的内容多删一层，
+// 不会漏删。
 static size_t tag_end(const std::string& html, size_t lt)
 {
     char quote = 0;
@@ -142,48 +171,58 @@ static size_t tag_end(const std::string& html, size_t lt)
         else if (c == '"' || c == '\'') quote = c;
         else if (c == '>') return i;
     }
+    if (quote == 0) return std::string::npos;   // 没有 '>'，也没有未闭合引号
+    for (size_t i = lt + 1; i < html.size(); ++i)
+        if (html[i] == '>') return i;
     return std::string::npos;
 }
 
 // Remove one <tag ...> ... </tag> block (case-insensitive), including
 // self-closing <tag .../> and unterminated opening tags.
+//
+// 开标签用 find_html_tag 定位（标签名后必须跟定界符）：裸前缀匹配会把
+// <script-editor> 这类自定义元素连同内容整块删掉。标签尾用 tag_end：
+// 裸 find('>') 会把引号内的 '>' 当标签尾，让开/闭标签的判定对不上。
+static size_t find_html_tag(const std::string& html, const char* tag, size_t from);
+
 static void stripHtmlBlock(std::string& html, const char* tag)
 {
-    const std::string open = "<";
-    const std::string close = "</";
-    size_t i = 0;
-    while ((i = html.find(open, i)) != std::string::npos) {
-        if (!ieq(html, i + 1, tag)) { i += 1; continue; }
-        // Find the end of the opening tag.
-        size_t gt = html.find('>', i);
-        if (gt == std::string::npos) { html.erase(i); break; }
+    size_t from = 0;
+    while (true) {
+        const size_t open = find_html_tag(html, tag, from);
+        if (open == std::string::npos) return;
+        const size_t gt = tag_end(html, open);
+        if (gt == std::string::npos) { html.erase(open); return; }
         // Self-closing <tag .../>.
         size_t scan = gt;
-        while (scan > i && (html[scan - 1] == ' ' || html[scan - 1] == '\t')) --scan;
-        if (scan > i && html[scan - 1] == '/') {
-            html.erase(i, gt - i + 1);
+        while (scan > open && (html[scan - 1] == ' ' || html[scan - 1] == '\t')) --scan;
+        if (scan > open && html[scan - 1] == '/') {
+            html.erase(open, gt - open + 1);
+            from = open;
             continue;
         }
-        // Match the closing tag (case-insensitive).
-        size_t ce = html.find(close, gt + 1);
-        size_t cEnd = std::string::npos;
-        while (ce != std::string::npos) {
-            if (ieq(html, ce + 2, tag)) {
-                size_t cgt = html.find('>', ce);
-                cEnd = (cgt == std::string::npos) ? html.size() : cgt + 1;
-                break;
-            }
-            ce = html.find(close, ce + 2);
+        // Match the closing tag (case-insensitive, delimiter-terminated).
+        const std::string closeName = std::string("/") + tag;
+        const size_t ce = find_html_tag(html, closeName.c_str(), gt + 1);
+        if (ce == std::string::npos) {
+            // Unterminated block: strip only the opening tag.
+            html.erase(open, gt - open + 1);
+            from = open;
+            continue;
         }
-        // Strip the whole block; if unterminated, strip only the opening tag.
-        if (cEnd != std::string::npos)
-            html.erase(i, cEnd - i);
-        else
-            html.erase(i, gt - i + 1);
+        const size_t cgt = tag_end(html, ce);
+        const size_t cEnd = (cgt == std::string::npos) ? html.size() : cgt + 1;
+        html.erase(open, cEnd - open);
+        from = open;
     }
 }
 
 // Remove on*="..." event handler attributes inside any tag.
+//
+// 结构化属性行走：名字 → 可选 '=' → 值（带引号整体消费 / 无引号到空白）。
+// 逐字符猜测会同时踩两个坑：引号紧贴的名字（HTML5 允许 "x"onerror=...）
+// 不走分隔符分支；而"引号后的名字首字符"规则用在起始引号上会把值内文本
+// 误当属性。只有完整消费每个值，引号邻接才只在"真值尾"处生效。
 static void stripEventHandlers(std::string& html)
 {
     size_t i = 0;
@@ -192,49 +231,44 @@ static void stripEventHandlers(std::string& html)
         if (lt == std::string::npos) break;
         size_t gt = tag_end(html, lt);      // 引号内的 '>' 不算标签结尾
         if (gt == std::string::npos) break;
-        // Work inside [lt, gt] only: " onxxx=..." attributes.
-        //
-        // The search must be bounded by gt. It used to be
-        // html.find(" on", p) over the whole document, so for every tag it
-        // scanned all remaining bytes until it either found an attribute or hit
-        // the end of the document. A 1.5 MB document with no on* attributes at
-        // all (the normal case) paid a full-document scan per tag — ~50k tags
-        // meant ~6 s. A tag is tens of bytes, so compare byte by byte instead.
-        // 分隔符用 html_attr_sep（空白/控制字符）+ 大小写不敏感的 "on"。
         size_t p = lt + 1;
         bool changed = false;
+        while (p < gt && (isalnum((unsigned char)html[p]) || html[p] == '_' ||
+                          html[p] == '-' || html[p] == ':')) ++p;   // 标签名
         while (p < gt) {
-            if (!html_attr_sep((unsigned char)html[p])) { ++p; continue; }
-            size_t ns = p;
-            while (ns < gt && html_attr_sep((unsigned char)html[ns])) ++ns;
-            if (ns + 2 >= gt) { p = ns; continue; }
-            if (toupper((unsigned char)html[ns]) != 'O' ||
-                toupper((unsigned char)html[ns + 1]) != 'N') { p = ns; continue; }
-            size_t nameEnd = ns + 2;
-            while (nameEnd < gt && (isalnum((unsigned char)html[nameEnd]) ||
-                                    html[nameEnd] == '_' || html[nameEnd] == '-'))
-                ++nameEnd;
-            if (nameEnd == ns + 2) { p = nameEnd; continue; }   // "on" not an attribute name
-            size_t eq = nameEnd;
+            while (p < gt && (html_attr_sep((unsigned char)html[p]) || html[p] == '/')) ++p;
+            if (p >= gt) break;
+            const size_t ns = p;
+            while (p < gt && (isalnum((unsigned char)html[p]) || html[p] == '_' ||
+                              html[p] == '-' || html[p] == ':')) ++p;
+            if (p == ns) { ++p; continue; }
+            const bool isOn = (p - ns > 2) &&
+                              toupper((unsigned char)html[ns]) == 'O' &&
+                              toupper((unsigned char)html[ns + 1]) == 'N';
+            size_t eq = p;
             while (eq < gt && html_attr_sep((unsigned char)html[eq])) ++eq;
-            if (eq >= gt || html[eq] != '=') { p = nameEnd; continue; }
+            if (eq >= gt || html[eq] != '=') continue;   // 布尔属性：只需跳过名字
             size_t v = eq + 1;
             while (v < gt && html_attr_sep((unsigned char)html[v])) ++v;
             if (v >= gt) break;
-            char quote = (html[v] == '"' || html[v] == '\'') ? html[v] : 0;
-            size_t end;
+            const char quote = (html[v] == '"' || html[v] == '\'') ? html[v] : 0;
+            const size_t vs = quote ? v + 1 : v;
+            size_t ve;
             if (quote) {
-                end = html.find(quote, v + 1);
-                if (end == std::string::npos || end > gt) break;
-                ++end;                       // 连同结尾引号一起删
+                ve = html.find(quote, vs);
+                if (ve == std::string::npos || ve > gt) break;
+                ++ve;                       // 连同结尾引号一起算
             } else {
-                // Unquoted value: ends at whitespace or '>'.
-                end = v;
-                while (end < gt && !html_attr_sep((unsigned char)html[end])) ++end;
+                ve = vs;
+                while (ve < gt && !html_attr_sep((unsigned char)html[ve]) &&
+                       html[ve] != '>') ++ve;
             }
-            html.erase(p, end - p);
-            changed = true;
-            break;
+            if (isOn) {
+                html.erase(ns, ve - ns);
+                changed = true;
+                break;
+            }
+            p = ve;
         }
         if (changed) continue;      // positions shifted; re-scan from this tag
         i = gt + 1;
@@ -273,6 +307,10 @@ static std::string decode_url_entities(const std::string& s)
         else if (e == "apos") cp = '\'';
         else if (e == "colon") cp = ':';
         else if (e == "sol") cp = '/';
+        // HTML5 命名控制字符：浏览器解码后 scheme 判定会去掉 TAB/LF，
+        // java&Tab;script: 等价于 javascript:，必须在归一化阶段就还原。
+        else if (e == "Tab") cp = '\t';
+        else if (e == "NewLine") cp = '\n';
         if (cp >= 0) { out += (char)cp; i = semi + 1; continue; }
         out += s[i++];
     }
@@ -349,13 +387,12 @@ static void neutralizeScriptUrls(std::string& html)
         size_t p = lt + 1;
         bool changed = false;
         while (p < gt) {
-            if (!html_attr_sep((unsigned char)html[p])) { ++p; continue; }
-            size_t ns = p;
-            while (ns < gt && html_attr_sep((unsigned char)html[ns])) ++ns;
+            const size_t ns = html_attr_name_begin(html, p, gt);
+            if (ns == std::string::npos) { ++p; continue; }
             size_t ne = ns;
             while (ne < gt && (isalnum((unsigned char)html[ne]) || html[ne] == '_' ||
                                html[ne] == '-' || html[ne] == ':')) ++ne;
-            if (ne == ns) { p = (ns > p) ? ns : p + 1; continue; }
+            if (ne == ns) { ++p; continue; }
             std::string name = html.substr(ns, ne - ns);
             for (char& c : name) c = (char)tolower((unsigned char)c);
             size_t eq = ne;
@@ -438,13 +475,385 @@ static std::string url_decode(const std::string& s)
     return out;
 }
 
-static void sanitizeBrowserHtml(std::string& html)
+static bool html_tag_delimiter(unsigned char c)
+{
+    return html_attr_sep(c) || c == '>' || c == '/';
+}
+
+static size_t find_html_tag(const std::string& html, const char* tag, size_t from)
+{
+    const size_t tagLen = strlen(tag);
+    size_t i = from;
+    while ((i = html.find('<', i)) != std::string::npos) {
+        const size_t nameEnd = i + 1 + tagLen;
+        if (ieq(html, i + 1, tag) &&
+            (nameEnd >= html.size() || html_tag_delimiter((unsigned char)html[nameEnd])))
+            return i;
+        ++i;
+    }
+    return std::string::npos;
+}
+
+static std::string lower_ascii(std::string s)
+{
+    for (char& c : s) c = (char)tolower((unsigned char)c);
+    return s;
+}
+
+static std::string trim_ascii(std::string s)
+{
+    size_t b = 0;
+    while (b < s.size() && html_attr_sep((unsigned char)s[b])) ++b;
+    size_t e = s.size();
+    while (e > b && html_attr_sep((unsigned char)s[e - 1])) --e;
+    return s.substr(b, e - b);
+}
+
+static bool get_html_tag_attribute(const std::string& html, size_t lt, size_t gt,
+                                   const char* name, std::string& value)
+{
+    const size_t nameLen = strlen(name);
+    size_t p = lt + 1;
+    while (p < gt && (isalnum((unsigned char)html[p]) || html[p] == '_' ||
+                      html[p] == '-' || html[p] == ':')) ++p;   // 标签名
+    while (p < gt) {
+        const size_t ns = html_attr_name_begin(html, p, gt);
+        if (ns == std::string::npos) { ++p; continue; }
+        size_t ne = ns;
+        while (ne < gt && (isalnum((unsigned char)html[ne]) || html[ne] == '_' ||
+                           html[ne] == '-' || html[ne] == ':')) ++ne;
+        if (ne == ns) { ++p; continue; }
+        const bool match =
+            (ne - ns == nameLen) && lower_ascii(html.substr(ns, ne - ns)) == name;
+        size_t eq = ne;
+        while (eq < gt && html_attr_sep((unsigned char)html[eq])) ++eq;
+        if (eq >= gt || html[eq] != '=') { p = ne; continue; }   // 布尔属性
+        size_t v = eq + 1;
+        while (v < gt && html_attr_sep((unsigned char)html[v])) ++v;
+        if (v >= gt) break;
+        const char quote = (html[v] == '"' || html[v] == '\'') ? html[v] : 0;
+        const size_t vs = quote ? v + 1 : v;
+        size_t ve;
+        if (quote) {
+            ve = html.find(quote, vs);
+            if (ve == std::string::npos || ve > gt) return false;
+            p = ve + 1;
+        } else {
+            ve = vs;
+            while (ve < gt && !html_attr_sep((unsigned char)html[ve]) && html[ve] != '>')
+                ++ve;
+            p = ve;
+        }
+        if (match) {
+            value = trim_ascii(html.substr(vs, ve - vs));
+            return true;
+        }
+    }
+    return false;
+}
+
+static void remove_html_void_tag(std::string& html, const char* tag)
+{
+    size_t p = 0;
+    while (true) {
+        const size_t lt = find_html_tag(html, tag, p);
+        if (lt == std::string::npos) return;
+        const size_t gt = tag_end(html, lt);
+        if (gt == std::string::npos) {
+            html.erase(lt);
+            return;
+        }
+        html.erase(lt, gt - lt + 1);
+        p = lt;
+    }
+}
+
+static void remove_meta_refresh(std::string& html)
+{
+    size_t p = 0;
+    while (true) {
+        const size_t lt = find_html_tag(html, "meta", p);
+        if (lt == std::string::npos) return;
+        const size_t gt = tag_end(html, lt);
+        if (gt == std::string::npos) return;
+        std::string equiv;
+        if (get_html_tag_attribute(html, lt, gt, "http-equiv", equiv) &&
+            lower_ascii(trim_ascii(equiv)) == "refresh") {
+            html.erase(lt, gt - lt + 1);
+            p = lt;
+        } else {
+            p = gt + 1;
+        }
+    }
+}
+
+// CSS 反斜杠转义解码：\XX（1-6 位十六进制，可带一个尾随空白）与 \c。
+// 只用于远程引用判定：url(\68 ttps://...) 在浏览器里就是 url(https://...)，
+// 不解码的话 scheme 判定永远看不见它。安全 URL 与页面 CSS 原样保留。
+static std::string decode_css_escapes(const std::string& s)
+{
+    std::string out;
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size();) {
+        if (s[i] != '\\' || i + 1 >= s.size()) { out += s[i++]; continue; }
+        size_t j = i + 1;
+        int cp = 0;
+        size_t digits = 0;
+        while (j < s.size() && digits < 6 && hex_digit(s[j]) >= 0) {
+            cp = cp * 16 + hex_digit(s[j]);
+            ++j;
+            ++digits;
+        }
+        if (digits > 0) {
+            if (j < s.size() && html_attr_sep((unsigned char)s[j])) ++j;
+            out += (cp > 0 && cp < 0x80) ? (char)cp : '\x01';
+            i = j;
+        } else {
+            out += s[i + 1];
+            i += 2;
+        }
+    }
+    return out;
+}
+
+// 在 [from,to) 里找 CSS 标识符 ident（大小写不敏感；标识符内部允许 \XX
+// 转义：u\72 l( 与 url( 是同一个函数记号，只做字面匹配会漏）。返回起点，
+// *after 为标识符结束位置。
+static size_t find_css_ident(const std::string& html, const char* ident,
+                             size_t from, size_t to, size_t* after)
+{
+    const size_t n = strlen(ident);
+    if (n == 0) return std::string::npos;
+    for (size_t i = from; i < to; ++i) {
+        size_t j = i;
+        size_t k = 0;
+        while (k < n && j < to) {
+            char c;
+            size_t next;
+            if (html[j] == '\\') {
+                if (j + 1 >= to) break;
+                size_t h = j + 1;
+                int cp = 0;
+                size_t digits = 0;
+                while (h < to && digits < 6 && hex_digit(html[h]) >= 0) {
+                    cp = cp * 16 + hex_digit(html[h]);
+                    ++h;
+                    ++digits;
+                }
+                if (digits > 0) {
+                    if (h < to && html_attr_sep((unsigned char)html[h])) ++h;
+                    c = (cp > 0 && cp < 0x80) ? (char)cp : '\x01';
+                    next = h;
+                } else {
+                    c = html[j + 1];
+                    next = j + 2;
+                }
+            } else {
+                c = html[j];
+                next = j + 1;
+            }
+            if (tolower((unsigned char)c) != ident[k]) break;
+            j = next;
+            ++k;
+        }
+        if (k == n) { if (after) *after = j; return i; }
+    }
+    return std::string::npos;
+}
+
+static bool is_remote_css_url(const std::string& url)
+{
+    const std::string lower = lower_ascii(trim_ascii(url));
+    return lower.rfind("http://", 0) == 0 || lower.rfind("https://", 0) == 0 ||
+           lower.rfind("//", 0) == 0;   // 协议相对 url(//host)：file:// 里同样发出远程请求
+}
+
+// 内联 style 属性值里是否含远程引用（@import 或 url(远程地址)）。
+// 与块级 <style> 路径同口径：关键字允许 CSS 反斜杠转义（u\72 l(、@\69 mport），
+// 地址允许 CSS \XX 转义与 HTML 实体编码（\68 ttps://、&#104;ttps://）。
+static bool css_value_has_remote_ref(const std::string& value)
+{
+    // 解码两轮：HTML 实体先于 CSS 解析（与浏览器一致），这样 &#92;68 之类
+    // 混合编码解出反斜杠后还能被 CSS 解码继续处理，不留下绕过缝隙。
+    const std::string decoded =
+        decode_css_escapes(decode_url_entities(value));
+    const std::string lower = lower_ascii(decoded);
+    size_t imp = 0;
+    if ((imp = lower.find("@import")) != std::string::npos) {
+        (void)imp;
+        return true;
+    }
+    // 关键字本体也允许转义：@\69 mport 解码后已是 @import，上面的 find 覆盖。
+    size_t p = 0;
+    while ((p = lower.find("url(", p)) != std::string::npos) {
+        size_t q = p + 4;
+        while (q < lower.size() && html_attr_sep((unsigned char)lower[q])) ++q;
+        const char quote = (q < lower.size() && (lower[q] == '"' || lower[q] == '\''))
+                               ? lower[q++] : 0;
+        const size_t vs = q;
+        size_t ve = q;
+        while (ve < lower.size()) {
+            if (quote && lower[ve] == quote) break;
+            if (!quote && lower[ve] == ')') break;
+            ++ve;
+        }
+        if (is_remote_css_url(lower.substr(vs, ve - vs))) return true;
+        p = ve;
+    }
+    return false;
+}
+
+// 内联 style 属性（style="..."）里的远程引用：file:// 页面会照单全收。
+// 属性值内的声明边界与 <style> 块不同（引号收尾、没有 '}'），不能复用
+// 块级剥离 —— 命中远程引用时整条 style 属性删掉，宁可多删。
+static void strip_remote_inline_styles(std::string& html)
+{
+    size_t i = 0;
+    while (i < html.size()) {
+        const size_t lt = html.find('<', i);
+        if (lt == std::string::npos) return;
+        size_t gt = tag_end(html, lt);
+        if (gt == std::string::npos) return;
+        size_t p = lt + 1;
+        bool removed = false;
+        while (p < gt) {
+            const size_t ns = html_attr_name_begin(html, p, gt);
+            if (ns == std::string::npos) { ++p; continue; }
+            size_t ne = ns;
+            while (ne < gt && (isalnum((unsigned char)html[ne]) || html[ne] == '_' ||
+                               html[ne] == '-' || html[ne] == ':')) ++ne;
+            if (ne == ns) { ++p; continue; }
+            const std::string name = lower_ascii(html.substr(ns, ne - ns));
+            size_t eq = ne;
+            while (eq < gt && html_attr_sep((unsigned char)html[eq])) ++eq;
+            if (eq >= gt || html[eq] != '=') { p = ne; continue; }
+            size_t v = eq + 1;
+            while (v < gt && html_attr_sep((unsigned char)html[v])) ++v;
+            if (v >= gt) break;
+            const char quote = (html[v] == '"' || html[v] == '\'') ? html[v] : 0;
+            size_t vs, ve;
+            if (quote) {
+                vs = v + 1;
+                ve = html.find(quote, vs);
+                if (ve == std::string::npos || ve > gt) break;
+            } else {
+                vs = v;
+                ve = vs;
+                while (ve < gt && !html_attr_sep((unsigned char)html[ve])) ++ve;
+            }
+            if (name == "style" &&
+                css_value_has_remote_ref(html.substr(vs, ve - vs))) {
+                html.erase(ns, (quote ? ve + 1 : ve) - ns);
+                removed = true;
+                break;
+            }
+            p = quote ? ve + 1 : ve;
+        }
+        if (removed) continue;      // 属性被删，边界变了，从当前标签重扫
+        i = gt + 1;
+    }
+}
+
+static void strip_remote_style_references(std::string& html)
+{
+    size_t tagPos = 0;
+    while ((tagPos = find_html_tag(html, "style", tagPos)) != std::string::npos) {
+        const size_t openEnd = tag_end(html, tagPos);
+        if (openEnd == std::string::npos) return;
+        const size_t blockStart = openEnd + 1;
+        const size_t closePos = find_html_tag(html, "/style", blockStart);
+        size_t blockEnd = closePos == std::string::npos ? html.size() : closePos;
+        if (blockEnd < blockStart) blockEnd = blockStart;
+
+        size_t pos = blockStart;
+        while (pos < blockEnd) {
+            const size_t at = html.find('@', pos);
+            if (at == std::string::npos || at >= blockEnd) break;
+            size_t after = 0;
+            // @import 的标识符同样允许转义（@\69 mport）。
+            if (find_css_ident(html, "import", at + 1, blockEnd, &after) != at + 1) {
+                pos = at + 1;
+                continue;
+            }
+            char quote = 0;
+            size_t ruleEnd = after;
+            for (; ruleEnd < blockEnd; ++ruleEnd) {
+                if (quote) {
+                    if (html[ruleEnd] == quote) quote = 0;
+                } else if (html[ruleEnd] == '"' || html[ruleEnd] == '\'') {
+                    quote = html[ruleEnd];
+                } else if (html[ruleEnd] == ';') {
+                    ++ruleEnd;
+                    break;
+                }
+            }
+            html.erase(at, ruleEnd - at);
+            blockEnd -= ruleEnd - at;
+            pos = at;
+        }
+
+        pos = blockStart;
+        while (pos < blockEnd) {
+            size_t after = 0;
+            const size_t url = find_css_ident(html, "url", pos, blockEnd, &after);
+            if (url == std::string::npos) break;
+            size_t q = after;
+            while (q < blockEnd && html_attr_sep((unsigned char)html[q])) ++q;
+            if (q >= blockEnd || html[q] != '(') { pos = after; continue; }
+            ++q;
+            while (q < blockEnd && html_attr_sep((unsigned char)html[q])) ++q;
+            const char quote = (q < blockEnd && (html[q] == '"' || html[q] == '\'')) ? html[q++] : 0;
+            const size_t valueStart = q;
+            size_t valueEnd = q;
+            while (valueEnd < blockEnd) {
+                if (quote && html[valueEnd] == quote) break;
+                if (!quote && html[valueEnd] == ')') break;
+                ++valueEnd;
+            }
+            // 转义解码后再判 scheme：url(\68 ttps://...) 与字面写法等价。
+            if (valueEnd >= blockEnd ||
+                !is_remote_css_url(decode_css_escapes(
+                    html.substr(valueStart, valueEnd - valueStart)))) {
+                pos = after;
+                continue;
+            }
+
+            size_t close = valueEnd;
+            while (close < blockEnd && html[close] != ')') ++close;
+            size_t declEnd = close + 1;
+            while (declEnd < blockEnd && html[declEnd] != ';' && html[declEnd] != '}') ++declEnd;
+            if (declEnd < blockEnd && html[declEnd] == ';') ++declEnd;
+
+            size_t declStart = url;
+            while (declStart > blockStart) {
+                --declStart;
+                if (html[declStart] == ';' || html[declStart] == '{') {
+                    // 分隔符本身保留：只删声明体。尤其 '{' 不能一起删，
+                    // 否则 b{background:url(...)}c{...} 变成 b}c{...}，规则粘连。
+                    ++declStart;
+                    break;
+                }
+            }
+            html.erase(declStart, declEnd - declStart);
+            blockEnd -= declEnd - declStart;
+            pos = declStart;
+        }
+        tagPos = blockEnd;
+    }
+}
+
+void sanitizeBrowserHtml(std::string& html)
 {
     stripHtmlBlock(html, "script");
     stripHtmlBlock(html, "iframe");
     stripHtmlBlock(html, "object");
     stripHtmlBlock(html, "embed");
     stripHtmlBlock(html, "frame");
+    remove_html_void_tag(html, "base");
+    remove_html_void_tag(html, "link");
+    remove_meta_refresh(html);
+    strip_remote_style_references(html);
+    strip_remote_inline_styles(html);
     stripEventHandlers(html);
     neutralizeScriptUrls(html);
 }
@@ -716,14 +1125,109 @@ static bool render_formulas(const std::vector<FormulaItem>& formulas,
     return true;
 }
 
+static std::atomic<unsigned long long> g_fileSeq{0};
+
+static std::wstring stagingPath(const std::wstring& target)
+{
+    return target + L".tmp-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
+           std::to_wstring(g_fileSeq.fetch_add(1));
+}
+
+static void setWin32Errno(DWORD error)
+{
+    switch (error) {
+    case ERROR_FILE_NOT_FOUND:
+    case ERROR_PATH_NOT_FOUND:
+        errno = ENOENT;
+        break;
+    case ERROR_ACCESS_DENIED:
+    case ERROR_SHARING_VIOLATION:
+        errno = EACCES;
+        break;
+    case ERROR_DISK_FULL:
+        errno = ENOSPC;
+        break;
+    default:
+        errno = EIO;
+        break;
+    }
+}
+
+bool writeHtmlFileAtomic(const std::string& html, const std::string& path)
+{
+    if (path.empty()) {
+        errno = EINVAL;
+        return false;
+    }
+    const std::wstring target = widen(path);
+    const std::wstring staging = stagingPath(target);
+    HANDLE file = CreateFileW(staging.c_str(), GENERIC_WRITE, 0, nullptr,
+                              CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        setWin32Errno(GetLastError());
+        return false;
+    }
+
+    DWORD error = 0;
+    size_t offset = 0;
+    while (offset < html.size()) {
+        const DWORD chunk = (DWORD)std::min<size_t>(html.size() - offset, 1u << 20);
+        DWORD written = 0;
+        if (!WriteFile(file, html.data() + offset, chunk, &written, nullptr) ||
+            written != chunk) {
+            error = GetLastError();
+            if (!error) error = ERROR_WRITE_FAULT;
+            break;
+        }
+        offset += written;
+    }
+    if (!error && !FlushFileBuffers(file)) error = GetLastError();
+    if (!CloseHandle(file) && !error) error = GetLastError();
+
+    if (!error && !MoveFileExW(staging.c_str(), target.c_str(),
+                               MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+        error = GetLastError();
+    if (error) {
+        DeleteFileW(staging.c_str());
+        setWin32Errno(error);
+        return false;
+    }
+    return true;
+}
+
+static bool copyFileAtomic(const std::string& source, const std::string& target)
+{
+    const std::wstring src = widen(source);
+    const std::wstring dst = widen(target);
+    const std::wstring staging = stagingPath(dst);
+    if (!CopyFileW(src.c_str(), staging.c_str(), TRUE)) {
+        const DWORD error = GetLastError();
+        DeleteFileW(staging.c_str());
+        setWin32Errno(error);
+        return false;
+    }
+    if (!MoveFileExW(staging.c_str(), dst.c_str(),
+                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        const DWORD error = GetLastError();
+        DeleteFileW(staging.c_str());
+        setWin32Errno(error);
+        return false;
+    }
+    return true;
+}
+
 /* 生成带公式渲染的 HTML，build_dir 用于定位公式图片输出路径；
-   doc_dir 非空时：把 HTML 里的本地相对图片拷贝进 build_dir（保留相对结构），
-   并把完整 HTML 写入 build_dir/index.html（供浏览器直接打开）。 */
+   doc_dir 非空时：把 HTML 里的本地相对图片拷贝进 build_dir（保留相对结构）。
+   write_index 为真时把完整 HTML 写入 build_dir/index.html（供浏览器直接打开）。 */
 std::string md_to_html(const std::string& markdown, const std::string& build_dir,
                        const std::string& doc_dir,
                        std::vector<PreviewHeading>* headings_out,
-                       const std::string& base_font)
+                       const std::string& base_font,
+                       bool overwrite_local_images,
+                       bool* asset_error,
+                       bool write_index)
 {
+    if (asset_error) *asset_error = false;
     PpProf pp;   // 阶段性耗时（PECIA_PROFILE=1），打印的是累计值
     // 0. 替换 emoji 简码为 Unicode（跳过 fenced code block 内部，避免误伤代码）
     std::vector<std::pair<size_t, size_t>> fences0 = find_fenced_ranges(markdown);
@@ -1034,6 +1538,24 @@ std::string md_to_html(const std::string& markdown, const std::string& build_dir
             }
         });
     }
+    if (asset_error) {
+        auto mark_missing_png = [&](const std::string& dir,
+                                    const std::vector<uint64_t>& hashes) {
+            for (uint64_t hash : hashes) {
+                char path[MAX_PATH];
+                snprintf(path, sizeof(path), "%s\\%016llx.png", dir.c_str(),
+                         (unsigned long long)hash);
+                DWORD attr = GetFileAttributesW(widen(path).c_str());
+                if (attr == INVALID_FILE_ATTRIBUTES ||
+                    (attr & FILE_ATTRIBUTE_DIRECTORY)) {
+                    *asset_error = true;
+                    return;
+                }
+            }
+        };
+        mark_missing_png(formula_dir, formula_hashes);
+        mark_missing_png(mermaid_dir, mermaid_hashes);
+    }
     // 4. 替换公式占位符为 img 标签（块级居中大图 / 行内小图垂直居中）
     for (size_t i = 0; i < formulas.size(); i++) {
         std::string placeholder = "\xFF\xFE_FORMULA_" + std::to_string(i + 1) + "_\xFF\xFE";
@@ -1293,6 +1815,12 @@ std::string md_to_html(const std::string& markdown, const std::string& build_dir
             std::string srcPath = docBase + rel;
             DWORD attr = GetFileAttributesW(widen(srcPath).c_str());
             if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY)) {
+                // 导出契约（既有测试钉死）：素材缺失要报 asset_error，宁可
+                // 不出残缺页面，也不能静默产出一个断图页面覆盖旧产物。
+                if (overwrite_local_images) {
+                    if (asset_error) *asset_error = true;
+                    errno = ENOENT;
+                }
                 continue;
             }
             // 目标目录（可能含子目录，如 images/）
@@ -1301,6 +1829,11 @@ std::string md_to_html(const std::string& markdown, const std::string& build_dir
             if (slash != std::string::npos) {
             std::string sub = dstPath.substr(0, slash);
             create_dirs_recursive(sub);
+            }
+            if (overwrite_local_images) {
+                if (!copyFileAtomic(srcPath, dstPath) && asset_error)
+                    *asset_error = true;
+                continue;
             }
             // 目标已存在且大小相同 → 跳过复制（刷新不再重复拷贝未变化的图片）
             DWORD da = GetFileAttributesW(widen(dstPath).c_str());
@@ -1326,15 +1859,12 @@ std::string md_to_html(const std::string& markdown, const std::string& build_dir
     //    写盘副本先净化：Markdown 内嵌的 <script>/<iframe>/事件属性/
     //    javascript: 等原样进入 file:// 页面会在浏览器执行；内嵌
     //    litehtml 预览不执行脚本，所以只净化浏览器副本，返回值不变。
-    if (!build_dir.empty()) {
+    if (write_index && !build_dir.empty() &&
+        !(overwrite_local_images && asset_error && *asset_error)) {
         std::string browserHtml = html_str;
         sanitizeBrowserHtml(browserHtml);
         std::string indexPath = build_dir + "\\index.html";
-        FILE* f = _wfopen(widen(indexPath).c_str(), L"wb");
-        if (f) {
-            fwrite(browserHtml.data(), 1, browserHtml.size(), f);
-            fclose(f);
-        }
+        writeHtmlFileAtomic(browserHtml, indexPath);
     }
 
     return html_str;

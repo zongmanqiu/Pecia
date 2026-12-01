@@ -167,6 +167,76 @@ int main()
         else      { std::printf("  ok    %s\n", what); }
     };
 
+    {
+        const fs::path root = repoRoot / L"temp" / L"export_freshness";
+        const fs::path srcDir = root / L"src";
+        const fs::path outDir2 = root / L"out";
+        std::error_code ecFresh;
+        fs::remove_all(root, ecFresh);
+        fs::create_directories(srcDir, ecFresh);
+        fs::create_directories(outDir2, ecFresh);
+        auto writeRaw = [](const fs::path& p, const std::string& bytes) {
+            std::ofstream f(p, std::ios::binary);
+            f << bytes;
+        };
+
+        const fs::path doc = srcDir / L"doc.md";
+        writeRaw(doc, "![x](pic.png)\n");
+        writeRaw(srcDir / L"pic.png", "NEWNEW");
+        writeRaw(outDir2 / L"pic.png", "OLDOLD");
+
+        bool assetError = false;
+        md_to_html("![x](pic.png)\n", outDir2.string(), doc.string(),
+                   nullptr, "", false, &assetError);
+        check(readAll(outDir2 / L"pic.png") == "OLDOLD",
+              "预览路径仍复用同大小本地图片");
+
+        md_to_html("![x](pic.png)\n", outDir2.string(), doc.string(),
+                   nullptr, "", true, &assetError);
+        check(!assetError && readAll(outDir2 / L"pic.png") == "NEWNEW",
+              "导出路径覆盖同大小本地图片");
+
+        const std::string indexBeforeMissing = readAll(outDir2 / L"index.html");
+        bool missingError = false;
+        md_to_html("![x](missing.png)\n", outDir2.string(), doc.string(),
+                   nullptr, "", true, &missingError);
+        check(missingError, "导出时本地素材缺失必须报错");
+        check(readAll(outDir2 / L"index.html") == indexBeforeMissing,
+              "素材缺失不得覆盖旧 HTML");
+
+        fs::remove(outDir2 / L"pic.png", ecFresh);
+        fs::create_directory(outDir2 / L"pic.png", ecFresh);
+        bool copyError = false;
+        md_to_html("![x](pic.png)\n", outDir2.string(), doc.string(),
+                   nullptr, "", true, &copyError);
+        check(copyError, "导出时本地素材复制失败必须报错");
+        check(readAll(outDir2 / L"index.html") == indexBeforeMissing,
+              "素材复制失败不得覆盖旧 HTML");
+
+        const fs::path atomicPage = root / L"atomic.html";
+        writeRaw(atomicPage, "OLD");
+        check(writeHtmlFileAtomic("NEW", atomicPage.string()),
+              "HTML 原子写成功");
+        check(readAll(atomicPage) == "NEW", "HTML 原子写替换目标内容");
+
+        HANDLE locked = CreateFileW(atomicPage.wstring().c_str(), GENERIC_READ,
+                                    FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                                    FILE_ATTRIBUTE_NORMAL, nullptr);
+        check(locked != INVALID_HANDLE_VALUE, "锁定目标文件以验证替换失败");
+        if (locked != INVALID_HANDLE_VALUE) {
+            check(!writeHtmlFileAtomic("BAD", atomicPage.string()),
+                  "目标被占用时 HTML 原子写必须失败");
+            check(readAll(atomicPage) == "NEW", "替换失败不得破坏旧 HTML");
+            CloseHandle(locked);
+        }
+        bool stagingLeft = false;
+        for (const auto& e : fs::directory_iterator(root)) {
+            if (e.path().filename().string().find(".tmp-") != std::string::npos)
+                stagingLeft = true;
+        }
+        check(!stagingLeft, "HTML 原子写失败不得残留临时文件");
+    }
+
     // (3) 行内背景盒高度一致性（2026-10-20 用户反馈：同一段文字里 `code`
     //     的灰底与 ==高亮== 的黄底一高一低，脚注里的 code 尤其高）。
     //     实测两处根因都在 CSS，而且只有看渲染结果才发现：
@@ -679,6 +749,212 @@ int imgExt = 0;
               "setext：正文 + --- 下划线 → 命中");
         check(!isHeadingSourceLine("   \n", "标题", "====\n"), "空行不命中");
         check(!isHeadingSourceLine("## 标题\n", ""), "label 为空 → 一律不命中");
+    }
+
+    // ---- 资源失败必须传播给导出调用方 ----
+    // 把 build_dir 指向普通文件，公式/图表都不可能落 PNG；导出链路必须报
+    // asset_error，不能继续发布一个带破图的 index.html 并假装成功。
+    {
+        const fs::path blocked = outDir / "blocked-build";
+        {
+            std::ofstream f(blocked, std::ios::binary | std::ios::trunc);
+            f << "not a directory";
+        }
+        bool formulaError = false;
+        md_to_html("$$x+y$$\n", blocked.string(), std::string(), nullptr,
+                   std::string(), true, &formulaError, false);
+        check(formulaError, "公式 PNG 无法落盘时 asset_error=true");
+
+        bool mermaidError = false;
+        md_to_html("```mermaid\ngraph TD; A-->B;\n```\n", blocked.string(),
+                   std::string(), nullptr, std::string(), true,
+                   &mermaidError, false);
+        check(mermaidError, "mermaid PNG 无法落盘时 asset_error=true");
+    }
+
+    {
+        std::string nav =
+            "<!DOCTYPE html><html><head>"
+            "<meta charset=\"UTF-8\">"
+            "<base href=\"https://example.invalid/\">"
+            "<meta http-equiv=\"refresh\" content=\"0;url=https://example.invalid\">"
+            "<link rel=\"stylesheet\" href=\"https://example.invalid/evil.css\">"
+            "<style>body{color:red}@import url(https://example.invalid/x.css);</style>"
+            "</head><body><h1>ok</h1><img/onerror=alert(1) src=x>"
+            "<a/href=javascript:alert(1)>x</a></body></html>";
+        sanitizeBrowserHtml(nav);
+        check(nav.find("<base") == std::string::npos, "净化后不得保留 <base>");
+        check(nav.find("charset=\"UTF-8\"") != std::string::npos, "净化保留合法 <meta charset>");
+        check(nav.find("http-equiv") == std::string::npos ||
+              nav.find("refresh") == std::string::npos,
+              "净化后不得保留 meta refresh");
+        check(nav.find("stylesheet") == std::string::npos ||
+              nav.find("https://example.invalid/evil.css") == std::string::npos,
+              "净化后不得保留外部样式表");
+        check(nav.find("@import") == std::string::npos, "净化后不得保留 @import");
+        check(nav.find("body{color:red}") != std::string::npos,
+              "页面自身 CSS 不得被整段删除");
+        check(nav.find("onerror") == std::string::npos, "斜杠后的 on* 属性也必须删除");
+        check(nav.find("javascript:") == std::string::npos, "斜杠后的 javascript: 也必须中和");
+    }
+
+    // ---- 回归门禁：未闭合引号不得让净化器放弃剩余全文 ----
+    // 根因（第二轮复核 C1）：tag_end 遇到永不闭合的引号扫到 EOF 返回 npos，
+    // stripEventHandlers / neutralizeScriptUrls 对 npos 直接 break —— 文档里
+    // 只要有一个手误的未闭合引号，从那个标签起整篇不再净化。
+    {
+        std::string q =
+            "<p><img alt=\"broken src=o>"
+            "<a href=\"javascript:alert(1)\">x</a>"
+            "<span onclick=alert(2)>y</span></p>";
+        sanitizeBrowserHtml(q);
+        check(q.find("javascript:") == std::string::npos,
+              "未闭合引号之后的 javascript: 也必须中和");
+        check(q.find("onclick") == std::string::npos,
+              "未闭合引号之后的 on* 属性也必须删除");
+        check(q.find(">y</span>") != std::string::npos, "未闭合引号之后的正文保留");
+    }
+
+    // ---- 回归门禁：CSS 远程引用剥离的边界 ----
+    // 根因（第二轮复核 I1/I2）：is_remote_css_url 只认 http(s):// 前缀，
+    // 协议相对 url(//host) 漏网；内联 style 属性完全不在剥离范围内。
+    {
+        std::string css =
+            "<style>a{color:red}b{background:url(//example.invalid/x.png)}"
+            "c{border:1px solid}</style><p>keep</p>";
+        sanitizeBrowserHtml(css);
+        check(css.find("//example.invalid") == std::string::npos,
+              "协议相对 url(//host) 也必须剥离");
+        check(css.find("color:red") != std::string::npos &&
+              css.find("border:1px solid") != std::string::npos,
+              "其余 <style> 规则保留");
+        check(css.find("keep") != std::string::npos, "正文保留");
+    }
+    {
+        std::string inl =
+            "<body><p style=\"background:url('https://example.invalid/x')\">keep</p>"
+            "<p style=\"color:red\">also</p></body>";
+        sanitizeBrowserHtml(inl);
+        check(inl.find("example.invalid") == std::string::npos,
+              "内联 style 的远程 url() 也必须清除");
+        check(inl.find("color:red") != std::string::npos,
+              "无远程引用的内联 style 保留");
+        check(inl.find("keep") != std::string::npos && inl.find("also") != std::string::npos,
+              "正文保留");
+    }
+
+    // ---- 回归门禁：stripHtmlBlock 的标签名定界与开标签定位 ----
+    // 根因（第二轮复核 I3）：前缀匹配把 <script-editor> 当 script 块整体
+    // 删除（内容丢失）；开标签定位用裸 find('>')，引号内的 '>' 被误当标签尾。
+    {
+        std::string se =
+            "<body><script-editor>keep-me</script-editor><p>after</p></body>";
+        sanitizeBrowserHtml(se);
+        check(se.find("keep-me") != std::string::npos,
+              "<script-editor> 等自定义元素不得被当作 script 删除");
+        check(se.find("after") != std::string::npos, "后续正文保留");
+    }
+    {
+        std::string sb =
+            "<body><script data-x=\"a/\">evil()</script><p>tail</p></body>";
+        sanitizeBrowserHtml(sb);
+        check(sb.find("evil()") == std::string::npos, "script 内容必须删除");
+        check(sb.find("</script>") == std::string::npos, "script 闭合标签不得残留");
+        check(sb.find("tail") != std::string::npos, "后续正文保留");
+    }
+
+    // ---- 回归门禁：HTML5 引号紧贴属性（"x"onerror=...）----
+    // 根因（第三轮复核）：属性起点只认空白或 '/'，不认紧跟闭合引号；
+    // 浏览器把 src="x"onerror=alert(1) 解析为两个属性并把第二个执行。
+    {
+        std::string adj =
+            "<p><img src=\"x\"onerror=alert(1)>"
+            "<span title=\"t\"onmouseover=alert(2)>y</span>"
+            "<a title=\"q\"href=\"javascript:alert(3)\">z</a></p>";
+        sanitizeBrowserHtml(adj);
+        check(adj.find("onerror") == std::string::npos, "引号紧贴的 onerror 必须删除");
+        check(adj.find("onmouseover") == std::string::npos, "引号紧贴的 onmouseover 必须删除");
+        check(adj.find("javascript:") == std::string::npos, "引号紧贴的 href 也必须中和");
+        check(adj.find(">y</span>") != std::string::npos &&
+              adj.find(">z</a>") != std::string::npos, "正文保留");
+    }
+
+    // ---- 回归门禁：CSS 转义不得绕过远程引用剥离 ----
+    // url(\68 ttps://...) 与 url(https://...) 等价；u\72 l( 是同一个函数记号。
+    {
+        std::string esc =
+            "<style>a{background:url(\\68 ttps://example.invalid/x)}"
+            "b{color:blue}</style><p>keep</p>";
+        sanitizeBrowserHtml(esc);
+        check(esc.find("example.invalid") == std::string::npos,
+              "CSS \\XX 转义的远程 url() 也必须剥离");
+        check(esc.find("color:blue") != std::string::npos, "其余 CSS 保留");
+    }
+    {
+        std::string escKw =
+            "<style>a{background:u\\72 l(https://example.invalid/y)}</style><p>keep</p>";
+        sanitizeBrowserHtml(escKw);
+        check(escKw.find("example.invalid") == std::string::npos,
+              "转义的 url 关键字也必须识别");
+        check(escKw.find("keep") != std::string::npos, "正文保留");
+    }
+
+    // ---- 回归门禁：style 块末尾的远程 url() ----
+    // 闭合标签定位曾偏移 2 字节，块末尾无分号的声明漏扫、远程请求残留。
+    {
+        std::string tail =
+            "<style>a{background:url(https://example.invalid/z)}</style><p>keep</p>";
+        sanitizeBrowserHtml(tail);
+        check(tail.find("example.invalid") == std::string::npos,
+              "style 块末尾无分号的远程 url() 也必须剥离");
+        check(tail.find("<p>keep</p>") != std::string::npos, "正文保留");
+    }
+
+    // ---- 回归门禁（第五轮复核 P2#1）：删远程声明时不得吞掉规则左花括号 ----
+    // declStart 回退遇到 '{' 时若不前移，erase 会把 '{' 一起删掉，导致
+    // b{background:url(...)}c{margin:0} 变成 b}c{margin:0}，相邻规则粘连、
+    // 整段 CSS 失效（花括号不再配对）。
+    {
+        std::string br =
+            "<style>b{background:url(http://example.invalid/x)}c{margin:0}</style>";
+        sanitizeBrowserHtml(br);
+        check(br.find("example.invalid") == std::string::npos,
+              "远程 url 声明被剥离");
+        check(br.find("b{}") != std::string::npos,
+              "删除声明后必须保留 b 规则的花括号对（不得变成 b}）");
+        check(br.find("c{margin:0}") != std::string::npos,
+              "相邻规则 c 必须保持独立、不被粘连");
+    }
+
+    // ---- 回归门禁（第五轮复核 P2#2）：内联 style 同样解 CSS 转义/HTML 实体 ----
+    // 块级 <style> 路径已用 decode_css_escapes，但 css_value_has_remote_ref
+    // 只做字面 find("url(")，\68 ttps:// 与 &#104;ttps:// 会漏过剥离。
+    {
+        std::string ie =
+            "<p style=\"background:url(\\68 ttps://example.invalid/a)\">x</p>"
+            "<p style=\"background:url(&#104;ttps://example.invalid/b)\">y</p>"
+            "<p style=\"color:red\">z</p>";
+        sanitizeBrowserHtml(ie);
+        check(ie.find("example.invalid") == std::string::npos,
+              "内联 style 里 CSS 转义与 HTML 实体编码的远程 url() 也必须剥离");
+        check(ie.find("color:red") != std::string::npos,
+              "无远程引用的内联 style 保留");
+        check(ie.find(">x</p>") != std::string::npos &&
+              ie.find(">y</p>") != std::string::npos &&
+              ie.find(">z</p>") != std::string::npos, "正文保留");
+    }
+
+    // ---- 回归门禁（第五轮复核 P2#3）：&Tab;/&NewLine; 实体不得绕过 javascript: 中和 ----
+    // normalize_url_for_scheme 先解实体再去控制字符；实体表缺 Tab/NewLine 时
+    // java&Tab;script: 原样保留，浏览器解码后按去掉 TAB 的 javascript: 执行。
+    {
+        std::string tb =
+            "<a href=\"java&Tab;script:alert(1)\">x</a>"
+            "<a href=\"java&NewLine;script:alert(2)\">y</a>";
+        sanitizeBrowserHtml(tb);
+        check(tb.find("script:alert") == std::string::npos,
+              "实体编码的 javascript: 也必须中和为 about:blank");
+        check(tb.find("about:blank") != std::string::npos, "中和后写入 about:blank");
     }
 
     std::printf("\n%d checks, %d failed\n", checks, fails);

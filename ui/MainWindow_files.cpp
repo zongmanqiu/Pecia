@@ -4,6 +4,7 @@
 // translation unit are part of the same MainWindow class declared in
 // ui/MainWindow.h.
 #include "ui/MainWindow.h"
+#include "ui/SmokeTest.h"
 
 #include "editor/Document.h"
 #include "editor/Editor.h"
@@ -32,6 +33,7 @@
 #include <shobjidl.h>
 #include <stdio.h>
 #include <string.h>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -98,7 +100,7 @@ void MainWindow::newFile() {
     // Single-tab mode: replace the current document with a fresh empty
     // one. If the current document has unsaved changes, prompt first.
     int i = activeTabIndex();
-    if (i >= 0 && m_tabsList[i].doc->isDirty()) {
+    if (i >= 0) {
         if (!checkSaveBeforeClose(i)) return;  // user cancelled
     }
     // Close the current tab in-place (without re-prompting): erase it
@@ -116,6 +118,7 @@ void MainWindow::newFile() {
         m_tabs->remove(t.page);
         delete t.page;
         delete t.doc;
+        retireDraft(t);
     }
     // Create a fresh empty document in place of the old one.
     Document *doc = new Document();
@@ -136,6 +139,7 @@ bool MainWindow::closeCurrentTab() {
     // left, closing it (via Ctrl+W, middle-click, or the tab ✕ button)
     // closes the whole window instead of leaving an empty editor.
     if (m_tabsList.size() <= 1) {
+        retireDraft(m_tabsList[i]);
         // Hide the window; Fl::hide_all_windows() will be picked up by
         // the FLTK main loop and the app will exit. Destructor cleans
         // up the remaining tab storage.
@@ -154,6 +158,7 @@ bool MainWindow::closeCurrentTab() {
     m_tabs->remove(t.page);
     delete t.page;
     delete t.doc;
+    retireDraft(t);
 
     // Fl_Tabs::value_ still points at the deleted page after remove(), so
     // activeTabIndex() is -1 here and "fallback 0" made every close jump to
@@ -172,6 +177,7 @@ void MainWindow::closeTab(int index) {
     if (!checkSaveBeforeClose(index)) return;
 
     if (m_tabsList.size() <= 1) {
+        retireDraft(m_tabsList[index]);
         hide();
         return;
     }
@@ -184,6 +190,7 @@ void MainWindow::closeTab(int index) {
     m_tabs->remove(t.page);
     delete t.page;
     delete t.doc;
+    retireDraft(t);
 
     int target = index >= (int)m_tabsList.size() ? (int)m_tabsList.size() - 1 : index;
     switchToTab(target);   // see closeCurrentTab: activeTabIndex() is stale after remove()
@@ -408,6 +415,7 @@ bool MainWindow::replaceActiveTabWithFile(const char *path) {
         t.editor->buffer(nullptr);
         delete t.page;
         delete t.doc;
+        retireDraft(t);
     }
     addTab(doc, fl_filename_name(path));
     return true;
@@ -436,6 +444,7 @@ bool MainWindow::addFileAsNewTab(const char *path) {
             t0.editor->buffer(nullptr);
             delete t0.page;
             delete t0.doc;
+            retireDraft(t0);
             m_tabsList.erase(m_tabsList.begin());
             layoutTabs();
             syncTitleBar();
@@ -516,20 +525,14 @@ bool MainWindow::detachExtraTabsToNewWindows() {
         Tab &t = m_tabsList[i];
         const char *path = t.doc->filePath();
         if (path && path[0] && t.doc->isDirty()) {
-            doSave(i);
+            if (!doSave(i) || !retireDraft(t)) return false;
         }
-    }
-
-    wchar_t exePathW[MAX_PATH] = L"";
-    if (GetModuleFileNameW(nullptr, exePathW, MAX_PATH) == 0) {
-        // Cannot get exe path - fall back to closing extra tabs (caller
-        // already set multi-tab off; we just won't spawn new windows).
     }
 
     // Third pass: launch a new Pecia process for each non-active tab
     // (skipping Unnamed+non-dirty tabs, which have nothing to show).
     // We erase from m_tabsList as we go, so collect the paths first.
-    struct Launch { std::string path; int tabIndex; };
+    struct Launch { std::string path; int tabIndex; bool launched = false; };
     std::vector<Launch> toLaunch;
     std::vector<int> toRemove;
 
@@ -546,36 +549,32 @@ bool MainWindow::detachExtraTabsToNewWindows() {
         toLaunch.push_back({std::string(path), i});
     }
 
+    for (int i = 0; i < (int)m_tabsList.size(); ++i) {
+        if (i != active && !retireDraft(m_tabsList[i])) return false;
+    }
+
     // Launch new processes. We pass the file path as the command-line
     // argument (main.cpp opens argv[1] when present).
     // Each process gets an incrementing delay to stagger their fixTaskbarCb
     // calls - when multiple processes start simultaneously, their
     // SetForegroundWindow calls conflict and some taskbar buttons fail.
+    bool launchedAll = true;
     int delayMs = 0;
-    for (const auto &item : toLaunch) {
-        if (exePathW[0]) {
-            char posValue[128];
-            snprintf(posValue, sizeof(posValue), "%d,%d", x(), y());
-            SetEnvironmentVariableA("PECIA_POS", posValue);
-            // Set delay for fixTaskbarCb to avoid SetForegroundWindow conflicts
-            char delayValue[16];
-            snprintf(delayValue, sizeof(delayValue), "%d", delayMs);
-            SetEnvironmentVariableA("PECIA_DELAY", delayValue);
-            // ShellExecuteEx with the file path as the lpParameters.
-            // The path is quoted to handle spaces; wide form keeps a
-            // Chinese path intact (main.cpp re-parses it via
-            // CommandLineToArgvW, not ANSI argv).
-            std::wstring params = L"\"" + widen(item.path) + L"\"";
-            ShellExecuteW(nullptr, L"open", exePathW, params.c_str(), nullptr, SW_SHOWNORMAL);
-            delayMs += 100;
-        }
+    for (auto &item : toLaunch) {
+        char delayValue[16];
+        snprintf(delayValue, sizeof(delayValue), "%d", delayMs);
+        SetEnvironmentVariableA("PECIA_DELAY", delayValue);
+        item.launched = spawnWindowWithFile(item.path.c_str());
+        if (!item.launched) launchedAll = false;
+        delayMs += 100;
     }
 
     // Remove the detached tabs from this window. We must erase in
     // reverse order so the indices stay valid during erasure.
     // Build a combined list of indices to remove (launched + Unnamed).
     std::vector<int> allRemove = toRemove;
-    for (const auto &item : toLaunch) allRemove.push_back(item.tabIndex);
+    for (const auto &item : toLaunch)
+        if (item.launched) allRemove.push_back(item.tabIndex);
     std::sort(allRemove.rbegin(), allRemove.rend());
     for (int idx : allRemove) {
         Tab t = m_tabsList[idx];
@@ -589,6 +588,8 @@ bool MainWindow::detachExtraTabsToNewWindows() {
         delete t.page;
         delete t.doc;
     }
+
+    if (!launchedAll) return false;
 
     // Switch to the (now only) remaining tab.
     int newActive = active;
@@ -716,8 +717,9 @@ void MainWindow::updateStatusBar() {
     }
 
     // Read-only notice (large files open read-only) appears only when
-    // needed, appended after Size - keeping the normal layout untouched
-    // so the enc/Size spacing stays single when not read-only.
+    // needed, appended after the byte count - keeping the normal layout
+    // untouched so the encoding/byte-count spacing stays single when not
+    // read-only.
     //
     // Position is shown as bare "line:column" with no label: the previous
     // "Ln 12 / Col 5" was hardcoded English in an otherwise fully
@@ -726,7 +728,7 @@ void MainWindow::updateStatusBar() {
     //
     // 仅预览时编辑区被隐藏、光标不存在，行列号只是"上一个光标"的陈旧值：
     // 整段去掉，与菜单栏「编辑」的置灰状态保持一致（2026-11-01 用户定）。
-    // 缩放/编码/大小描述的是文档本身，照旧显示。
+    // 缩放/编码/字节数描述的是文档本身，照旧显示。
     //
     // Every WORD on this bar comes from the language file. It used to carry
     // hardcoded English ("Read-only", "Size", "AI") in an otherwise fully
@@ -770,8 +772,6 @@ void MainWindow::updateStatusBar() {
     bar += "     ";
     bar += enc;
     bar += "     ";
-    bar += I18n::get("status.size");
-    bar += " ";
     bar += sizeStr;
     bar += ro;
     bar += notice;
@@ -811,18 +811,163 @@ void MainWindow::tick() {
 // File operations
 // --------------------------------------------------------------------------
 
+bool MainWindow::cleanupDraftArtifacts()
+{
+    return m_draftStore.cleanupTemporaryArtifacts();
+}
+
+bool MainWindow::restoreCrashDrafts()
+{
+    std::vector<std::pair<std::filesystem::path, pecia::DraftRecord>> recoverable;
+    for (const auto &file : m_draftStore.scan()) {
+        pecia::DraftRecord record;
+        if (!m_draftStore.load(file, record)) continue;
+        if (m_draftStore.ownerAlive(record.ownerPid, record.ownerCreatedTime)) continue;
+        recoverable.emplace_back(file, record);
+    }
+    if (recoverable.empty()) return false;
+
+    // 同一份未命名文档每次崩溃都会留下一个字节相同的草稿文件。逐个恢复
+    // 会开出同样多的重复标签，关窗时同一个"是否保存"问题连弹 N 次，看起来
+    // 就是对话框永远关不掉。恢复前按内容（编码+换行+正文）去重：只保留
+    // 扫描序里的第一份，冗余副本直接删除（内容由保留的那份完整保留）。
+    {
+        std::set<std::string> seen;
+        std::vector<std::pair<std::filesystem::path, pecia::DraftRecord>> unique;
+        unique.reserve(recoverable.size());
+        for (auto &entry : recoverable) {
+            std::string key;
+            key.reserve(entry.second.text.size() + 2);
+            key += static_cast<char>(entry.second.encoding);
+            key += static_cast<char>(entry.second.eol);
+            key += entry.second.text;
+            if (seen.insert(std::move(key)).second)
+                unique.push_back(std::move(entry));
+            else
+                m_draftStore.remove(entry.second.id);
+        }
+        recoverable = std::move(unique);
+    }
+
+    const int choice = ConfirmDialog(I18n::get("draft.recover.title"),
+        I18n::get("draft.recover.msg"),
+        I18n::get("draft.recover.restore"), I18n::get("draft.recover.discard"),
+        I18n::get("dlg.cancel"), &m_theme, m_cfg->getUiFontSize()).run();
+    if (choice == 2) return false;
+    if (choice == 1) {
+        bool failed = false;
+        for (const auto &entry : recoverable)
+            if (!m_draftStore.remove(entry.second.id)) failed = true;
+        if (failed) {
+            m_scriptNotice.key = "status.draftfailed";
+            m_scriptNotice.arg = 0;
+            m_scriptNotice.hasArg = false;
+            updateStatusBar();
+        }
+        return false;
+    }
+    if (choice != 0) return false;
+
+    // 单标签模式没有标签条，多份草稿恢复成堆叠页后除当前页外都切换不到：
+    // 只恢复最新写入的一份，其余留在磁盘（不删数据），下次启动再提示。
+    if (!m_cfg->getMultiTab() && recoverable.size() > 1) {
+        size_t newest = 0;
+        std::filesystem::file_time_type newestTime{};
+        bool newestValid = false;
+        for (size_t i = 0; i < recoverable.size(); ++i) {
+            std::error_code timeError;
+            const auto stamp =
+                std::filesystem::last_write_time(recoverable[i].first, timeError);
+            if (timeError) continue;
+            if (!newestValid || stamp > newestTime ||
+                (stamp == newestTime &&
+                 recoverable[i].first.filename().string() >
+                     recoverable[newest].first.filename().string())) {
+                newest = i;
+                newestTime = stamp;
+                newestValid = true;
+            }
+        }
+        if (newestValid) {
+            auto keep = std::move(recoverable[newest]);
+            recoverable.clear();
+            recoverable.push_back(std::move(keep));
+        } else {
+            recoverable.resize(1);
+        }
+    }
+
+    bool reusedBlank = false;
+    bool failed = false;
+    for (const auto &entry : recoverable) {
+        pecia::DraftRecord claimed = entry.second;
+        claimed.ownerPid = GetCurrentProcessId();
+        claimed.ownerCreatedTime = pecia::DraftStore::currentProcessCreationTime();
+        if (!m_draftStore.save(claimed)) {
+            failed = true;
+            continue;
+        }
+        Document *doc = nullptr;
+        int index = -1;
+        if (!reusedBlank && !m_tabsList.empty()) {
+            Tab &first = m_tabsList[0];
+            Document *blank = first.doc;
+            if (blank && !blank->isDirty() && !blank->filePath()[0] &&
+                blank->buffer() && blank->buffer()->length() == 0 &&
+                first.draftId.empty()) {
+                doc = blank;
+                index = 0;
+                reusedBlank = true;
+            }
+        }
+        if (index < 0) {
+            doc = new Document();
+            index = addTab(doc, "Unnamed");
+            if (index >= 0) m_tabsList[index].draftSavePending = false;
+            else {
+                delete doc;
+                failed = true;
+                continue;
+            }
+        }
+        if (index < 0) continue;
+        Tab &tab = m_tabsList[index];
+        tab.draftId = entry.second.id;
+        doc->setEncoding(entry.second.encoding);
+        doc->setEol(entry.second.eol);
+        doc->buffer()->text(entry.second.text.data());
+        tab.draftContentRev = doc->contentRev();
+        tab.draftSavePending = false;
+    }
+    if (failed) {
+        m_scriptNotice.key = "status.draftfailed";
+        m_scriptNotice.arg = 0;
+        m_scriptNotice.hasArg = false;
+    }
+    updateTitle();
+    updateStatusBar();
+    layoutTabs();
+    syncSidePanel();
+    return true;
+}
+
 bool MainWindow::checkSaveBeforeClose(int tabIndex) {
     if (tabIndex < 0 || tabIndex >= (int)m_tabsList.size()) return true;
     Document *doc = m_tabsList[tabIndex].doc;
-    if (!doc->isDirty()) return true;
+    if (!doc->isDirty()) {
+        return retireDraft(m_tabsList[tabIndex]);
+    }
     // Switch to the tab so the user sees what they're being asked about
     switchToTab(tabIndex);
     int r = ConfirmDialog(I18n::get("confirm.unsaved.title"),
         I18n::get("confirm.unsaved.msg"),
         I18n::get("dlg.save"), I18n::get("dlg.dontsave"), I18n::get("dlg.cancel"),
         &m_theme, m_cfg->getUiFontSize()).run();
-    if (r == 0) return doSave(tabIndex);
-    if (r == 1) return true;
+    if (r == 0) {
+        if (!doSave(tabIndex)) return false;
+        return retireDraft(m_tabsList[tabIndex]);
+    }
+    if (r == 1) return retireDraft(m_tabsList[tabIndex]);
     return false;
 }
 
@@ -1063,6 +1208,7 @@ bool MainWindow::doSaveAs(int tabIndex) {
             updateTabLabel(tabIndex);
             updateTitle();
             updateStatusBar();
+            retireDraft(m_tabsList[tabIndex]);
         }
     }
     psiResult->Release();

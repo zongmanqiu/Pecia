@@ -10,3 +10,8 @@ void MainWindow::cbToggleScriptBar(Fl_Widget *, void *) {}
 void MainWindow::cbToggleSidePanel(Fl_Widget *, void *) {}
 void MainWindow::cbToggleHighlightLine(Fl_Widget *, void *) {}
 void MainWindow::cbToggleShowWhitespace(Fl_Widget *, void *) {}
+bool MainWindow::nativeEditorShortcutAllowed(int, unsigned) const { return true; }
+bool MainWindow::hasShortcutBinding(int, unsigned) const { return false; }
+void MainWindow::syncPreviewMenu() {}
+void MainWindow::syncAutoRefreshMenu() {}
+MainWindow::Tab *MainWindow::activeTab() { return nullptr; }

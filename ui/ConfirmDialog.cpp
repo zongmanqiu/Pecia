@@ -1,5 +1,6 @@
 // ConfirmDialog.cpp - custom modal confirmation dialog
 #include "ui/ConfirmDialog.h"
+#include "ui/SmokeTest.h"
 #include "ui/ThemeWidgets.h"
 #include "ui/Layout.h"
 #include "core/ShortcutCore.h"
@@ -96,6 +97,15 @@ int ConfirmDialog::handle(int event) {
 }
 
 int ConfirmDialog::run() {
+    if (ui::g_smokeMode) {
+        if (!ui::g_smokeConfirmSequence.empty()) {
+            const int r = ui::g_smokeConfirmSequence.front();
+            ui::g_smokeConfirmSequence.pop_front();
+            return r;
+        }
+        if (ui::g_smokeConfirmResult >= 0)
+            return ui::g_smokeConfirmResult;
+    }
     // Center on screen
     position((Fl::w() - w()) / 2, (Fl::h() - h()) / 2);
     m_result = -1;

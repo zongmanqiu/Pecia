@@ -5,8 +5,8 @@
 
 ---
 
-**⬇️ Descargar 1.2.0: [Gitee](https://gitee.com/qiuzongman/pecia/releases/download/1.2.0/Pecia_x64_1.2.0.zip)**
- ｜ **[GitHub](https://github.com/zongmanqiu/Pecia/releases/download/1.2.0/Pecia_x64_1.2.0.zip)**
+**⬇️ Descargar 1.3.0: [Gitee](https://gitee.com/qiuzongman/pecia/releases/download/1.3.0/Pecia_x64_1.3.0.zip)**
+ ｜ **[GitHub](https://github.com/zongmanqiu/Pecia/releases/download/1.3.0/Pecia_x64_1.3.0.zip)**
 
 > Repo: [Gitee](https://gitee.com/qiuzongman/pecia) | [GitHub](https://github.com/zongmanqiu/Pecia)
 
@@ -46,7 +46,7 @@
 # Después de descargar el código fuente, basta con hacer doble clic en este script.
 # Ejecuta en orden: 1 verificación de la cadena de herramientas → 2 descarga de 6 bibliotecas de terceros → 3 aplicación de parches →
 # 4 cargo fetch + compilación de dos FFI Rust → 5 compilación de FLTK + build CMake del trío Pecia →
-# ejecución de 36 pruebas unitarias.
+# predeterminado: 33 pruebas sin ventanas; PECIA_GUI_TESTS=1 ejecuta las 37 (GUI + MCP real).
 # La duración de la primera compilación depende de la red y el equipo; después se reutiliza la caché, compilación incremental + prueba ≈ 1-2 minutos.
 build\full.bat
 ```

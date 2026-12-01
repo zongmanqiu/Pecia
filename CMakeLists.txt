@@ -15,7 +15,7 @@ if(CMAKE_GENERATOR MATCHES "Makefiles")
     set(CMAKE_DEPENDS_USE_COMPILER FALSE)
 endif()
 
-project(Pecia VERSION 1.2.0 LANGUAGES C CXX)
+project(Pecia VERSION 1.3.0 LANGUAGES C CXX)
 
 # ── Supported target is strictly Windows x64 (64-bit) only. ────────────────
 # The project is deliberately single-platform / single-arch: it uses Windows
@@ -190,6 +190,7 @@ configure_file("${CMAKE_SOURCE_DIR}/build/version_info.rc.in"
 add_executable(Pecia WIN32
     main.cpp
     core/Config.cpp
+    core/DraftStore.cpp
     core/CrashReport.cpp
     core/I18n.cpp
     core/Theme.cpp
@@ -497,6 +498,10 @@ add_test(NAME mcp_selftest COMMAND Pecia --mcp-selftest)
 add_test(NAME mcp_stdio COMMAND powershell -NoProfile -ExecutionPolicy Bypass
     -File "${CMAKE_SOURCE_DIR}/test/mcp_gate/stdio_handshake.ps1" $<TARGET_FILE:Pecia>)
 set_tests_properties(mcp_stdio PROPERTIES LABELS "gui")
+# A gate that skipped itself must not masquerade as a passing release check.
+# 标记必须是专用词：SKIP_REGULAR_EXPRESSION 命中即判 Skipped，连真失败也
+# 吞——用泛词 "SKIP" 时任何带该词的失败输出都会被误标为跳过。
+set_tests_properties(mcp_stdio PROPERTIES SKIP_REGULAR_EXPRESSION "PECIA-GATE-SKIP")
 
 
 add_executable(test_search_core
@@ -797,6 +802,7 @@ endif()
 # 带重试的同步 GET；单测注入假 fetch，但符号仍需链接得上。
 target_link_libraries(test_md_export PRIVATE kernel32 winhttp)
 add_test(NAME md_export COMMAND test_md_export)
+set_tests_properties(md_export PROPERTIES TIMEOUT 30)
 
 # 滚动条滑块几何门禁：绘制的滑块矩形必须与 FLTK 命中矩形重合。
 # 两者一旦错开，Fl_Slider::handle() 会把 offcenter 钳到 S，拖到轨道底时
@@ -874,6 +880,7 @@ target_link_libraries(test_vscroll_reach PRIVATE
     dbghelp
 )
 add_test(NAME vscroll_reach COMMAND test_vscroll_reach)
+set_tests_properties(vscroll_reach PROPERTIES LABELS "gui")
 
 # 端到端："Markdown > 导出 HTML"整条链路的产物质量。
 # test_md_export 只单测 image_export.cpp（不碰 md4c/litehtml/FFI，链接面最小），
@@ -1044,6 +1051,23 @@ target_link_libraries(test_config PRIVATE
 )
 add_test(NAME config COMMAND test_config)
 
+add_executable(test_draft_store
+    test/test_draft_store.cpp
+    core/DraftStore.cpp
+    core/EncodingCore.cpp
+)
+target_include_directories(test_draft_store PRIVATE
+    ${CMAKE_SOURCE_DIR}
+    ${FLTK_INCLUDE_DIRS}
+)
+if(MSVC)
+    target_compile_options(test_draft_store PRIVATE /utf-8 /permissive- /Zc:preprocessor /W4 /WX /MD)
+    target_compile_definitions(test_draft_store PRIVATE
+        UNICODE _UNICODE NOMINMAX _CRT_SECURE_NO_WARNINGS)
+endif()
+target_link_libraries(test_draft_store PRIVATE kernel32)
+add_test(NAME draft_store COMMAND test_draft_store)
+
 add_executable(test_param_parser
     test/test_param_parser.cpp
     script/LuaParamParser.cpp
@@ -1075,6 +1099,8 @@ test/test_stubs.cpp
 script/LuaEngine.cpp
 core/HostOps.cpp
 core/OpLog.cpp
+core/UiBridge.cpp
+core/I18n.cpp
 )
 target_include_directories(test_lua_engine PRIVATE
     ${CMAKE_SOURCE_DIR}
@@ -1274,6 +1300,7 @@ target_link_libraries(test_ui_smoke PRIVATE
     dbghelp
 )
 add_test(NAME ui_smoke COMMAND test_ui_smoke)
+set_tests_properties(ui_smoke PROPERTIES LABELS "gui")
 set_tests_properties(ui_smoke PROPERTIES TIMEOUT 60)
 
 # ---------------------------------------------------------------------------
@@ -1417,6 +1444,7 @@ add_executable(test_ui_tool_smoke
     core/Theme.cpp
     core/I18n.cpp
     core/ShortcutCore.cpp
+    core/UiBridge.cpp
     script/LuaEngine.cpp
     script/LuaParamParser.cpp
     ui/ParamDialog.cpp
@@ -1491,6 +1519,7 @@ add_executable(test_mainwindow_smoke
     AIChat/AIChatPane.cpp
     core/Config.cpp
     core/CrashReport.cpp
+    core/DraftStore.cpp
     core/I18n.cpp
     core/Theme.cpp
     core/FileManager.cpp
@@ -1609,7 +1638,10 @@ if(MSVC)
         LINK_FLAGS "/FORCE:MULTIPLE")
 endif()
 add_test(NAME mainwindow_smoke COMMAND test_mainwindow_smoke)
-set_tests_properties(mainwindow_smoke PROPERTIES TIMEOUT 90)
+set_tests_properties(mainwindow_smoke PROPERTIES LABELS "gui")
+# 2026-12-01 实测完整链路约 76-82 秒；150 秒给慢盘/杀软留余量，
+# 同时仍能挡住挂死（旧 90 秒只剩约 8 秒缓冲，会形成偶发假红）。
+set_tests_properties(mainwindow_smoke PROPERTIES TIMEOUT 150)
 add_dependencies(test_mainwindow_smoke pecia_copy_lang)
 add_dependencies(test_mainwindow_smoke pecia_copy_theme)
 

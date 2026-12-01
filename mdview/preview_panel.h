@@ -39,6 +39,14 @@ public:
     // 文档基础目录（解析相对图片路径，如 "p1.png" -> 目录/p1.png）
     void setBaseUrl(const std::string &dir);
 
+    // Shared URL->asset allocator for this rendered document. Export captures
+    // the shared_ptr, so a detached export cannot outlive the allocator.
+    std::shared_ptr<RemoteImageNameAllocator> remoteNameAllocator() const
+    { return m_container ? m_container->remote_names() : nullptr; }
+
+    // ViewWidget::scroll_to clamps to this range, not the full content height.
+    int scrollRange() const { return m_view ? m_view->content_height() - m_view->h() : 0; }
+
     // 预览基准字体（编辑器 editor_font）。预览正文/代码跟随编辑器字体：
     // 该名字由 md_to_html 写入注入 CSS 的首位候选，同时交给容器做兜底 face。
     // UI 线程调用；下一次 renderAsync 生效（已渲染的内容需重新刷新）。
@@ -67,7 +75,7 @@ public:
     void scrollToAnchor(const std::string &id);
 
     // 预览文本缩放（Ctrl+滚轮）。缩放后重新布局（主线程）。
-    void setFontScale(float scale);
+    void setFontScale(float scale, float anchorRatio = -1.0f);
     float fontScale() const { return m_fontScale; }
 
     // 主线程定时器驱动：取回后台渲染结果

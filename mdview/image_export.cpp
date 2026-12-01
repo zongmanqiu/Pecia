@@ -9,11 +9,14 @@
 #include "core/PathUtils.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cstdint>
 #include <cstdio>
 #include <cwchar>
+#include <filesystem>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -229,8 +232,8 @@ bool http_get_once(const std::string& url, const std::string& dest)
         HINTERNET hs = WinHttpOpen(L"Pecia/1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                                    WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
         if (!hs) return false;
-        // Bounded timeouts: the export path runs this on the UI thread, so a
-        // black-holed network must fail fast rather than freeze the app.
+        // Bounded timeouts keep a black-holed network from holding a worker
+        // indefinitely when export localization runs off the UI thread.
         WinHttpSetTimeouts(hs, 15000, 15000, 20000, 20000);
 
         HINTERNET hc = WinHttpConnect(hs, host.c_str(), uc.nPort, 0);
@@ -367,49 +370,137 @@ size_t tag_end(const std::string& html, size_t lt)
     return std::string::npos;
 }
 
-// 在当前 <img ...> 标签的 [lt, gt) 内找 src="..."，返回属性值区间。
-// srcPos 前必须是空白：既不会把 data-src 当 src，也不会跨到下一个标签。
+namespace {
+
+bool ci_at(const std::string& haystack, size_t pos, const char* needle)
+{
+    for (size_t i = 0; needle[i]; ++i) {
+        if (pos + i >= haystack.size() ||
+            tolower((unsigned char)haystack[pos + i]) != tolower((unsigned char)needle[i]))
+            return false;
+    }
+    return true;
+}
+
+bool attr_sep(unsigned char c)
+{
+    return c <= ' ' || c == 0x7f;
+}
+
+bool tag_delimiter(unsigned char c)
+{
+    return attr_sep(c) || c == '>' || c == '/';
+}
+
+std::string lower_copy(const std::string& s)
+{
+    std::string out = s;
+    for (char& c : out) c = (char)tolower((unsigned char)c);
+    return out;
+}
+
+struct RemoteImgRef {
+    size_t valueBegin = 0;
+    size_t valueEnd = 0;
+    std::string url;
+};
+
+size_t find_img_open(const std::string& html, size_t from)
+{
+    size_t i = from;
+    while ((i = html.find('<', i)) != std::string::npos) {
+        const size_t nameEnd = i + 4;
+        if (ci_at(html, i + 1, "img") &&
+            (nameEnd >= html.size() || tag_delimiter((unsigned char)html[nameEnd])))
+            return i;
+        ++i;
+    }
+    return std::string::npos;
+}
+
+// Parse src="...", src='...', or src=... inside one IMG tag. Returning the
+// original byte range lets localization preserve the author's quoting style
+// instead of rewriting every attribute to double quotes.
+//
+// 完整走一遍属性表（名字 → 可选值），跳过每个带引号值 —— 只找 "src=" 子串
+// 会被 alt="src=e.png" 这类值内文本骗到早期返回，真实 src 反而漏掉；
+// 引号后可紧贴下一个属性名（HTML5），这里按"值尾 +1 继续"天然支持。
 bool img_src_value(const std::string& html, size_t lt, size_t gt,
                    size_t& valueBegin, size_t& valueEnd)
 {
-    auto sep = [](unsigned char c) {
-        return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f';
-    };
-    size_t p = lt + 4;                       // 跳过 "<img"
+    size_t p = lt + 4;   // 跳过 "<img"
     while (p < gt) {
-        size_t at = html.find("src=\"", p);
-        if (at == std::string::npos || at >= gt) return false;
-        if (at > lt + 4 && sep((unsigned char)html[at - 1])) {
-            size_t e = html.find('"', at + 5);
-            if (e == std::string::npos || e > gt) return false;
-            valueBegin = at + 5;
-            valueEnd = e;
-            return true;
+        while (p < gt && (attr_sep((unsigned char)html[p]) || html[p] == '/')) ++p;
+        if (p >= gt) break;
+        const size_t ns = p;
+        while (p < gt && (isalnum((unsigned char)html[p]) || html[p] == '_' ||
+                          html[p] == '-' || html[p] == ':')) ++p;
+        if (p == ns) { ++p; continue; }
+        const bool isSrc = lower_copy(html.substr(ns, p - ns)) == "src";
+
+        size_t eq = p;
+        while (eq < gt && attr_sep((unsigned char)html[eq])) ++eq;
+        if (eq >= gt || html[eq] != '=') continue;   // 布尔属性：没有值可跳
+        size_t v = eq + 1;
+        while (v < gt && attr_sep((unsigned char)html[v])) ++v;
+        if (v >= gt) break;
+
+        const char quote = (html[v] == '"' || html[v] == '\'') ? html[v] : 0;
+        const size_t vb = quote ? v + 1 : v;
+        size_t ve;
+        if (quote) {
+            ve = html.find(quote, vb);
+            if (ve == std::string::npos || ve > gt) return false;
+            p = ve + 1;
+        } else {
+            ve = vb;
+            while (ve < gt && !attr_sep((unsigned char)html[ve]) && html[ve] != '>') ++ve;
+            p = ve;
         }
-        p = at + 1;
+        if (isSrc) {
+            valueBegin = vb;
+            valueEnd = ve;
+            return ve > vb;
+        }
     }
     return false;
 }
 
+// Collect every remote IMG src occurrence (not just one per URL) so a
+// repeated image can be rewritten without assuming double quotes.
+std::vector<RemoteImgRef> collect_remote_img_refs(const std::string& html)
+{
+    std::vector<RemoteImgRef> refs;
+    size_t scan = 0;
+    while (true) {
+        const size_t lt = find_img_open(html, scan);
+        if (lt == std::string::npos) break;
+        const size_t gt = tag_end(html, lt);
+        if (gt == std::string::npos) break;
+        RemoteImgRef ref;
+        if (img_src_value(html, lt, gt, ref.valueBegin, ref.valueEnd)) {
+            ref.url = decode_attr_entities(html.substr(ref.valueBegin,
+                                                       ref.valueEnd - ref.valueBegin));
+            const std::string lower = lower_copy(ref.url);
+            if (lower.rfind("http://", 0) == 0 || lower.rfind("https://", 0) == 0)
+                refs.push_back(ref);
+        }
+        scan = gt + 1;
+    }
+    return refs;
+}
+
+} // namespace
+
 // Pass 1 of localization, also reused by count_remote_image_srcs(): collect
-// the de-duplicated http(s) <img src> attribute values, still HTML-escaped.
-// Both passes stay inside each <img ...> tag; a script <script src> or a
-// body/href occurrence of the same string must never be touched.
+// the de-duplicated http(s) IMG src values. Both passes stay inside each IMG
+// tag; a script <script src> or a body/href occurrence must never be touched.
 std::vector<std::string> collect_remote_img_srcs(const std::string& html)
 {
     std::vector<std::string> attrs;
-    size_t scan = 0;
-    while ((scan = html.find("<img", scan)) != std::string::npos) {
-        size_t gt = tag_end(html, scan);
-        if (gt == std::string::npos) break;
-        size_t vb = 0, ve = 0;
-        if (img_src_value(html, scan, gt, vb, ve)) {
-            std::string attr = html.substr(vb, ve - vb);
-            if ((attr.rfind("http://", 0) == 0 || attr.rfind("https://", 0) == 0) &&
-                std::find(attrs.begin(), attrs.end(), attr) == attrs.end())
-                attrs.push_back(attr);
-        }
-        scan = gt + 1;                       // 逐标签前进，不跨标签找 src
+    for (const RemoteImgRef& ref : collect_remote_img_refs(html)) {
+        if (std::find(attrs.begin(), attrs.end(), ref.url) == attrs.end())
+            attrs.push_back(ref.url);
     }
     return attrs;
 }
@@ -449,19 +540,61 @@ std::string remote_image_file_name(const std::string& url)
     return fb;
 }
 
+std::string RemoteImageNameAllocator::assign(const std::string& url)
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    const auto existing = m_byUrl.find(url);
+    if (existing != m_byUrl.end()) return existing->second;
+
+    const std::string base = remote_image_file_name(url);
+    if (base.empty()) return {};
+    std::string unique = base;
+    for (size_t n = 2;; ++n) {
+        if (std::find(m_taken.begin(), m_taken.end(), unique) == m_taken.end())
+            break;
+        const size_t dot = base.find_last_of('.');
+        unique = base.substr(0, dot) + "_" + std::to_string(n) +
+                 base.substr(dot);
+    }
+    m_byUrl[url] = unique;
+    m_taken.push_back(unique);
+    return unique;
+}
+
+void RemoteImageNameAllocator::clear()
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_byUrl.clear();
+    m_taken.clear();
+}
+
+std::shared_ptr<RemoteImageNameAllocator> RemoteImageNameAllocator::fork() const
+{
+    auto copy = std::make_shared<RemoteImageNameAllocator>();
+    std::lock_guard<std::mutex> lock(m_mutex);
+    copy->m_byUrl = m_byUrl;
+    copy->m_taken = m_taken;
+    return copy;
+}
+
 bool is_openable_image_name(const std::string& url_or_path)
 {
     return !url_image_ext(url_or_path).empty();
 }
 
+static std::string g_remoteCacheRootOverride;
+
+void remote_image_cache_setRootForTests(const std::string& root)
+{
+    g_remoteCacheRootOverride = root;
+}
+
 std::string remote_image_cache_dir()
 {
-    static const std::string dir = [] {
-        const std::string base = pathutil::exeDir();
-        if (base.empty()) return std::string();
-        return base + "\\temp\\remote-cache";
-    }();
-    return dir;
+    if (!g_remoteCacheRootOverride.empty()) return g_remoteCacheRootOverride;
+    const std::string base = pathutil::exeDir();
+    if (base.empty()) return {};
+    return base + "\\temp\\remote-cache";
 }
 
 std::string remote_image_cache_file(const std::string& url)
@@ -479,9 +612,8 @@ void ensure_remote_image_cache_dir()
 {
     const std::string dir = remote_image_cache_dir();
     if (dir.empty()) return;
-    const std::string temp = pathutil::exeDir() + "\\temp";
-    CreateDirectoryW(widen(temp).c_str(), nullptr);
-    CreateDirectoryW(widen(dir).c_str(), nullptr);
+    std::error_code ec;
+    std::filesystem::create_directories(std::filesystem::u8path(dir), ec);
 }
 
 bool copy_remote_image_from_cache(const std::string& url, const std::string& dest,
@@ -526,88 +658,125 @@ bool commit_remote_image_cache(const std::string& url, const std::string& src,
     return file_has_bytes(dest);
 }
 
-void localize_remote_images(std::string& html, const std::string& build_dir,
-                            RemoteFetchFn fetch)
+static bool refreshRemoteImage(const std::string& url, const std::string& dest,
+                               RemoteFetchFn fetch)
 {
-    if (build_dir.empty() || html.find("<img") == std::string::npos) return;
+    static std::atomic<unsigned long long> seq{0};
+    const std::string staging = dest + ".download-" +
+        std::to_string(GetCurrentProcessId()) + "-" +
+        std::to_string(seq.fetch_add(1)) + ".tmp";
+    bool ok = fetch && fetch(url, staging) && file_has_bytes(staging);
+    if (ok) {
+        ok = MoveFileExW(widen(staging).c_str(), widen(dest).c_str(),
+                         MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+    }
+    if (!ok) DeleteFileW(widen(staging).c_str());
+    return ok;
+}
 
-    std::vector<std::string> attrs = collect_remote_img_srcs(html);
+void localize_remote_images(std::string& html, const std::string& build_dir,
+                            RemoteFetchFn fetch,
+                            bool force_refresh,
+                            const std::atomic<bool>* cancelled,
+                            const std::shared_ptr<RemoteImageNameAllocator>& allocator)
+{
+    if (build_dir.empty()) return;
+    std::vector<RemoteImgRef> refs = collect_remote_img_refs(html);
+    if (refs.empty()) return;
 
-    // 图直接落在 build_dir —— 也就是预览/导出的产物目录本身，用 URL 原始
-    // 文件名。之前这里是"先下到 temp\*.img 缓存、再拷进 build_dir"，同一张
-    // 图存两份，且缓存名是 pecia_img_<hash>.img：既不可读也打不开，用户看得
-    // 一头雾水。现在只有一份，且浏览器/导出直接可用。
-    //
-    // 前提：容器渲染时也是往同一个目录、同一个名字下（见
-    // MyContainer::set_asset_dir + remote_image_file_name），两边不会打架。
     std::string root = build_dir;
     while (!root.empty() && (root.back() == '\\' || root.back() == '/'))
         root.pop_back();
 
-    // Two different URLs may share a basename ("/a/logo.png", "/b/logo.png").
-    // Keep a set of taken names and disambiguate with a numeric suffix, the
-    // way a browser would when saving a folder full of downloads.
-    std::vector<std::string> taken;
-    std::vector<std::pair<std::string, std::string>> replacements;  // attr -> local name
+    // Preview and export can pass the same allocator. When no preview owns
+    // one (or the caller deliberately wants an isolated render), this local
+    // allocator still gives one URL one stable name within this HTML.
+    std::shared_ptr<RemoteImageNameAllocator> owned;
+    if (!allocator) owned = std::make_shared<RemoteImageNameAllocator>();
+    RemoteImageNameAllocator& names = allocator ? *allocator : *owned;
 
-    for (const std::string& attr : attrs) {
-        std::string url = decode_attr_entities(attr);
-        std::string local = remote_image_file_name(url);
-        if (local.empty()) continue;              // no trustworthy name: keep remote
+    std::map<std::string, std::string> chosen;
+    std::map<std::string, bool> fetchResults;
+    std::vector<std::pair<RemoteImgRef, std::string>> replacements;
 
-        // 重名先解决，再决定要不要下载。顺序很要紧：两个不同 URL 可能算出
-        // 同一个 basename（/a/logo.png 与 /b/logo.png），若先看"文件已存在
-        // 就复用"，第二个 URL 会把第一个的图连同名字一起占住 —— 页面上两张
-        // 图指向同一个文件，其中一张显示错了，而且是静默的。
-        std::string unique = local;
-        for (int n = 2; n < 1000; ++n) {
-            if (std::find(taken.begin(), taken.end(), unique) == taken.end())
-                break;
-            size_t dot = local.find_last_of('.');
-            unique = local.substr(0, dot) + "_" + std::to_string(n) + local.substr(dot);
+    for (const RemoteImgRef& ref : refs) {
+        if (cancelled && cancelled->load()) break;
+        auto known = chosen.find(ref.url);
+        if (known == chosen.end()) {
+            const std::string unique = names.assign(ref.url);
+            if (unique.empty()) continue;
+            const std::string dest = root + "\\" + unique;
+            bool localized = false;
+            if (force_refresh && fetch) {
+                auto result = fetchResults.find(ref.url);
+                if (result == fetchResults.end())
+                    result = fetchResults.emplace(
+                        ref.url, refreshRemoteImage(ref.url, dest, fetch)).first;
+                localized = result->second;
+            } else {
+                localized = file_has_bytes(dest);
+                if (!localized && fetch)
+                    localized = fetch(ref.url, dest) && file_has_bytes(dest);
+            }
+            known = chosen.emplace(ref.url, localized ? unique : std::string()).first;
         }
-        taken.push_back(unique);
-
-        const std::string dest = root + "\\" + unique;
-        if (!file_has_bytes(dest)) {
-            if (!fetch) continue;                 // render path: never hit network
-            if (!fetch(url, dest)) continue;
-            if (!file_has_bytes(dest)) continue;   // fetch claimed success but wrote
-        }                                         // nothing (urlmon did this)
-
-        replacements.emplace_back(attr, unique);
+        if (!known->second.empty()) replacements.emplace_back(ref, known->second);
     }
 
-    // 只改 <img ...> 内的 src="<attr>"：带属性上下文替换，逐次从替换末尾
-    // 继续。正文、href、<script src> 里即使出现同样的字符串也一律不动。
-    size_t scan = 0;
-    while (scan < html.size()) {
-        size_t lt = html.find("<img", scan);
-        if (lt == std::string::npos) break;
-        size_t gt = tag_end(html, lt);
-        if (gt == std::string::npos) break;
-        size_t vb = 0, ve = 0;
-        bool replaced = false;
-        if (img_src_value(html, lt, gt, vb, ve) && vb >= 5 &&
-            html.compare(vb - 5, 5, "src=\"") == 0 &&
-            ve < html.size() && html[ve] == '"') {
-            std::string attr = html.substr(vb, ve - vb);
-            for (const auto& rep : replacements) {
-                if (rep.first != attr) continue;
-                const std::string from = "src=\"" + attr + "\"";
-                const std::string to   = "src=\"" + rep.second + "\"";
-                html.replace(vb - 5, from.size(), to);
-                scan = vb - 5 + to.size();       // 从替换末尾继续
-                replaced = true;
-                break;
+    // Replace collected byte ranges in reverse order: changing a later src
+    // must not invalidate the offsets of earlier quoted/unquoted attributes.
+    std::sort(replacements.begin(), replacements.end(),
+              [](const auto& a, const auto& b) {
+                  return a.first.valueBegin > b.first.valueBegin;
+              });
+    for (const auto& rep : replacements) {
+        html.replace(rep.first.valueBegin,
+                     rep.first.valueEnd - rep.first.valueBegin, rep.second);
+    }
+}
+
+void localize_remote_images_async(
+    std::string html, const std::string& build_dir, RemoteFetchFn fetch,
+    const std::shared_ptr<std::atomic<bool>>& cancelled,
+    std::function<void(std::string, bool)> done,
+    const std::shared_ptr<RemoteImageNameAllocator>& allocator)
+{
+    auto state = std::make_shared<std::string>(std::move(html));
+    // done 放进 shared 盒子再捕获：直接 move 进线程 lambda 的话，线程创建
+    // 失败时外层 done 已被移空，catch 里的 if (done) 恒假，完成回调丢失，
+    // 调用方的 busy 标志永远不复位。
+    auto doneHolder =
+        std::make_shared<std::function<void(std::string, bool)>>(std::move(done));
+    auto run = [state, build_dir, fetch, cancelled, allocator, doneHolder]() {
+        try {
+            if (!cancelled || !cancelled->load()) {
+                std::string localized = *state;
+                localize_remote_images(localized, build_dir, fetch, true,
+                                       cancelled.get(), allocator);
+                *state = std::move(localized);
+            }
+        } catch (...) {
+        }
+        if (*doneHolder) {
+            try {
+                (*doneHolder)(std::move(*state), cancelled && cancelled->load());
+            } catch (...) {
             }
         }
-        if (!replaced) scan = gt + 1;
+    };
+    try {
+        std::thread(std::move(run)).detach();
+    } catch (...) {
+        if (*doneHolder) {
+            try {
+                (*doneHolder)(std::move(*state), true);
+            } catch (...) {
+            }
+        }
     }
 }
 
 int count_remote_image_srcs(const std::string& html)
 {
-    if (html.find("<img") == std::string::npos) return 0;
     return (int)collect_remote_img_srcs(html).size();
 }

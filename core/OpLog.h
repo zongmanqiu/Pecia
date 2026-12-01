@@ -10,6 +10,8 @@
 // Append one operation line "HH:MM:SS.mmm  <text>" to the ops log.
 // The log lives in <exe dir>/temp/<exe>_ops-<start timestamp>.log.
 void opLog(const char *fmt, ...);
+void opLogSetRootForTests(const char *root);
+const char *opLogPathForTests();
 
 // Convenience: log with a UTF-8 string parameter (e.g. a file path).
 void opLogStr(const char *what, const std::string &s);

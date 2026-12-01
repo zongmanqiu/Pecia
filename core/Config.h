@@ -39,13 +39,31 @@
 //     checkChanged() return false until the file changes again.
 class Config : public SettingsProvider {
 public:
+    struct LoadRecovery {
+        bool failed = false;
+        bool backupCreated = false;
+        std::filesystem::path backupPath;
+    };
+
 Config();
+
+    // Read-only probe for short-lived dialogs that only read one value.
+    // It loads values from the default directory like Config(), but a failed
+    // read never backs up/renames the real settings.ini and never writes
+    // defaults back: a transient lock from another process must not make a
+    // dialog silently destroy the user's config. No recovery is reported.
+    struct ReadOnlyProbe {};
+    explicit Config(ReadOnlyProbe);
 
     // Test hook: construct with an explicit config-directory instead of
     // the executable's directory. Production code keeps using Config().
     explicit Config(const std::filesystem::path &configDir);
+    static void setDefaultDirForTests(const std::filesystem::path &configDir);
 
     ~Config();
+
+    LoadRecovery takeLoadRecovery();
+    bool writeBlocked() const { return m_writeBlocked.load(); }
 
     // Window geometry
     void getWindow(int &x, int &y, int &w, int &h, int &flags) const;
@@ -340,6 +358,9 @@ Config();
     void stopWatcher();
 
 private:
+    void mergeDiskEntries(
+        const std::vector<std::pair<std::string, std::string>>& disk);
+
     // Watcher thread main function (Windows only)
     void watcherThreadFunc();
 
@@ -359,6 +380,11 @@ private:
     static void awakeChange(void *data);
 
     std::filesystem::path m_iniPath;
+    LoadRecovery m_loadRecovery;
+    std::atomic<bool> m_writeBlocked{false};
+    // Short-lived read-only dialogs use Config(ReadOnlyProbe): they read real
+    // values but must never repair, rename, or write settings.ini.
+    bool m_readOnlyProbe = false;
 
     // In-memory cache of every key in [Settings]. Each getter does a
     // single map lookup; each setter updates the map and rewrites the
@@ -371,6 +397,10 @@ private:
     // overwrite disk values, everything else keeps the current disk
     // content (multi-process safety, see saveAll()).
     std::set<std::string> m_dirtyKeys;
+
+    // Startup repairs are dirty too, but after an unreadable-file fallback
+    // they must not overwrite the real disk values once reading recovers.
+    std::set<std::string> m_defaultDirtyKeys;
 
     // Non-empty = writes restricted to these keys (setWriteWhitelist).
     std::vector<std::string> m_writeWhitelist;
@@ -410,7 +440,7 @@ private:
 
     // Shared constructor body: resolves paths, loads entries, validates
     // defaults, and persists if needed. Used by both constructors.
-    void initFromDisk();
+    void initFromDisk(bool readOnlyProbe = false);
     void refreshFileTime();
 
 public:
@@ -434,9 +464,9 @@ public:
     // user can hand-edit settings.ini and pick up changes without restart.
     void reloadFromDisk();
 
-    // Load the entire settings.ini into memory. Returns an empty map
-    // (not nullptr) if the file does not exist.
-    void loadAll(std::vector<std::pair<std::string, std::string>> &entries);
+    // Load the entire settings.ini into memory. Returns false only on an
+    // I/O failure; a missing file is a successful empty load.
+    bool loadAll(std::vector<std::pair<std::string, std::string>> &entries);
 
     // Locate "recent file.ini" next to the running exe and load it.
     void recentLoad();

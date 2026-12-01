@@ -5,6 +5,7 @@
 #include "MainWindow.h"
 #include "core/Config.h"
 #include "core/I18n.h"
+#include "core/UiBridge.h"
 #include "editor/Document.h"
 #include "editor/Editor.h"
 #include "mdview/mmdr_ffi.h"
@@ -29,6 +30,8 @@
 #include <filesystem>
 #include <string.h>   // _strnicmp：协议白名单（与编辑区 Ctrl+Click 同一判断）
 #include <algorithm>   // std::all_of：PID 目录名数字校验
+#include <cerrno>
+#include <utility>
 
 // --------------------------------------------------------------------------
 // 预览临时目录管理（exe 同级 temp/<文档名>-<PID>/）：
@@ -86,9 +89,9 @@ static void removeDirTree(const std::string &dir)
     RemoveDirectoryW(wdir.c_str());
 }
 
-void MainWindow::cleanupDeadPreviewDirs()
+void MainWindow::cleanupDeadPreviewDirs(const std::string &rootOverride)
 {
-    std::string root = previewTempRoot();
+    std::string root = rootOverride.empty() ? previewTempRoot() : rootOverride;
     if (root.empty()) return;
     CreateDirectoryW(widen(root).c_str(), NULL);
     WIN32_FIND_DATAW fd;
@@ -97,7 +100,7 @@ void MainWindow::cleanupDeadPreviewDirs()
     do {
         if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
         std::string name = narrow(fd.cFileName);
-        if (name == "." || name == "..") continue;
+        if (name == "." || name == ".." || name == "pecia-drafts") continue;
         // 目录名尾部 -PID（非该格式的目录不碰，可能是用户自己的文件）
         auto dash = name.find_last_of('-');
         if (dash == std::string::npos || dash + 1 >= name.size()) continue;
@@ -120,10 +123,12 @@ void MainWindow::cleanupOwnPreviewDir()
 
 // 退出时清理 7 天前的临时文件：遍历 exe 同级 temp/ 下的子目录和文件，
 // 最后写入时间超过 7 天（预览缓存残留、ops 日志、崩溃 dmp/txt）则删除。
-void MainWindow::cleanupOldTempDirs()
+void MainWindow::cleanupOldTempDirs(const std::string &rootOverride)
 {
     if (m_cfg && !m_cfg->getCleanupTempOld()) return;
-    std::string root = previewTempRoot();
+    std::string root = rootOverride.empty()
+        ? (m_tempRootOverride.empty() ? previewTempRoot() : m_tempRootOverride)
+        : rootOverride;
     if (root.empty()) return;
     FILETIME now;
     GetSystemTimeAsFileTime(&now);
@@ -135,7 +140,7 @@ void MainWindow::cleanupOldTempDirs()
     if (hFind == INVALID_HANDLE_VALUE) return;
     do {
         std::string name = narrow(fd.cFileName);
-        if (name == "." || name == "..") continue;
+        if (name == "." || name == ".." || name == "pecia-drafts") continue;
         // 按最后写入时间清理（目录内文件变动会更新时间）：
         // 目录（预览缓存残留）整体删除；文件（ops 日志/崩溃 dmp/txt）直接删。
         ULONGLONG ft = ((ULONGLONG)fd.ftLastWriteTime.dwHighDateTime << 32)
@@ -236,9 +241,9 @@ void MainWindow::syncPreviewMenu()
         if (m_previewActive && m_previewOnly) it->set(); else it->clear();
         if (hasPreviewContent()) it->activate(); else it->deactivate();
     }
-    // 仅预览 = 编辑区被隐藏：菜单栏「编辑」与右键菜单同一套灰度（只留
-    // 复制/全选）。分屏预览时编辑区还在，全部可用。
-    syncEditMenuReadOnly(m_previewOnly);
+    // 仅预览或当前文档不可编辑：菜单栏「编辑」与右键菜单同一套灰度（只留
+    // 复制/全选/查找三项）。分屏预览且文档可编辑时全部可用。
+    syncEditMenuReadOnly();
     m_menu->redraw();
 }
 
@@ -491,10 +496,10 @@ void MainWindow::togglePreviewOnly()
 }
 
 // 把编辑区字号换算成预览字体比例（预览比例 = 字号/基准字号）。
-void MainWindow::syncPreviewFontScale()
+void MainWindow::syncPreviewFontScale(float anchorRatio)
 {
     if (!m_preview) return;
-    m_preview->setFontScale((float)fontSize() / (float)m_baseFontSize);
+    m_preview->setFontScale((float)fontSize() / (float)m_baseFontSize, anchorRatio);
 }
 
 // 设定"仅预览"的目标状态（幂等）。菜单要的是翻面，而"打开 .md 文件时 =
@@ -795,28 +800,32 @@ void MainWindow::refreshPreview(bool force)
     }
     // build_dir：exe 同级 temp/<文档名>-<PID>/（多进程同名文档天然隔离；
     // 公式/meimaid/本地图片拷贝/HTML 的统一输出）
-    std::string buildDir;
-    wchar_t exePathW[MAX_PATH];
-    if (GetModuleFileNameW(NULL, exePathW, MAX_PATH)) {
-        int n = WideCharToMultiByte(CP_UTF8, 0, exePathW, -1, nullptr, 0, nullptr, nullptr);
-        if (n > 0) {
-            buildDir.assign(n - 1, '\0');
-            WideCharToMultiByte(CP_UTF8, 0, exePathW, -1, &buildDir[0], n, nullptr, nullptr);
-            auto pos = buildDir.find_last_of("/\\");
-            if (pos != std::string::npos) buildDir = buildDir.substr(0, pos);
-            buildDir += "\\temp";
-            // 文档名（未命名用 untitled），作为预览子目录前缀
-            std::string docName = "untitled";
-            if (t && t->doc && t->doc->filePath() && t->doc->filePath()[0]) {
-                std::string fp = t->doc->filePath();
-                auto slash = fp.find_last_of("/\\");
-                if (slash != std::string::npos) fp = fp.substr(slash + 1);
-                auto dot = fp.find_last_of('.');
-                if (dot != std::string::npos) fp = fp.substr(0, dot);
-                if (!fp.empty()) docName = fp;
+    std::string buildDir = m_tempRootOverride;
+    if (buildDir.empty()) {
+        wchar_t exePathW[MAX_PATH];
+        if (GetModuleFileNameW(NULL, exePathW, MAX_PATH)) {
+            int n = WideCharToMultiByte(CP_UTF8, 0, exePathW, -1, nullptr, 0, nullptr, nullptr);
+            if (n > 0) {
+                buildDir.assign(n - 1, '\0');
+                WideCharToMultiByte(CP_UTF8, 0, exePathW, -1, &buildDir[0], n, nullptr, nullptr);
+                auto pos = buildDir.find_last_of("/\\");
+                if (pos != std::string::npos) buildDir = buildDir.substr(0, pos);
+                buildDir += "\\temp";
             }
-            buildDir += "\\" + docName + "-" + std::to_string(GetCurrentProcessId());
         }
+    }
+    if (!buildDir.empty()) {
+        // 文档名（未命名用 untitled），作为预览子目录前缀
+        std::string docName = "untitled";
+        if (t && t->doc && t->doc->filePath() && t->doc->filePath()[0]) {
+            std::string fp = t->doc->filePath();
+            auto slash = fp.find_last_of("/\\");
+            if (slash != std::string::npos) fp = fp.substr(slash + 1);
+            auto dot = fp.find_last_of('.');
+            if (dot != std::string::npos) fp = fp.substr(0, dot);
+            if (!fp.empty()) docName = fp;
+        }
+        buildDir += "\\" + docName + "-" + std::to_string(GetCurrentProcessId());
     }
     m_previewDir = buildDir;
     // 创建目录层级：temp/ 与 temp/<文档名>-<PID>/（CreateDirectory 只建最末层）
@@ -862,7 +871,11 @@ void MainWindow::cbToggleScrollSync(Fl_Widget *w, void *data)
     } else {
         win->stopScrollSync();
     }
-    // 菜单勾选状态由 FL_MENU_TOGGLE 自动维护
+    if (Fl_Menu_Item *item = win->menuItemByKey("menu.markdown.scrollsync")) {
+        if (win->m_scrollSyncEnabled) item->set();
+        else item->clear();
+    }
+    if (win->m_menu) win->m_menu->redraw();
 }
 
 void MainWindow::startScrollSync()
@@ -893,7 +906,7 @@ void MainWindow::scrollSyncCb(void *data)
         if (key != win->m_lastEditorScroll) {
             win->m_lastEditorScroll = key;
             if (win->m_preview && win->m_preview->hasContent()) {
-                int target = (int)(ratio * win->m_preview->view()->content_height());
+                const int target = (int)(ratio * (float)win->m_preview->scrollRange());
                 win->m_preview->view()->scroll_to(target);
             }
         }
@@ -918,38 +931,97 @@ void MainWindow::scrollSyncCb(void *data)
 //   formulas/ mermaid/—— 公式与图表位图
 // 返回 false 表示连 index.html 都没写成；*remoteRemaining > 0 表示页面里仍有
 // 远程地址（离线打开会缺图），调用方应如实告知用户而不是假装成功。
-static bool writeStandaloneHtml(const std::string& md,
-                                const std::string& outDir,
-                                const std::string& srcPath,
-                                const std::string& baseFont,
-                                int* remoteRemaining)
+static void reportStandaloneWriteError(const std::string& path)
 {
-    if (remoteRemaining) *remoteRemaining = 0;
+    std::string msg = I18n::get("error.save_failed");
+    const auto replaceFirst = [&](const std::string& value) {
+        const size_t pos = msg.find("%s");
+        if (pos == std::string::npos) return;
+        msg.replace(pos, 2, value);
+    };
+    replaceFirst(path);
+    replaceFirst(I18n::strerrorLocalized(errno));
+    if (UiBridge *bridge = uiBridge())
+        bridge->message(I18n::get("error.title"), msg.c_str(), I18n::get("dlg.ok"));
+}
 
-    // 相对图片以源文档目录为解析基准。md_to_html 的 doc_dir 形参接受
-    // "文件全路径"或"目录"两种形态（第 7 步会自行判别），这里给文件全路径。
-    std::string docBase = srcPath;
+static std::string editorFontName(const Config *cfg);
+
+struct StandaloneExportDone {
+    MainWindow *window;
+    std::shared_ptr<std::atomic<bool>> alive;
+    std::string html;
+    std::string outDir;
+    std::function<void(bool, int)> done;
+    bool cancelled = false;
+};
+
+bool MainWindow::exportHtmlToDirectory(const std::string &outDir,
+                                       std::function<void(bool, int)> done)
+{
+    const auto failEarly = [&](bool report) {
+        if (report) reportStandaloneWriteError(outDir + "\\index.html");
+        if (done) done(false, 0);
+        return false;
+    };
+    if (m_exportCancel || outDir.empty()) return failEarly(false);
+    Tab *tab = activeTab();
+    if (!tab || !tab->doc || !tab->doc->buffer()) return failEarly(false);
+    const std::string md = activeDocumentText();
+    if (md.empty()) return failEarly(false);
 
     std::string html;
+    bool assetError = false;
     try {
-        html = md_to_html(md, outDir, docBase, nullptr, baseFont);
+        html = md_to_html(md, outDir, tab->doc->filePath(), nullptr,
+                          editorFontName(m_cfg), true, &assetError, false);
     } catch (...) {
+        errno = EIO;
         html.clear();
     }
-    if (html.empty()) return false;
+    if (html.empty() || assetError) {
+        if (html.empty()) errno = EIO;
+        return failEarly(true);
+    }
 
-    // 远程图片：命中预览缓存就复用，缺的当场下载（WinHTTP + 重试 + 2xx 校验）。
-    // 预览缓存是容器异步写的，渲染完成时图往往还没到，所以这里必须真下载。
-    localize_remote_images(html, outDir, default_remote_fetch());
-
-    if (remoteRemaining) *remoteRemaining = count_remote_image_srcs(html);
-
-    const std::string indexPath = outDir + "\\index.html";
-    FILE* f = fl_fopen(indexPath.c_str(), "wb");
-    if (!f) return false;
-    std::fwrite(html.data(), 1, html.size(), f);
-    std::fclose(f);
+    m_exportCancel = std::make_shared<std::atomic<bool>>(false);
+    auto alive = m_alive;
+    const auto liveRemoteNames = m_preview ? m_preview->remoteNameAllocator() : nullptr;
+    const auto remoteNames = liveRemoteNames ? liveRemoteNames->fork() : nullptr;
+    localize_remote_images_async(
+        std::move(html), outDir, default_remote_fetch(), m_exportCancel,
+        [this, alive, outDir, done = std::move(done)](
+            std::string localized, bool cancelled) mutable {
+            auto *task = new StandaloneExportDone{
+                alive->load() ? this : nullptr, alive, std::move(localized),
+                outDir, std::move(done), cancelled};
+            Fl::awake(finishStandaloneExportCb, task);
+        },
+        remoteNames);
     return true;
+}
+
+void MainWindow::finishStandaloneExportCb(void *data)
+{
+    auto *task = static_cast<StandaloneExportDone *>(data);
+    if (!task) return;
+    if (!task->alive->load() || !task->window) {
+        if (task->done) task->done(false, 0);
+        delete task;
+        return;
+    }
+    MainWindow *self = task->window;
+    self->m_exportCancel.reset();
+    bool ok = false;
+    int remaining = 0;
+    if (!task->cancelled) {
+        sanitizeBrowserHtml(task->html);
+        remaining = count_remote_image_srcs(task->html);
+        ok = writeHtmlFileAtomic(task->html, task->outDir + "\\index.html");
+        if (!ok) reportStandaloneWriteError(task->outDir + "\\index.html");
+    }
+    if (task->done) task->done(ok, remaining);
+    delete task;
 }
 
 // 基准【字体名】（如 "Consolas"），不是字号。md_to_html 的 base_font 形参只
@@ -1030,38 +1102,28 @@ void MainWindow::openPreviewImageTarget(const std::string &target)
 
 void MainWindow::openPreviewInBrowser()
 {
-    if (!m_preview || !m_previewActive || !m_preview->hasContent()) return;
+    if (m_exportCancel || !m_preview || !m_previewActive || !m_preview->hasContent()) return;
 
-    Tab* tab = activeTab();
-    const std::string md = activeDocumentText();
-    if (md.empty()) return;
-    const std::string srcPath = (tab && tab->doc) ? tab->doc->filePath() : "";
-
-    // 与导出走同一个函数、同一套判定：预览目录里的 index.html 从此就是
-    // 完整自包含页面，用户事后直接双击该文件也能看到全部图片，不依赖这次
-    // 是否点过菜单。
     std::string outDir = m_previewDir;
     if (outDir.empty()) {
-        outDir = previewTempRoot();
+        outDir = m_tempRootOverride.empty() ? previewTempRoot() : m_tempRootOverride;
         if (outDir.empty()) return;
         outDir += "\\preview";
         CreateDirectoryW(widen(outDir).c_str(), NULL);
     }
 
-    int remoteLeft = 0;
-    if (!writeStandaloneHtml(md, outDir, srcPath, editorFontName(m_cfg),
-                             &remoteLeft))
-        return;
-
-    const std::string path = outDir + "\\index.html";
-    ShellExecuteW(NULL, L"open", widen(path).c_str(), NULL, NULL, SW_SHOWNORMAL);
-
-    if (remoteLeft > 0) {
-        char msg[512];
-        std::snprintf(msg, sizeof(msg), "%s\n\n%d",
-                      I18n::get("export.partial"), remoteLeft);
-        MessageBoxW(NULL, widen(msg).c_str(), L"Pecia", MB_OK | MB_ICONWARNING);
-    }
+    exportHtmlToDirectory(outDir, [outDir](bool ok, int remoteLeft) {
+        if (!ok) return;
+        const std::string path = outDir + "\\index.html";
+        ShellExecuteW(NULL, L"open", widen(path).c_str(), NULL, NULL, SW_SHOWNORMAL);
+        if (remoteLeft > 0) {
+            char msg[512];
+            std::snprintf(msg, sizeof(msg), "%s\n\n%d",
+                          I18n::get("export.partial"), remoteLeft);
+            if (UiBridge *b = uiBridge())
+                b->message("Pecia", msg, I18n::get("dlg.ok"));
+        }
+    });
 }
 
 void MainWindow::cbOpenPreviewInBrowser(Fl_Widget *w, void *data)
@@ -1082,11 +1144,9 @@ void MainWindow::cbOpenPreviewInBrowser(Fl_Widget *w, void *data)
 // 引用是相对预览目录的，搬走就断），输出目录直接就是用户选的位置。
 void MainWindow::exportHtmlToFile()
 {
+    if (m_exportCancel) return;
     Tab *tab = activeTab();
     if (!tab || !tab->doc || !tab->doc->buffer()) return;
-
-    std::string md = activeDocumentText();
-    if (md.empty()) return;
 
     std::string srcPath = tab->doc->filePath();
 
@@ -1145,50 +1205,36 @@ void MainWindow::exportHtmlToFile()
     if (FAILED(hr) || !psiResult) { pfd->Release(); return; }
 
     PWSTR pszPath = nullptr;
-    bool done = false;
-    bool remoteFailed = false;
-    int remoteTotal = 0;
     char chosen[FL_PATH_MAX] = { 0 };
     if (SUCCEEDED(psiResult->GetDisplayName(SIGDN_FILESYSPATH, &pszPath)) && pszPath) {
         WideCharToMultiByte(CP_UTF8, 0, pszPath, -1, chosen, FL_PATH_MAX, nullptr, nullptr);
         CoTaskMemFree(pszPath);
-
-        // 选中的目录 + 文档名 = 最终输出目录。不覆盖已存在的同名目录里的
-        // 旧内容：整个目录本来就是这次导出的产物，重复导出直接覆盖同名
-        // 文件即可（CopyFileW / fopen "wb" 语义），残留的旧图片无害。
-        std::string outDir(chosen);
-        if (!outDir.empty() && outDir.back() != '\\' && outDir.back() != '/') outDir += '\\';
-        outDir += folderName;
-        CreateDirectoryW(widen(outDir).c_str(), NULL);
-
-        // 与"在浏览器中打开"共用 writeStandaloneHtml()：两条路径产出的目录
-        // 结构、文件命名、缺图判定必须逐字一致，否则又会各坏各的。
-        int left = 0;
-        if (writeStandaloneHtml(md, outDir, srcPath, editorFontName(m_cfg),
-                                &left)) {
-            remoteTotal = left;
-            remoteFailed = (remoteTotal > 0);
-            done = true;
-        }
     }
     psiResult->Release();
     pfd->Release();
 
-    if (done) {
-        std::string indexPath = std::string(chosen) + "\\" + folderName + "\\index.html";
-        if (remoteFailed) {
-            // 有图没抓到：明说，别让用户对着缺图的页面猜。用 i18n 的失败
-            // 提示 + 数量，路径放在同一条消息里。
-            char msg[1024];
-            std::snprintf(msg, sizeof(msg), "%s\n\n%d",
-                          I18n::get("export.partial"), remoteTotal);
-            MessageBoxW(NULL, widen(msg).c_str(), widen(indexPath).c_str(),
-                        MB_OK | MB_ICONWARNING);
-        } else {
-            // 全部自包含：只报路径。"导出"的语义是存文件，不代劳打开浏览器。
-            MessageBoxW(NULL, widen(indexPath).c_str(), L"Pecia",
-                        MB_OK | MB_ICONINFORMATION);
-        }
+    if (chosen[0]) {
+        std::string outDir(chosen);
+        if (!outDir.empty() && outDir.back() != '\\' && outDir.back() != '/') outDir += '\\';
+        outDir += folderName;
+        CreateDirectoryW(widen(outDir).c_str(), NULL);
+        const std::string indexPath = outDir + "\\index.html";
+        exportHtmlToDirectory(outDir, [indexPath](bool done, int remoteTotal) {
+            if (!done) return;
+            // 统一窗口：导出结果走 UiBridge 的主题化消息框，原生 MessageBox
+            // 不跟主题、和产品其余对话框割裂。部分远程图未下载时用同一
+            // 窗口报数（export.partial + 剩余数量）。
+            if (UiBridge *b = uiBridge()) {
+                if (remoteTotal > 0) {
+                    char msg[1024];
+                    std::snprintf(msg, sizeof(msg), "%s\n\n%d",
+                                  I18n::get("export.partial"), remoteTotal);
+                    b->message("Pecia", msg, I18n::get("dlg.ok"));
+                } else {
+                    b->message("Pecia", indexPath.c_str(), I18n::get("dlg.ok"));
+                }
+            }
+        });
     }
 }
 

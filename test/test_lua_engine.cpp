@@ -5,6 +5,7 @@
 #include "test_assert.h"
 #include "script/LuaEngine.h"
 #include "core/HostOps.h"
+#include "core/UiBridge.h"
 
 #include <FL/Fl_Text_Buffer.H>
 
@@ -12,6 +13,7 @@
 #include <cstdio>
 #include <chrono>
 #include <string>
+#include <vector>
 
 // ---------------------------------------------------------------------------
 // helpers
@@ -48,6 +50,7 @@ static bool runOk(LuaEngine &e, LuaEditorHost &h, const char *script,
 // ---------------------------------------------------------------------------
 static void test_validate_zero_side_effects();
 static void test_headless_captures_dialogs();
+static void test_ui_dialogs_use_bridge();
 static void test_output_cap();
 static void test_result_cap();
 static void test_nested_run_guard();
@@ -694,25 +697,23 @@ static void test_rex_find_exclusive_to() {
 // lua_api.txt documents colon calls (win:message("hi")); the C functions
 // once read arg1 as the string (dot shape), so every documented colon call
 // failed with "table is not a string". The win table itself is the probe.
+// Clipboard behavior is deliberately not exercised here: EmptyClipboard would
+// destroy non-text formats that a shared desktop may still own, and text alone
+// cannot faithfully restore the previous clipboard. API registration is pinned
+// by the type smoke above; colon dispatch is pinned by win:message below.
 static void test_win_colon_call() {
-    {
+    auto checkMessage = [](const char *script, const char *text) {
         Fixture f("x");
-        std::string err;
-        CHECK(runOk(f.engine, f.host,
-            "local w = win\nw:clipboard_set('claude3')\nreturn w:clipboard_get()",
-            nullptr, &err));
-        CHECK(f.text() == "claude3");
-        if (!err.empty()) fprintf(stderr, "win colon err: %s\n", err.c_str());
-    }
-    {   // dot form must keep working (built-in scripts use it)
-        Fixture f("x");
-        std::string err;
-        CHECK(runOk(f.engine, f.host,
-            "win.clipboard_set('claude4')\nreturn win.clipboard_get()",
-            nullptr, &err));
-        CHECK(f.text() == "claude4");
-        if (!err.empty()) fprintf(stderr, "win dot err: %s\n", err.c_str());
-    }
+        std::string out, err;
+        LuaRunOptions opts;
+        opts.headless = true;
+        CHECK(f.engine.run(script, f.host, &out, &err,
+                           nullptr, nullptr, nullptr, &opts));
+        CHECK(err.empty());
+        CHECK(out == std::string("[win:message] ") + text + "\n");
+    };
+    checkMessage("local w = win\nw:message('claude3')", "claude3");
+    checkMessage("win.message('claude4')", "claude4");
 }
 
 static void test_rex_match() {
@@ -785,6 +786,7 @@ static void run_all() {
     // m025: engine-facing capabilities
     test_validate_zero_side_effects();
     test_headless_captures_dialogs();
+    test_ui_dialogs_use_bridge();
     test_output_cap();
     test_result_cap();
     test_nested_run_guard();
@@ -889,6 +891,73 @@ static void test_headless_captures_dialogs() {
     CHECK(res.applied);
 }
 
+namespace {
+
+// Records what the engine asked the UI to show. The non-headless win dialogs
+// must go through the UiBridge seam (the app's themed ConfirmDialog family):
+// the old native MessageBox ignored the app theme and ignored this bridge,
+// so a script-driven message looked nothing like the rest of the product.
+class RecordingBridge : public UiBridge {
+public:
+    void message(const char *title, const char *msg, const char *button) override {
+        messages.push_back(std::string(title ? title : "") + "|" +
+                           (msg ? msg : "") + "|" + (button ? button : ""));
+    }
+    ConfirmChoice confirm(const char *, const char *msg, const char *,
+                          const char *, const char *) override {
+        confirms.push_back(msg ? msg : "");
+        return nextChoice;
+    }
+    std::vector<std::string> messages;
+    std::vector<std::string> confirms;
+    ConfirmChoice nextChoice = ConfirmChoice::First;
+};
+
+} // namespace
+
+// Non-headless win dialogs route through the bridge; Yes/No maps First->true.
+static void test_ui_dialogs_use_bridge() {
+    Fixture f("doc");
+    std::string err;
+    LuaRunResult res;
+    {
+        RecordingBridge bridge;
+        setUiBridge(&bridge);
+        const bool ok = f.engine.run(
+            "win:message('hello ui') local q = win:question('go?') "
+            "return (q and 'yes' or 'no')",
+            f.host, nullptr, &err, nullptr, nullptr, &res, nullptr);
+        setUiBridge(nullptr);
+        CHECK(ok);
+        CHECK(bridge.messages.size() == 1);
+        CHECK(bridge.confirms.size() == 1);
+        if (bridge.messages.size() == 1)
+            CHECK(bridge.messages[0].find("hello ui") != std::string::npos);
+        if (bridge.confirms.size() == 1)
+            CHECK(bridge.confirms[0] == "go?");
+        CHECK(res.result == "yes");
+    }
+    {
+        RecordingBridge bridge;
+        bridge.nextChoice = ConfirmChoice::Second;
+        setUiBridge(&bridge);
+        const bool ok = f.engine.run("return (win:question('again?') and 'yes' or 'no')",
+                                     f.host, nullptr, &err, nullptr, nullptr, &res, nullptr);
+        setUiBridge(nullptr);
+        CHECK(ok);
+        CHECK(res.result == "no");
+    }
+    {
+        // No bridge installed: the message is a silent no-op and the
+        // question answers "no" - it must never fall back to a blocking
+        // native box (that would hang this test process).
+        const bool ok = f.engine.run("win:message('quiet') return (win:question('q') and 'yes' or 'no')",
+                                     f.host, nullptr, &err, nullptr, nullptr, &res, nullptr);
+        CHECK(ok);
+        CHECK(res.result == "no");
+    }
+}
+
 // output cap: print sink clamps at outputCap and flags truncation.
 static void test_output_cap() {
     Fixture f("doc");
@@ -933,7 +1002,7 @@ static void test_nested_run_guard() {
     // an earlier test may have left a deny-write gate installed; the point
     // of THIS test is engine re-entry, not the permission gate (dispatch
     // fails safe with no gate, so install an allow-all one)
-    reg.setWriteGate([] { return true; });
+    reg.setWriteGate([](const std::string &) { return true; });
     reg.add({"test.nest", "re-enter the engine", {}, OpPerm::Exec,
              [](const std::map<std::string, OpValue> &) -> OpOutcome {
                  std::string e2;

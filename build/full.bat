@@ -10,7 +10,7 @@ REM   [3/7] 3_patch.bat          apply main/patches/ into .thirdparty/
 REM   [4/7] 4_build_rust.bat     cargo fetch + build the 2 Rust FFI static libs
 REM   [5/7] 5_build_pecia.bat    build FLTK
 REM   [6/7] 5_build_pecia.bat    configure + build Pecia -> build/*.exe
-REM   [7/7] 5_build_pecia.bat    run the unit tests (ctest) - acts as a GATE
+REM   [7/7] 5_build_pecia.bat    run all unit tests incl. GUI - acts as a GATE
 REM
 REM Steps 5-7 all live in 5_build_pecia.bat because they share one CMake tree.
 REM Step 7 is a gate, not a report: a failing test makes 5_build_pecia.bat
@@ -27,23 +27,21 @@ REM Flags this script sets for its children:
 REM   PECIA_CHAINED=1      suppress intermediate "press any key" prompts
 REM   PECIA_SKIP_PATCH=1   5_build_pecia.bat must not re-run 3_patch.bat
 REM   PECIA_SKIP_RUST=1    5_build_pecia.bat must not re-run 4_build_rust.bat
+REM   PECIA_GUI_TESTS=1    release pipeline runs the full 37-test gate
+REM   PECIA_MCP_GATE=1     the mcp_stdio gate performs a real Pecia handshake
 REM
-REM NOTE: "setlocal enabledelayedexpansion" is deliberately placed AFTER the
-REM PECIA_* flags are set, and NEVER paired with a bare "endlocal" on the happy
-REM path: the child scripts must still see the flags while they run. The flags
-REM live in the environment block that "setlocal" copied, so they are visible to
-REM every "call" below. The single endlocal at the end restores the previous
-REM environment (dropping the flags) once everything has finished.
-REM ============================================================================
+REM The flags are set inside this script's own setlocal scope. Child scripts
+REM inherit them, while the caller's environment is restored at endlocal.
+REM Delayed expansion is also required for the error checks below: inside a
+REM "for" block, "%ERRORLEVEL%" is expanded once at parse time and would keep
+REM the value from before the call.
+setlocal enabledelayedexpansion
 
 set "PECIA_CHAINED=1"
+set "PECIA_GUI_TESTS=1"
+set "PECIA_MCP_GATE=1"
 set "PECIA_SKIP_PATCH=1"
 set "PECIA_SKIP_RUST=1"
-
-REM Delayed expansion is required for the error check below: inside a "for"
-REM block "%ERRORLEVEL%" is expanded once at parse time and would keep the value
-REM from before the call. "!ERRORLEVEL!" is read at execution time.
-setlocal enabledelayedexpansion
 
 echo ##################################################
 echo #  Pecia - wan zheng gou jian liu cheng

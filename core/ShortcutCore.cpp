@@ -244,6 +244,16 @@ const std::string *ShortcutRegistry::find(int key, unsigned mods) const {
     return nullptr;
 }
 
+bool ShortcutRegistry::boundTo(const std::string &id, int key, unsigned mods) const {
+    if (id.empty() || !key) return false;
+    const unsigned mask = FL_CTRL | FL_SHIFT | FL_ALT | FL_META;
+    const unsigned want = mods & mask;
+    for (const auto &e : m_entries) {
+        if (e.id == id && e.key == key && (e.mods & mask) == want) return true;
+    }
+    return false;
+}
+
 std::string ShortcutRegistry::conflictWith(int key, unsigned mods,
                                            const std::string &exceptId) const {
     const unsigned mask = FL_CTRL | FL_SHIFT | FL_ALT | FL_META;
@@ -283,7 +293,8 @@ const ShortcutAction g_shortcutActions[] = {
     // window ignores them):
     { "win.button.run",   "shortcut.loc.button", "shortcut.button.run",   FL_Enter, FL_CTRL, SG_WINDOW },
     { "win.button.clear", "shortcut.loc.button", "shortcut.button.clear", 0, 0, SG_WINDOW },
-    { "win.button.ok",    "shortcut.loc.button", "shortcut.button.ok",    0, 0, SG_WINDOW },
+    { "win.button.ok",    "shortcut.loc.button", "shortcut.button.ok",
+      FL_Enter, FL_CTRL, SG_WINDOW },
 };
 
 const int g_shortcutActionCount =
@@ -302,7 +313,7 @@ static bool s_dialogOkLoaded = false;
 static const ShortcutCombo &dialogOkCombo() {
     if (!s_dialogOkLoaded) {
         s_dialogOkLoaded = true;
-        Config cfg;
+        Config cfg(Config::ReadOnlyProbe{});
         // getShortcut() returns "" for BOTH "cleared by the user" and
         // "absent" - Config.h requires gating on hasKey() to tell them
         // apart. Absent: keep the built-in Ctrl+Enter default;

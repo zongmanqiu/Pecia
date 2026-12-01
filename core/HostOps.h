@@ -9,9 +9,9 @@
 // Threading: handlers run on the UI thread only. Core code and worker
 // threads call HostRegistry::dispatch(), which marshals through the
 // executor installed by the UI layer (the in-process host-op queue's
-// awake+cv pattern) and enforces the permission gate centrally: Write
-// operations fail with PERM_DENIED while the active document is
-// edit-locked / read-only, before any handler runs.
+// awake+cv pattern) and enforces the permission gate centrally before any
+// handler runs. The UI gate may allow file-only saves while editing is
+// locked, but never while the document itself is read-only.
 //
 // No FLTK includes here (core-layer rule).
 #pragma once
@@ -70,9 +70,9 @@ private:
     std::map<std::string, OpValue> m_;
 };
 
-// Permission class. Read needs nothing; Write is gated on the active
-// document being editable (isEditable(): read-only flag OR preview lock);
-// Exec runs scripts and is always gated the same way as Write.
+// Permission class. Read needs nothing; Write and Exec are gated on the
+// active document. The gate receives the op name so file-only saves can be
+// allowed under a preview edit lock without weakening the read-only flag.
 //
 // Unset is NOT a permission class: it marks "the registrant did not declare
 // one". The write gate is the ONLY enforcement point of the whole host
@@ -90,6 +90,8 @@ struct OpOutcome {
     static OpOutcome success(OpValue v) { OpOutcome o; o.ok = true; o.value = std::move(v); return o; }
     static OpOutcome fail(const std::string &e) { OpOutcome o; o.err = e; return o; }
 };
+
+bool hostFilePathAllowed(const std::string &path, std::string *why = nullptr);
 
 struct OpArg {
     std::string name;          // value (was const-ref-to-temporary: dangled)
@@ -113,6 +115,9 @@ using UiExecutor = std::function<void(void (*)(void *), void *)>;
 
 class HostRegistry {
 public:
+    struct Ticket;
+    using TicketPtr = std::shared_ptr<Ticket>;
+
     // Register once at startup.
     //
     // Duplicate names: the SAME owner registering a name twice is a hard
@@ -175,7 +180,7 @@ public:
     // Install how work reaches the UI thread. Passing an empty executor
     // restores direct (same-thread) call mode.
     void setUiExecutor(UiExecutor exec);
-    void setWriteGate(std::function<bool()> gate);  // true => writes allowed
+    void setWriteGate(std::function<bool(const std::string &)> gate);  // true => op allowed
 
     // Evaluate the write gate. UI-THREAD ONLY: the closure reads UI state
     // (active tab, document editability) that the UI thread mutates without
@@ -183,7 +188,7 @@ public:
     // routes every Write/Exec op through this on the executor thread instead.
     // No gate installed => false: an un-armed host must fail safe, not fail
     // open.
-    bool evalWriteGateUi();
+    bool evalWriteGateUi(const std::string &opName);
 
     // How long a marshalled call waits for the UI thread before answering
     // "internal: ui thread timeout". Default 30 s (production); the gate in
@@ -196,18 +201,25 @@ public:
     // Lookup, argument presence/shape validation, permission gate, then
     // execute via the UI executor. Never throws.
     // Marshalled calls wait up to 30 s; on timeout the answer is
-    // "internal: ui thread timeout" and the request **may still run later**
-    // (the queue cannot be cancelled). The packet is shared between both
-    // sides, so a late tick cannot touch freed memory - callers must not
-    // assume a timeout means the operation never happened. The registry must
-    // outlive a queued call: true for the process singleton, and a local
-    // registry in a test has to drain its queue before it goes away.
+    // "internal: ui thread timeout" and the request **may still run later**.
+    // A caller that needs to stop a queued request can keep the output ticket
+    // and call cancel(): only a packet that has not started can be stopped.
+    // The packet is shared between both sides, so a late tick cannot touch
+    // freed memory - callers must not assume a timeout means the operation
+    // never happened. The registry must outlive a queued call: true for the
+    // process singleton, and a local registry in a test has to drain its queue
+    // before it goes away.
     //
     // THREADING: everything the marshalled call needs is resolved and
     // COPIED under mu_ before the lock is released - no pointer into the
     // registry is dereferenced after that point (the registry may be torn
     // down by a concurrent removeAll() while the call is in flight).
-    OpOutcome dispatch(const std::string &name, const std::map<std::string, OpValue> &args);
+    OpOutcome dispatch(const std::string &name, const std::map<std::string, OpValue> &args,
+                       TicketPtr *ticket = nullptr);
+
+    // Cancel only a packet that has not started. Running and completed
+    // operations return false: their side effects cannot be taken back.
+    bool cancel(const TicketPtr &ticket);
 
     // Lightweight per-op counters (call count, failures) for diagnostics.
     struct Stats { unsigned long calls = 0; unsigned long failures = 0; };
@@ -230,6 +242,6 @@ private:
     std::vector<Entry *> entries_;            // live index, sorted by name
     const void *defaultOwner_ = nullptr;
     UiExecutor executor_;
-    std::function<bool()> writeGate_;
+    std::function<bool(const std::string &)> writeGate_;
     std::atomic<double> uiWaitSeconds_{30.0};
 };

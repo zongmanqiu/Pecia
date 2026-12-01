@@ -44,7 +44,7 @@ int MainWindow::findTabByPath(const char *path) const {
 }
 
 // --------------------------------------------------------------------------
-// Tab right-click context menu (see MainWindow::handle FL_RIGHT_MOUSE).
+// Tab right-click context menu (wired from TitleBar).
 // --------------------------------------------------------------------------
 
 void MainWindow::showTabContextMenu(int tabIndex) {
@@ -84,6 +84,7 @@ void MainWindow::closeOtherTabs(int keepIndex) {
         m_tabs->remove(t.page);
         delete t.page;
         delete t.doc;
+        retireDraft(t);
     }
 
     switchToTab(keepIndex);
@@ -265,6 +266,7 @@ int MainWindow::addTab(Document *doc, const char * /*label*/) {
     // 新标签也要跟当前模式对齐：仅预览时补锁；normalize 若关掉了预览，
     // 这里把焦点交还编辑器（理由同 switchToTab）。
     syncEditLock();
+    syncEditMenuReadOnly();
     if (m_previewOnly) {
         if (m_preview && m_preview->view()) Fl::focus(m_preview->view());
     } else {
@@ -460,7 +462,13 @@ void MainWindow::switchToTab(int index) {
 
     updateTitle();
     updateStatusBar();
+    syncEditMenuReadOnly();
     syncTitleBar();
+    if (!m_tabsList[index].doc->filePath()[0] &&
+        m_tabsList[index].doc->isDirty() &&
+        (m_tabsList[index].draftId.empty() ||
+         m_tabsList[index].draftContentRev != m_tabsList[index].doc->contentRev()))
+        scheduleDraftSave();
 }
 
 void MainWindow::updateTabLabel(int index) {

@@ -30,7 +30,8 @@ class Theme;
 
 class AIChatPane : public Fl_Group {
 public:
-    AIChatPane(Config *appCfg, const Theme *theme, int w, int h);
+    AIChatPane(Config *appCfg, const Theme *theme, int w, int h,
+               const std::wstring &logPath = {});
     ~AIChatPane() override;
 
     // Re-read I18n strings after a language change (called from the
@@ -55,6 +56,7 @@ public:
     // the column floor used to be a hardcoded 320px that FOUR buttons needed
     // (m040 shrank the row to two), and a number cannot follow translations.
     int minRowWidth() const;
+    const std::wstring &logPath() const { return m_logPath; }
 
     // MainWindow forwards FL_SHORTCUT/FL_KEYDOWN here while the pane is
     // visible AND holds the keyboard: FLTK sends shortcuts to the top-level
@@ -81,6 +83,8 @@ public:
     void resize(int X, int Y, int W, int H) FL_OVERRIDE;
 
 private:
+    friend class AIChatPaneTestAccess;
+
     static void cbSend(Fl_Widget *, void *);
     static void cbClear(Fl_Widget *, void *);
 
@@ -94,7 +98,7 @@ private:
     // --- 历史落盘（照 script.last.txt 的模式：纯文本文件，不进 INI）------
     // exe 同级 ai_chat.txt，追加式日志：每条消息发送/收到时立即落盘，
     // "清除"才清空——不点清除就不消失。格式与解析见 AIChat/AiChatLog.h。
-    static std::wstring chatLogPath();
+    const std::wstring &chatLogPath() const { return m_logPath; }
     void appendChatFile(const char *role, const std::string &text);
     void loadChatLog();
 
@@ -132,6 +136,7 @@ private:
 
     Config    *m_appCfg;
     const Theme *m_theme;     // owned by MainWindow, never deleted here
+    std::wstring m_logPath;
 
     Fl_Text_Display *m_chatDisp = nullptr;
     Fl_Text_Buffer  *m_chatBuf = nullptr;
@@ -140,6 +145,7 @@ private:
     Fl_Button *m_sendBtn = nullptr, *m_clearBtn = nullptr;
 
     std::vector<std::pair<std::string, std::string>> m_history;
+    std::size_t m_loadOmitted = 0;  // log entries older than the 100-message replay cap
     bool        m_busy = false;
 
     // Cancellation flag for the in-flight AI request. Shared ownership with

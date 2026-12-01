@@ -41,6 +41,10 @@
 #include <FL/Fl_Button.H>
 #include <cstdlib>   // getenv(PECIA_UI_SHOT)
 #include <chrono>
+#include <cstdint>
+#include <fstream>
+#include <iterator>
+#include <string>
 
 #include <cstdio>
 #include <vector>
@@ -97,6 +101,18 @@ struct UiSmokeAccess {
         return d.comboText(d.m_rows[row].combo);
     }
     static size_t shortcutRowCount(const ShortcutDialog &d) { return d.m_rows.size(); }
+    static size_t shortcutConflictCount(const ShortcutDialog &d) {
+        size_t n = 0;
+        for (const ShortcutDialog::RowState &row : d.m_rows)
+            if (row.conflict) ++n;
+        return n;
+    }
+    static void shortcutStartRecording(ShortcutDialog &d, size_t row) {
+        if (row < d.m_widgets.size()) d.onRowComboClicked(d.m_widgets[row]);
+    }
+    static int shortcutHandleEvent(ShortcutDialog &d, size_t row, int event) {
+        return d.handleRowEvent(row, event);
+    }
 
     // FontDialog ----------------------------------------------------------
     static void fontSetSearch(FontDialog &d, const char *q) { d.m_search->value(q); d.rebuildList(); }
@@ -109,6 +125,51 @@ struct UiSmokeAccess {
 };
 
 namespace {
+
+struct HostConfigState {
+    bool exists = false;
+    std::filesystem::file_time_type lastWrite{};
+    std::uintmax_t size = 0;
+    std::string content;
+};
+
+void removeTestDir(const std::filesystem::path &path) {
+    for (int attempt = 0; attempt < 20; ++attempt) {
+        std::error_code ec;
+        std::filesystem::remove_all(path, ec);
+        if (!ec && !std::filesystem::exists(path, ec)) return;
+        Sleep(50);
+    }
+    std::error_code ec;
+    const bool gone = !std::filesystem::exists(path, ec);
+    CHECK(!ec);
+    CHECK(gone);
+}
+
+HostConfigState captureHostConfigState(const std::filesystem::path &path) {
+    HostConfigState state;
+    std::error_code ec;
+    state.exists = std::filesystem::exists(path, ec);
+    if (ec || !state.exists) return state;
+    state.lastWrite = std::filesystem::last_write_time(path, ec);
+    if (ec) {
+        state.exists = false;
+        return state;
+    }
+    state.size = std::filesystem::file_size(path, ec);
+    if (ec) {
+        state.exists = false;
+        return state;
+    }
+    std::ifstream in(path, std::ios::binary);
+    if (!in) {
+        state.exists = false;
+        return state;
+    }
+    state.content.assign((std::istreambuf_iterator<char>(in)),
+                          std::istreambuf_iterator<char>());
+    return state;
+}
 
 // Temporary config directory so the data-flow tests never touch the real
 // settings.ini. Returns a canonical string usable by Config.
@@ -258,7 +319,9 @@ void runOpenTest() {
 // test friend). Uses an isolated temp Config so the real settings.ini is never
 // touched.
 void runDataFlowTest() {
-    Config cfg(testConfigDir());                        // isolated config dir
+    const std::filesystem::path configDir = testConfigDir();
+    {
+    Config cfg(configDir);
     initLayoutHeights(cfg);
     Theme theme;
     theme.load(cfg);
@@ -530,6 +593,27 @@ void runDataFlowTest() {
     // The CHECKs above are this section's assertions; no trailing placeholder.
     (void)0;
 
+    // ── Windows 录制覆盖：FL_KEYBOARD 与 FL_KEYDOWN 同值 ──────────────────
+    {
+        std::vector<ShortcutDialogRow> rows;
+        ShortcutDialogRow a;
+        a.id = "win.pin"; a.name = "Pin"; a.group = SG_WINDOW;
+        a.defKey = 0; a.defMods = 0;
+        rows.push_back(a);
+        ShortcutDialog dlg(520, 560, "flow-shortcut-record", &cfg, &theme, fs);
+        dlg.setRows(rows);
+
+        UiSmokeAccess::shortcutStartRecording(dlg, 0);
+        Fl::e_keysym = 'k';
+        Fl::e_state = FL_CTRL;
+        CHECK(UiSmokeAccess::shortcutHandleEvent(dlg, 0, FL_KEYBOARD) == 1);
+        Fl::e_keysym = 0;
+        Fl::e_state = 0;
+        CHECK(UiSmokeAccess::shortcutComboText(dlg, 0) == "Ctrl+K");
+    }
+    // The CHECKs above are this section's assertions; no trailing placeholder.
+    (void)0;
+
     // ── FontDialog: real system enumeration + search + mono filter + commit.
     // Construction alone exercises Fl::set_fonts("*") and the attr/@-prefix
     // filters for every installed face.
@@ -558,6 +642,8 @@ void runDataFlowTest() {
     }
     // The CHECKs above are this section's assertions; no trailing placeholder.
     (void)0;
+    }
+    removeTestDir(configDir);
 }
 
 } // namespace
@@ -590,8 +676,39 @@ int main() {
     Fl::scheme("gtk+");
     ui::g_smokeMode = true;   // no blocking modal loops during the smoke test
 
+    wchar_t exePath[MAX_PATH]{};
+    const DWORD exeLen = GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+    std::filesystem::path hostSettings;
+    if (exeLen != 0 && exeLen < MAX_PATH) {
+        hostSettings = std::filesystem::path(exePath).parent_path() / "settings.ini";
+    }
+    HostConfigState settingsBefore;
+    if (!hostSettings.empty()) settingsBefore = captureHostConfigState(hostSettings);
+
+    std::filesystem::path smokeConfigDir =
+        std::filesystem::temp_directory_path() /
+        ("pecia_ui_smoke_default_" + std::to_string(::GetCurrentProcessId()) +
+         "_" + std::to_string(::GetTickCount64()));
+    std::error_code smokeConfigEc;
+    std::filesystem::create_directories(smokeConfigDir, smokeConfigEc);
+    CHECK(!smokeConfigEc);
+    Config::setDefaultDirForTests(smokeConfigDir);
+
     runOpenTest();
     runDataFlowTest();
+
+    Config::setDefaultDirForTests({});
+    removeTestDir(smokeConfigDir);
+
+    if (!hostSettings.empty()) {
+        const HostConfigState settingsAfter = captureHostConfigState(hostSettings);
+        CHECK(settingsBefore.exists == settingsAfter.exists);
+        if (settingsBefore.exists && settingsAfter.exists) {
+            CHECK(settingsBefore.lastWrite == settingsAfter.lastWrite);
+            CHECK(settingsBefore.size == settingsAfter.size);
+            CHECK(settingsBefore.content == settingsAfter.content);
+        }
+    }
 
     if (test::failCount() == 0) {
         printf("test_ui_smoke: all windows opened and data flows verified\n");

@@ -9,7 +9,11 @@
 
 #include <FL/Fl_Text_Buffer.H>
 
+#include <algorithm>
+#include <chrono>
 #include <cstring>
+#include <string>
+#include <vector>
 
 // Editor needs a SettingsProvider for URL detection; a null provider
 // means "URL detection enabled" (updateUrlHighlight only skips when a
@@ -126,6 +130,187 @@ static void test_clear_restores_styles() {
     destroyEditor(ed);
 }
 
+struct EditCapture {
+    int pos = -1;
+    int inserted = 0;
+    int deleted = 0;
+};
+
+static void captureEdit(int pos, int nInserted, int nDeleted,
+                        int, const char *, void *arg)
+{
+    auto *capture = static_cast<EditCapture *>(arg);
+    capture->pos = pos;
+    capture->inserted = nInserted;
+    capture->deleted = nDeleted;
+}
+
+static void test_incremental_edit_preserves_styles()
+{
+    {
+        Editor *ed = makeEditor("https://a x");
+        ed->setLineHighlight(true);
+        Fl_Text_Buffer *buf = ed->buffer();
+        buf->insert(8, "b", 1);
+        ed->insert_position(9);
+        ed->syncLineHighlightBuffer(8, 1, 0);
+        const char *s = ed->debugStyleString();
+        CHECK_EQ(ed->debugStyleLength(), 12);
+        for (int i = 0; i < 10; ++i) CHECK(s[i] == 'E');
+        CHECK(s[10] == 'B');
+        destroyEditor(ed);
+    }
+    {
+        Editor *ed = makeEditor("aa\nbb\ncc");
+        ed->setLineHighlight(true);
+        Fl_Text_Buffer *buf = ed->buffer();
+        buf->insert(1, "X\nhttps://z", 11);
+        ed->insert_position(2);
+        ed->syncLineHighlightBuffer(1, 11, 0);
+        CHECK_EQ(ed->debugStyleLength(), 19);
+        const char *s = ed->debugStyleString();
+        CHECK(s[0] == 'B' && s[1] == 'B');
+        CHECK(s[2] == 'A');
+        for (int i = 3; i < 12; ++i) CHECK(s[i] == 'C');
+        destroyEditor(ed);
+    }
+    {
+        Editor *ed = makeEditor("aa\nbb");
+        ed->setLineHighlight(true);
+        Fl_Text_Buffer *buf = ed->buffer();
+        buf->remove(2, 3);
+        ed->insert_position(2);
+        ed->syncLineHighlightBuffer(2, 0, 1);
+        CHECK_EQ(ed->debugStyleLength(), 4);
+        for (int i = 0; i < 4; ++i) CHECK(ed->debugStyleString()[i] == 'B');
+        destroyEditor(ed);
+    }
+    {
+        Editor *ed = makeEditor("ab\ncd");
+        ed->setLineHighlight(true);
+        Fl_Text_Buffer *buf = ed->buffer();
+        EditCapture capture;
+        buf->add_modify_callback(captureEdit, &capture);
+        buf->insert(1, "\xE4\xB8\xAD", 3);
+        ed->insert_position(capture.pos + capture.inserted);
+        ed->syncLineHighlightBuffer(capture.pos, capture.inserted, capture.deleted);
+        CHECK_EQ(ed->debugStyleLength(), 8);
+        buf->undo();
+        ed->insert_position(capture.pos + capture.inserted);
+        ed->syncLineHighlightBuffer(capture.pos, capture.inserted, capture.deleted);
+        CHECK_EQ(ed->debugStyleLength(), 5);
+        buf->redo();
+        ed->insert_position(capture.pos + capture.inserted);
+        ed->syncLineHighlightBuffer(capture.pos, capture.inserted, capture.deleted);
+        CHECK_EQ(ed->debugStyleLength(), 8);
+        buf->remove_modify_callback(captureEdit, &capture);
+        destroyEditor(ed);
+    }
+    {
+        Editor *ed = makeEditor("https://a\nx\nq");
+        ed->setLineHighlight(true);
+        Fl_Text_Buffer *buf = ed->buffer();
+        buf->insert(12, "z", 1);
+        ed->insert_position(13);
+        ed->syncLineHighlightBuffer(12, 1, 0);
+        const char *s = ed->debugStyleString();
+        for (int i = 0; i < 9; ++i) CHECK(s[i] == 'C');
+        CHECK(s[9] == 'A' && s[10] == 'A' && s[11] == 'A');
+        CHECK(s[12] == 'B' && s[13] == 'B');
+        destroyEditor(ed);
+    }
+    {
+        Editor *ed = makeEditor("https://a x");
+        ed->refreshUrlHighlight();
+        Fl_Text_Buffer *buf = ed->buffer();
+        buf->insert(8, "b", 1);
+        ed->insert_position(9);
+        ed->refreshUrlHighlight(8, 1, 0);
+        const char *s = ed->debugStyleString();
+        for (int i = 0; i < 10; ++i) CHECK(s[i] == 'C');
+        CHECK(s[10] == 'A' && s[11] == 'A');
+        destroyEditor(ed);
+    }
+}
+
+static std::string sizedText(size_t bytes);
+
+static void test_cursor_style_work_is_localized()
+{
+    Editor *ed = makeEditor(sizedText(2u << 20).c_str());
+    ed->setLineHighlight(true);
+    ed->insert_position(0);
+    ed->updateLineHighlight();
+    ed->insert_position(1 << 20);
+    ed->resetDebugStyleWork();
+    ed->updateLineHighlight();
+    const Editor::StyleWork work = ed->debugStyleWork();
+    std::fprintf(stderr, "cursor style work: fill=%llu copy=%llu scan=%llu\n",
+                 work.filledBytes, work.copiedBytes, work.scannedBytes);
+    CHECK(work.filledBytes + work.copiedBytes + work.scannedBytes <= 8 * 1024);
+    destroyEditor(ed);
+}
+
+static std::string sizedText(size_t bytes)
+{
+    std::string out;
+    out.reserve(bytes);
+    const std::string line(63, 'x');
+    while (out.size() < bytes) {
+        out += line;
+        out += '\n';
+    }
+    out.resize(bytes);
+    return out;
+}
+
+static void test_edit_style_work_is_localized()
+{
+    const size_t sizes[] = {1u << 20, (2u << 20) + 1, 16u << 20};
+    std::vector<double> perEdit;
+    for (size_t bytes : sizes) {
+        Editor *ed = makeEditor(sizedText(bytes).c_str());
+        ed->setLineHighlight(true);
+        Fl_Text_Buffer *buf = ed->buffer();
+        const int pos = static_cast<int>(bytes / 2);
+        buf->insert(pos, "q", 1);
+        ed->insert_position(pos + 1);
+        ed->syncLineHighlightBuffer(pos, 1, 0);
+        buf->remove(pos, pos + 1);
+        ed->insert_position(pos);
+        ed->syncLineHighlightBuffer(pos, 0, 1);
+
+        ed->resetDebugStyleWork();
+        std::vector<double> elapsed;
+        elapsed.reserve(100);
+        for (int i = 0; i < 100; ++i) {
+            const auto begin = std::chrono::steady_clock::now();
+            buf->insert(pos, "q", 1);
+            ed->insert_position(pos + 1);
+            ed->syncLineHighlightBuffer(pos, 1, 0);
+            buf->remove(pos, pos + 1);
+            ed->insert_position(pos);
+            ed->syncLineHighlightBuffer(pos, 0, 1);
+            const auto end = std::chrono::steady_clock::now();
+            elapsed.push_back(std::chrono::duration<double, std::milli>(end - begin).count());
+        }
+        const Editor::StyleWork work = ed->debugStyleWork();
+        const unsigned long long total = work.filledBytes + work.copiedBytes + work.scannedBytes;
+        const unsigned long long budget = 200ull * (4ull * 1024 + 4ull * 64);
+        std::fprintf(stderr, "style work %zu MiB: fill=%llu copy=%llu scan=%llu\n",
+                     bytes >> 20, work.filledBytes, work.copiedBytes, work.scannedBytes);
+        CHECK(ed->debugStyleLength() == static_cast<int>(bytes));
+        CHECK(total <= budget);
+        std::sort(elapsed.begin(), elapsed.end());
+        perEdit.push_back(elapsed[94]);
+        std::fprintf(stderr, "style p95 %zu MiB: %.3f ms\n",
+                     bytes >> 20, elapsed[94]);
+        destroyEditor(ed);
+    }
+    CHECK(perEdit[2] <= perEdit[0] * 1.5 + 1.0);
+    CHECK(perEdit[2] <= 16.0);
+}
+
 int main() {
     test_marks_matches();
     test_case_sensitive();
@@ -133,6 +318,9 @@ int main() {
     test_url_styles();
     test_cursor_leaves_url_line_keeps_underline();
     test_clear_restores_styles();
+    test_incremental_edit_preserves_styles();
+    test_cursor_style_work_is_localized();
+    test_edit_style_work_is_localized();
     int fails = test::failCount();
     std::fprintf(stderr, "%d checks, %d failures\n",
                  test::checkCount(), fails);

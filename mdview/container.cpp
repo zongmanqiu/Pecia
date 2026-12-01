@@ -16,9 +16,11 @@
 #include <cmath>      // floorf()：边框像素量化
 #include <cstdio>
 #include <cstdlib>    // getenv：PECIA_PROFILE
+#include <atomic>
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <mutex>
 #include <new>
 #include <sstream>
 #include <thread>
@@ -219,6 +221,17 @@ static unsigned char* stbi_load_utf8(const char* path, int* x, int* y, int* comp
 
 // ==================== MyContainer ====================
 
+struct MyContainer::RemoteGenerationState {
+    std::atomic<bool> valid{true};
+    int pending = 0; // UI thread only
+};
+
+static std::mutex &remotePublishMutex()
+{
+    static std::mutex mutex;
+    return mutex;
+}
+
 MyContainer::MyContainer() = default;
 
 void MyContainer::set_document(const std::shared_ptr<litehtml::document>& doc)
@@ -228,6 +241,12 @@ void MyContainer::set_document(const std::shared_ptr<litehtml::document>& doc)
 
 void MyContainer::clear_images()
 {
+    {
+        std::lock_guard<std::mutex> lock(remotePublishMutex());
+        if (m_remoteState) m_remoteState->valid.store(false);
+        m_remoteState.reset();
+    }
+    m_remoteNames->clear();
     // 清除图片缓存：GIF 帧指针与 m_gifs 的 gif->image 是同一指针，
     // 必须跳过（否则双删崩溃），由下方 m_gifs 循环统一删除。
     // 注意：此循环必须在 m_gifs 删除/clear 之前执行——若先清 m_gifs，
@@ -590,6 +609,7 @@ static Fl_Image* unsupportedImage()
 // 远程图片异步下载：线程完成后经 Fl::awake 回主线程
 struct MyContainer::RemoteDone {
     std::weak_ptr<MyContainer> wc;
+    std::shared_ptr<RemoteGenerationState> state;
     std::string url;        // 原始 URL（缓存 key）
     std::string cache_file; // 下载到的本地文件
 };
@@ -597,6 +617,7 @@ struct MyContainer::RemoteDone {
 // 远程下载失败（URLDownloadToFile 失败）→ 主线程显示占位
 struct MyContainer::RemoteFail {
     std::weak_ptr<MyContainer> wc;
+    std::shared_ptr<RemoteGenerationState> state;
     std::string url;
 };
 
@@ -606,10 +627,17 @@ void MyContainer::remote_download_fail_cb(void* data)
     if (!task) return;
     std::shared_ptr<MyContainer> self = task->wc.lock();
     if (self) {
+        const bool current = task->state->valid.load() &&
+                             task->state == self->m_remoteState;
+        if (task->state->pending > 0) --task->state->pending;
+        if (!current) {
+            delete task;
+            return;
+        }
         self->m_images[task->url] = unsupportedImage();
         if (self->m_remote_done_cb) self->m_remote_done_cb();
-        if (self->m_pendingRemoteDownloads > 0) --self->m_pendingRemoteDownloads;
-        if (self->m_pendingRemoteDownloads == 0 && self->m_remote_settled_cb)
+        if (task->state->valid.load() && task->state == self->m_remoteState &&
+            task->state->pending == 0 && self->m_remote_settled_cb)
             self->m_remote_settled_cb();
     }
     delete task;
@@ -621,6 +649,13 @@ void MyContainer::remote_download_done_cb(void* data)
     if (!task) return;
     std::shared_ptr<MyContainer> self = task->wc.lock();
     if (self) {
+        const bool current = task->state->valid.load() &&
+                             task->state == self->m_remoteState;
+        if (task->state->pending > 0) --task->state->pending;
+        if (!current) {
+            delete task;
+            return;
+        }
         // 按类型加载缓存文件（与"缓存已存在"路径共用同一分派函数）
         Fl_Image* img = self->load_cached_image(task->cache_file, task->url);
         if (img) self->m_images[task->url] = img;
@@ -628,8 +663,8 @@ void MyContainer::remote_download_done_cb(void* data)
         if (self->m_remote_done_cb) self->m_remote_done_cb();
         // 放在重绘/重排之后：只有最后一张下载结束才通知，scheduleTrimSoon
         // 再做 2s 去抖。慢网下不会在图片还在陆续到达时提前把页面踢出工作集。
-        if (self->m_pendingRemoteDownloads > 0) --self->m_pendingRemoteDownloads;
-        if (self->m_pendingRemoteDownloads == 0 && self->m_remote_settled_cb)
+        if (task->state->valid.load() && task->state == self->m_remoteState &&
+            task->state->pending == 0 && self->m_remote_settled_cb)
             self->m_remote_settled_cb();
     }
     delete task;
@@ -796,7 +831,7 @@ std::string MyContainer::resolve_image_path(const std::string& url, const std::s
     return u;
 }
 
-std::string MyContainer::image_open_target(const std::string& src) const
+std::string MyContainer::image_open_target(const std::string& src)
 {
     // 白名单先行：文档里的 ![](x.exe) 连路径解析都不做，直接当"没有可打开的图片"。
     if (src.empty() || !is_openable_image_name(src)) return std::string();
@@ -813,7 +848,7 @@ std::string MyContainer::image_open_target(const std::string& src) const
     std::string dir = m_asset_dir;
     if (dir.empty()) dir = pathutil::exeDir() + "\\temp";
     while (!dir.empty() && (dir.back() == '\\' || dir.back() == '/')) dir.pop_back();
-    const std::string name = remote_image_file_name(full);
+    const std::string name = m_remoteNames->assign(full);
     if (dir.empty() || name.empty()) return full;
     const std::string file = dir + "\\" + name;
     if (GetFileAttributesW(widen(file).c_str()) == INVALID_FILE_ATTRIBUTES) return full;
@@ -865,7 +900,7 @@ Fl_Image* MyContainer::load_image_file(const std::string& path)
                (cache_dir.back() == '\\' || cache_dir.back() == '/'))
             cache_dir.pop_back();
 
-        const std::string local_name = remote_image_file_name(path);
+        const std::string local_name = m_remoteNames->assign(path);
         if (!cache_dir.empty() && !local_name.empty()) {
             CreateDirectoryW(widen(cache_dir).c_str(), NULL);
             std::string cache_file = cache_dir + "\\" + local_name;
@@ -886,36 +921,42 @@ Fl_Image* MyContainer::load_image_file(const std::string& path)
                 if (force) DeleteFileW(widen(cache_file).c_str());
 
                 // 后台下载：任务持 weak_ptr（容器析构后回调为空操作）。
-                // 有可信扩展名时先落到 remote-cache 的 staging 文件，成功后
-                // 原子发布并物化；没有扩展名时保持旧行为，直接下到资产目录。
-                ++m_pendingRemoteDownloads;
+                // 每一代都有独立状态；下载永远先写唯一 staging，只有状态仍有效
+                // 时才发布到共享缓存/资产目录，过期结果只清理临时文件。
+                if (!m_remoteState) m_remoteState = std::make_shared<RemoteGenerationState>();
+                auto state = m_remoteState;
+                ++state->pending;
                 auto wp = shared_from_this();
-                std::thread([wp, path, cache_file]() {
+                std::thread([wp, state, path, cache_file]() {
                     std::string staging = remote_image_cache_file(path);
-                    const bool cached = !staging.empty();
-                    if (cached) {
-                        ensure_remote_image_cache_dir();
-                        staging += ".download-" +
-                                   std::to_string(GetCurrentProcessId()) + "-" +
-                                   std::to_string(GetCurrentThreadId()) + ".tmp";
-                    } else {
-                        staging = cache_file;
-                    }
+                    if (!staging.empty()) ensure_remote_image_cache_dir();
+                    else staging = cache_file;
+                    staging += ".download-" + std::to_string(GetCurrentProcessId()) +
+                               "-" + std::to_string(GetCurrentThreadId()) + ".tmp";
                     DeleteFileW(widen(staging).c_str());
 
                     HRESULT hr = URLDownloadToFileW(nullptr, widen(path).c_str(),
                                                     widen(staging).c_str(), 0, nullptr);
                     if (SUCCEEDED(hr)) {
-                        if (cached) {
-                            commit_remote_image_cache(path, staging, cache_file);
-                            DeleteFileW(widen(staging).c_str());   // best-effort cleanup
+                        bool publish = false;
+                        {
+                            std::lock_guard<std::mutex> lock(remotePublishMutex());
+                            if (state->valid.load()) {
+                                publish = true;
+                                commit_remote_image_cache(path, staging, cache_file);
+                                DeleteFileW(widen(staging).c_str());   // best-effort cleanup
+                            }
                         }
-                        auto task = new RemoteDone{wp, path, cache_file};
-                        Fl::awake(remote_download_done_cb, task);
+                        if (publish) {
+                            auto task = new RemoteDone{wp, state, path, cache_file};
+                            Fl::awake(remote_download_done_cb, task);
+                        } else {
+                            DeleteFileW(widen(staging).c_str());
+                        }
                     } else {
                         DeleteFileW(widen(staging).c_str());
                         // 下载失败 → 主线程显示占位（不重试，刷新预览可重新触发）
-                        auto task = new RemoteFail{wp, path};
+                        auto task = new RemoteFail{wp, state, path};
                         Fl::awake(remote_download_fail_cb, task);
                     }
                 }).detach();

@@ -21,11 +21,23 @@ struct PreviewHeading {
  * base_font 非空时为预览基准字体名（编辑器 editor_font），被写在注入 CSS 的
  * 字体候选列表首位——预览正文/代码跟随编辑器字体；后面的候选保留，供导出到
  * 浏览器（index.html）时在没装该字体的机器上兜底。
+ * overwrite_local_images=true 用于导出：本地图片每次原子覆盖，缺失或复制失败时
+ * 通过 asset_error 报告；预览默认 false，继续复用同大小文件。
+ * write_index=false 时只生成资源，不提前发布 index.html；异步导出完成后由调用方发布。
  * 返回 UTF-8 编码的 HTML 字符串。标题锚点（id="toc-N"）自动注入。 */
 std::string md_to_html(const std::string& markdown, const std::string& build_dir = "",
                        const std::string& doc_dir = "",
                        std::vector<PreviewHeading>* headings = nullptr,
-                       const std::string& base_font = "");
+                       const std::string& base_font = "",
+                       bool overwrite_local_images = false,
+                       bool* asset_error = nullptr,
+                       bool write_index = true);
+
+// 浏览器 file:// 副本发布前统一净化；预览返回值不受影响。
+void sanitizeBrowserHtml(std::string& html);
+
+// 同目录唯一临时文件 → 写完/刷盘/关闭 → 原子替换；任一步失败保留旧目标。
+bool writeHtmlFileAtomic(const std::string& html, const std::string& path);
 
 /* 轻量标题提取：只跑一遍 md4c 块解析，不产 HTML、不渲染公式/图表（无 FFI，
  * 毫秒级）。用于左侧面板「大纲」标签——预览关闭时大纲依然可用，手动刷新

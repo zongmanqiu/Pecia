@@ -328,6 +328,13 @@ ShortcutDialog::ShortcutDialog(int w, int h, const char *title, Config *cfg,
     finalizeShell();
 }
 
+std::size_t ShortcutDialog::conflictCount() const {
+    std::size_t count = 0;
+    for (const RowState &row : m_rows)
+        if (row.conflict) ++count;
+    return count;
+}
+
 ShortcutDialog::~ShortcutDialog() = default;
 
 void ShortcutDialog::setRows(const std::vector<ShortcutDialogRow> &rows) {
@@ -526,21 +533,46 @@ std::string ShortcutDialog::comboText(const ShortcutCombo &combo) const {
     return t.empty() ? I18n::get("shortcut.dialog.none") : t;
 }
 
+namespace {
+
+// The three button actions are not all live in the same input context:
+// OK belongs to modal dialogs, while Run/Clear belong to the AI chat pane.
+// Keep their cross-context default usable, but still report two actions
+// that genuinely share one pane (Run vs Clear).
+int shortcutButtonContext(const std::string &id) {
+    if (id == "win.button.ok") return 1;
+    if (id == "win.button.run" || id == "win.button.clear") return 2;
+    return 0;
+}
+
+bool shortcutConflictContextsAreExclusive(const std::string &left,
+                                          const std::string &right) {
+    const int a = shortcutButtonContext(left);
+    const int b = shortcutButtonContext(right);
+    return a != 0 && b != 0 && a != b;
+}
+
+} // namespace
+
 void ShortcutDialog::recomputeConflicts() {
-    ShortcutRegistry reg;
+    for (RowState &row : m_rows) row.conflict = false;
+
     for (size_t i = 0; i < m_rows.size(); ++i) {
-        if (!m_rows[i].combo.empty()) {
-            reg.set(m_rows[i].def.id, m_rows[i].combo.key, m_rows[i].combo.mods);
+        const ShortcutCombo &a = m_rows[i].combo;
+        if (a.empty()) continue;
+        for (size_t j = i + 1; j < m_rows.size(); ++j) {
+            const ShortcutCombo &b = m_rows[j].combo;
+            if (b.empty() || a.key != b.key || a.mods != b.mods) continue;
+            if (shortcutConflictContextsAreExclusive(m_rows[i].def.id,
+                                                     m_rows[j].def.id))
+                continue;
+            m_rows[i].conflict = true;
+            m_rows[j].conflict = true;
         }
     }
+
     for (size_t i = 0; i < m_rows.size(); ++i) {
-        bool c = false;
-        if (!m_rows[i].combo.empty()) {
-            c = reg.conflictWith(m_rows[i].combo.key, m_rows[i].combo.mods,
-                                 m_rows[i].def.id) != "";
-        }
-        m_rows[i].conflict = c;
-        if (i < m_widgets.size()) m_widgets[i]->setConflict(c);
+        if (i < m_widgets.size()) m_widgets[i]->setConflict(m_rows[i].conflict);
     }
 }
 
@@ -593,12 +625,15 @@ void ShortcutDialog::onRowComboChanged(RowWidget *w, const ShortcutCombo &combo)
         setError(err);
         return;   // keep recording
     }
-    // If another action already uses this combo, clear it (set to
-    // none) so every shortcut stays unique; the new binding wins.
+    // If another action in the SAME input context already uses this combo,
+    // clear it (set to none) so every shortcut stays unique; the new binding
+    // wins. 上下文互斥的绑定（对话框 OK 与工具窗 Run/Clear）可以共存：
+    // 冲突判定不标红，录制时也不能把它们静默抹掉。
     if (w->index() >= 0 && (size_t)w->index() < m_rows.size()) {
         const std::string &myId = m_rows[w->index()].def.id;
         for (auto &other : m_rows) {
-            if (other.def.id != myId && other.combo == combo) {
+            if (other.def.id != myId && other.combo == combo &&
+                !shortcutConflictContextsAreExclusive(myId, other.def.id)) {
                 other.combo = ShortcutCombo();
             }
         }
@@ -653,6 +688,10 @@ void ShortcutDialog::cbOk(Fl_Widget * /*w*/, void *data) {
 void ShortcutDialog::cbCancel(Fl_Widget * /*w*/, void *data) {
     auto *self = static_cast<ShortcutDialog *>(data);
     if (self) self->hide();
+}
+
+int ShortcutDialog::handleRowEvent(size_t row, int event) {
+    return row < m_widgets.size() ? m_widgets[row]->handle(event) : 0;
 }
 
 // Restore Defaults: every row back to its built-in combo.

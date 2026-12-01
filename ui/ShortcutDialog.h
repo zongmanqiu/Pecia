@@ -4,6 +4,7 @@
 #include "core/ShortcutCore.h"
 #include "ui/DialogBase.h"
 
+#include <cstddef>
 #include <string>
 #include <vector>
 
@@ -44,6 +45,9 @@ public:
     // Install the action list (call before runModal).
     void setRows(const std::vector<ShortcutDialogRow> &rows);
 
+    // Rows currently marked as conflicting after setRows() or editing.
+    std::size_t conflictCount() const;
+
     // Run modally. Returns true when the user pressed OK (config has
     // been written); false on cancel.
     bool runModal();
@@ -77,6 +81,7 @@ private:
     void updateHintText();
     void finishOk();
     void resetToDefaults();
+    int handleRowEvent(size_t row, int event);
 
     static void cbOk(Fl_Widget *w, void *data);
     static void cbCancel(Fl_Widget *w, void *data);

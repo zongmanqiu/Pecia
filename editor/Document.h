@@ -42,6 +42,7 @@ public:
 
     // Line-ending style auto-detected on load. New files default to CRLF.
     EOL eol() const { return m_eol; }
+    void setEol(EOL value) { m_eol = value; }
 
     // Trailing-whitespace trimming on save. Set externally (from Config)
     // whenever the document is created or the preference changes.
@@ -59,6 +60,7 @@ public:
 
     // Read-only flag (large-file mode or external set).
     bool isReadOnly() const { return m_readOnly; }
+    void setReadOnly(bool on) { m_readOnly = on; }
 
     // 编辑锁：由"仅预览"这类 UI 模式置位，与 isReadOnly 分开 —— 后者表示
     // 文件本身不可写（保存会被拒），前者只锁编辑，保存/另存为仍针对原文

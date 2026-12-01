@@ -5,8 +5,8 @@
 
 ---
 
-**⬇️ डाउनलोड करें 1.2.0: [Gitee](https://gitee.com/qiuzongman/pecia/releases/download/1.2.0/Pecia_x64_1.2.0.zip)**
- ｜ **[GitHub](https://github.com/zongmanqiu/Pecia/releases/download/1.2.0/Pecia_x64_1.2.0.zip)**
+**⬇️ डाउनलोड करें 1.3.0: [Gitee](https://gitee.com/qiuzongman/pecia/releases/download/1.3.0/Pecia_x64_1.3.0.zip)**
+ ｜ **[GitHub](https://github.com/zongmanqiu/Pecia/releases/download/1.3.0/Pecia_x64_1.3.0.zip)**
 
 > रिपॉज़िटरी: [Gitee](https://gitee.com/qiuzongman/pecia) | [GitHub](https://github.com/zongmanqiu/Pecia)
 
@@ -47,7 +47,7 @@
 REM स्रोत कोड डाउनलोड करने के बाद, बस इस एक स्क्रिप्ट पर डबल-क्लिक करें।
 REM या क्रम में चलाता है: 1 टूलचेन जाँच → 2 छह तृतीय-पक्ष लाइब्रेरी डाउनलोड → 3 पैच लागू →
 REM 4 cargo fetch + दो Rust FFI कंपाइल → 5 FLTK + CMake Pecia तीन पैकेज कंपाइल →
-REM 36 यूनिट टेस्ट चलाएँ।
+REM डिफ़ॉल्ट: 33 विंडो-रहित जाँच; PECIA_GUI_TESTS=1 सभी 37 चलाता है (GUI + वास्तविक MCP)।
 REM पहली बार का समय इंटरनेट और मशीन पर निर्भर; बाद में कैश पुनः उपयोग, इंक्रीमेंटल कंपाइल + टेस्ट लगभग 1-2 मिनट।
 build\full.bat
 ```

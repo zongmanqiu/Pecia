@@ -1,7 +1,7 @@
 # Pecia 压力测试计划（STRESS_TEST_PLAN.md）
 
 > 目的：**发版前确认"不会被真实数据打穿"**。功能测试证明"点得通"，压力测试证明"量大也不塌"。
-> 本计划只管非功能面（性能、资源、稳定性、边界），功能正确性由 `ctest` 的 36 个门禁负责。
+> 本计划只管非功能面（性能、资源、稳定性、边界），功能正确性由 `ctest` 分层门禁负责（默认 33 项无窗口，完整 37 项）。
 > 执行人按节顺序做完，把结果填进最后一节的记录表；**任何一项判据不满足，先定性归因再决定是否阻塞发版**。
 
 ---
@@ -215,13 +215,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\gen_large_md.ps1 `
 > 结论：**深嵌套不再触发栈溢出**（历史上 `<div>` 千层会 `0xC00000FD`，现在被 litehtml 的深嵌套防护挡住）。
 > 唯一偏高的是「单行 1 MB」的 185 MB 内存——那是一行内被拆成极多行内盒的必然代价，属可接受。
 
-复现方式：把下面这段贴进终端（需已生成样本）。
+复现方式：在仓库根目录打开终端，贴入下面这段（需已生成样本）。
 
 ```powershell
 $env:PECIA_PROFILE='1'
-$exe='E:\tmp\AI.Agent\Pecia\build\Pecia.exe'
-$log='E:\tmp\AI.Agent\Pecia\build\preview_profile.log'
-$dir='E:\tmp\AI.Agent\Pecia\main\example\ex3.LargeMarkdown'
+$repo=(Resolve-Path '.').Path
+$exe=Join-Path $repo 'build\Pecia.exe'
+$log=Join-Path $repo 'build\preview_profile.log'
+$dir=Join-Path $repo 'main\example\ex3.LargeMarkdown'
 foreach($n in @('100kb','1mb','5mb')){
   if(Test-Path $log){Remove-Item $log -Force}
   $p=Start-Process $exe -ArgumentList (Join-Path $dir "$n.md") -PassThru
@@ -241,8 +242,8 @@ foreach($n in @('100kb','1mb','5mb')){
 | 100~165 KB md 走全量渲染，比更大文件更慢 | 已知，阈值判 HTML 字节数导致 | 否（记录，属产品决策） |
 | 分块模式总高度为估算值，滚动条先估后修正 | 已知，分块设计固有限制 | 否 |
 | 预览**只读**：正文链接点击、hover、复选框均无响应 | 2026-10-23 明确取舍 | 否 |
-| `ui/ImeInPlace.cpp` 的 `release()` 两段循环冗余，`nativeSubclass::uninstall()` 实际不执行 | **已修**：`release()` 改为无条件 `nativeSubclass::uninstall`（见该文件 :193），IME 子类在释放时真正摘除 | 否 |
-| 未命名文档崩溃不保留草稿（无崩溃草稿机制） | 已知缺口 | 否（F5 按"已知"记录） |
+| `ui/ImeInPlace.cpp` 的 `release()` 两段循环冗余，`nativeSubclass::uninstall()` 实际不执行 | **已修**：`release()` 改为无条件 `nativeSubclass::uninstall`，IME 子类在释放时真正摘除 | 否 |
+| 未命名文档崩溃草稿 | **已实现**：编辑后定期保存，启动时恢复；删除失败会阻止关闭，避免静默丢稿 | 否 |
 | 更新包只有 HTTPS 校验，无签名/哈希；无回滚 | 已知缺口 | 否（但**发版时必须人工核对 zip 与 tag**，见 H2） |
 
 ### 5.1 压力测试历史发现（2026-10-23 实测，处置状态见右列）

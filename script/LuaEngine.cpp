@@ -29,6 +29,8 @@ extern "C" {
 #include "pcre2.h"
 }
 #include "core/HostOps.h"   // C++ header - must stay OUTSIDE extern "C"
+#include "core/I18n.h"
+#include "core/UiBridge.h"
 
 // Script UI hooks (m025): declared here so the win: bindings inside the
 // anonymous namespace below can see them; defined after the namespace.
@@ -566,11 +568,11 @@ int l_win_message(lua_State *L) {
         appendOutput(sink, s, line.data(), line.size());
         return 0;
     }
-    // W, not A: script text is UTF-8, and MessageBoxA would render Chinese as
-    // mojibake on any code page that is not GBK (same rule as the rest of the
-    // project's native boxes, e.g. MainWindow_preview.cpp).
-    MessageBoxW(nullptr, widen(text ? text : "").c_str(), L"Pecia",
-                MB_OK | MB_ICONINFORMATION | MB_TASKMODAL);
+    // 统一窗口：走 UiBridge 的主题化消息框（与全应用的对话框同一外观），
+    // 不再用原生 MessageBox —— 原生框不跟主题，和产品其余部分割裂。
+    // 非 headless 却未安装 bridge 只会发生在测试壳里：静默 no-op。
+    if (UiBridge *bridge = uiBridge())
+        bridge->message("Pecia", text ? text : "", I18n::get("dlg.ok"));
     return 0;
 }
 
@@ -588,9 +590,15 @@ int l_win_question(lua_State *L) {
         lua_pushboolean(L, s->opts.answer ? 1 : 0);
         return 1;
     }
-    int r = MessageBoxW(nullptr, widen(text ? text : "").c_str(), L"Pecia",
-                        MB_YESNO | MB_ICONQUESTION | MB_TASKMODAL);
-    lua_pushboolean(L, r == IDYES);
+    // 统一窗口：按钮文案随界面语言，Yes = First，其余（No/关闭）都是否。
+    bool yes = false;
+    if (UiBridge *bridge = uiBridge()) {
+        const ConfirmChoice choice = bridge->confirm(
+            "Pecia", text ? text : "",
+            I18n::get("dlg.yes"), I18n::get("dlg.no"), nullptr);
+        yes = choice == ConfirmChoice::First;
+    }
+    lua_pushboolean(L, yes ? 1 : 0);
     return 1;
 }
 

@@ -5,7 +5,10 @@
 // gate fail-safe, executor marshalling, per-op stats.
 #include "core/HostOps.h"
 
+#include <atomic>
+#include <chrono>
 #include <cstdio>
+#include <memory>
 #include <string>
 #include <thread>
 #include <utility>
@@ -123,7 +126,7 @@ static void test_perm_gate_fail_safe()
     CHECK(!o.ok);
     CHECK(o.err.rfind("perm_denied:", 0) == 0);
 
-    r.setWriteGate([] { return true; });
+    r.setWriteGate([](const std::string &) { return true; });
     {
         std::map<std::string, OpValue> a;
         a["text"] = OpValue::makeStr("through");
@@ -137,9 +140,23 @@ static void test_perm_gate_fail_safe()
     r.add({"e", "", {}, OpPerm::Exec, [](const std::map<std::string, OpValue> &) {
         ran = true; return OpOutcome::success(OpValue::makeBool(true));
     }});
-    r.setWriteGate([] { return false; });
+    r.setWriteGate([](const std::string &) { return false; });
     auto o3 = r.dispatch("e", {});
     CHECK(!o3.ok);
+    CHECK(!ran);
+
+    std::string gatedName;
+    r.setWriteGate([&](const std::string &name) {
+        gatedName = name;
+        return name == "w";
+    });
+    std::map<std::string, OpValue> allowedArgs;
+    allowedArgs["text"] = OpValue::makeStr("allowed");
+    CHECK(r.dispatch("w", allowedArgs).ok);
+    CHECK(gatedName == "w");
+    gatedName.clear();
+    CHECK(!r.dispatch("e", {}).ok);
+    CHECK(gatedName == "e");
     CHECK(!ran);
 }
 
@@ -251,7 +268,7 @@ static void test_write_gate_evaluated_on_ui_thread()
     r.add({"w", "", {{"text", "string?", "t"}}, OpPerm::Write, echoHandler});
 
     std::thread::id gateTid, dispatchTid, workerTid;
-    r.setWriteGate([&] { gateTid = std::this_thread::get_id(); return true; });
+    r.setWriteGate([&](const std::string &) { gateTid = std::this_thread::get_id(); return true; });
 
     // Executor that runs the packet on its own (stand-in UI) thread.
     r.setUiExecutor([&workerTid](void (*fn)(void *), void *arg) {
@@ -276,6 +293,102 @@ static void test_write_gate_evaluated_on_ui_thread()
     r.setWriteGate(nullptr);
 }
 
+static void test_host_file_path_validation()
+{
+    const char *valid[] = {
+        R"(C:\work\a.txt)", "c:/work/a.txt", R"(\\server\share\a.txt)",
+        R"(\\server\share)", R"(\\?\C:\work\a.txt)",
+        R"(\\?\UNC\server\share\a.txt)", R"(C:\work\.\sub\..\a.txt)"
+    };
+    const char *invalid[] = {
+        "", R"(relative\a.txt)", "C:relative.txt", R"(\rooted.txt)",
+        R"(\\server)", R"(\\.\C:\work\a.txt)", R"(C:\work\CON\file.txt)",
+        R"(C:\work\NUL.txt)", R"(C:\work\a.txt:stream)",
+        R"(C:\work\a.txt.)", R"(C:\work\dir \file.txt)",
+        R"(\\server\share\LPT1.log)", R"(\\server\share.\a.txt)",
+        R"(\\server\share )", R"(C:\work\CONIN$)", R"(C:\work\CONOUT$.txt)",
+        R"(C:\work\COM0\file.txt)", R"(C:\work\CLOCK$\file.txt)"
+    };
+    for (const char *p : valid) CHECK(hostFilePathAllowed(p));
+    for (const char *p : invalid) {
+        std::string why;
+        CHECK(!hostFilePathAllowed(p, &why));
+        CHECK(why.rfind("bad_arg:", 0) == 0);
+    }
+}
+
+static void test_cancel_queued_before_execution()
+{
+    HostRegistry r;
+    std::atomic<int> calls{0};
+    r.add({"queued", "", {}, OpPerm::Read,
+           [&calls](const std::map<std::string, OpValue> &) {
+        ++calls;
+        return OpOutcome::success(OpValue::makeBool(true));
+    }});
+
+    std::vector<std::pair<void (*)(void *), void *>> queued;
+    r.setUiWaitSeconds(0.02);
+    r.setUiExecutor([&queued](void (*fn)(void *), void *arg) {
+        queued.push_back(std::make_pair(fn, arg));
+    });
+
+    HostRegistry::TicketPtr ticket;
+    OpOutcome out;
+    std::thread worker([&] { out = r.dispatch("queued", {}, &ticket); });
+    worker.join();
+
+    CHECK(!out.ok);
+    CHECK(out.err.rfind("internal: ui thread timeout", 0) == 0);
+    CHECK(ticket != nullptr);
+    CHECK(r.cancel(ticket));
+    CHECK(!r.cancel(ticket));
+    CHECK(queued.size() == 1);
+    if (!queued.empty()) {
+        for (auto &p : queued) p.first(p.second);
+    }
+    CHECK(calls == 0);
+    r.setUiExecutor(nullptr);
+}
+
+static void test_cancel_running_returns_false()
+{
+    HostRegistry r;
+    std::atomic<bool> started{false};
+    std::atomic<bool> release{false};
+    std::atomic<int> calls{0};
+    r.add({"running", "", {}, OpPerm::Read,
+           [&](const std::map<std::string, OpValue> &) {
+        started.store(true);
+        while (!release.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        ++calls;
+        return OpOutcome::success(OpValue::makeBool(true));
+    }});
+
+    std::thread uiWorker;
+    r.setUiWaitSeconds(2.0);
+    r.setUiExecutor([&](void (*fn)(void *), void *arg) {
+        uiWorker = std::thread([fn, arg] { fn(arg); });
+    });
+
+    HostRegistry::TicketPtr ticket;
+    OpOutcome out;
+    std::thread dispatcher([&] { out = r.dispatch("running", {}, &ticket); });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    while (!started.load() && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+
+    CHECK(started.load());
+    CHECK(ticket != nullptr);
+    CHECK(!r.cancel(ticket));
+    release.store(true);
+    dispatcher.join();
+    if (uiWorker.joinable()) uiWorker.join();
+    CHECK(out.ok);
+    CHECK(calls == 1);
+    r.setUiExecutor(nullptr);
+}
+
 int main()
 {
     test_snapshot_order_and_find();
@@ -286,7 +399,10 @@ int main()
     test_executor_and_stats();
     test_write_gate_evaluated_on_ui_thread();
     test_late_tick_after_timeout();
+    test_cancel_queued_before_execution();
+    test_cancel_running_returns_false();
     test_values_roundtrip();
+    test_host_file_path_validation();
     std::fprintf(stderr, "%d failures\n", g_fails);
     return g_fails ? 1 : 0;
 }

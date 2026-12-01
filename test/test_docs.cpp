@@ -495,7 +495,7 @@ static void test_source_hygiene()
 {
     static const char *const dirs[] = { "core", "editor", "ui", "script",
                                         "mdview", "agent", "AIChat", "LuaTool" };
-    int ansiBoxes = 0, foreignRegistrants = 0;
+    int ansiBoxes = 0, foreignRegistrants = 0, nativeBoxes = 0;
     std::string lastOffender;
     for (const char *d : dirs) {
         std::error_code ec;
@@ -512,6 +512,14 @@ static void test_source_hygiene()
                 ++ansiBoxes;
                 lastOffender = p.filename().string();
             }
+            // 统一弹窗口径：能给用户看的文本信息必须走应用主题化对话框
+            //（UiBridge -> ConfirmDialog）。原生 MessageBoxW 只允许留在崩溃
+            // 处理器里，那时主题与窗口都可能已经不可用。
+            if (lineContainsCall(src, "MessageBoxW(") &&
+                p.filename() != L"CrashReport.cpp") {
+                ++nativeBoxes;
+                lastOffender = p.filename().string();
+            }
             // WidgetRegistry can only filter NULL entries; liveness depends on
             // the registrant removing itself, which only DialogBase does.
             if (lineContainsCall(src, "WidgetRegistry::instance().add(") &&
@@ -522,8 +530,10 @@ static void test_source_hygiene()
         }
     }
     if (ansiBoxes) std::fprintf(stderr, "  MessageBoxA call in %s\n", lastOffender.c_str());
+    if (nativeBoxes) std::fprintf(stderr, "  native MessageBoxW outside CrashReport in %s\n", lastOffender.c_str());
     if (foreignRegistrants) std::fprintf(stderr, "  foreign registry add in %s\n", lastOffender.c_str());
     CHECK_EQ(ansiBoxes, 0);
+    CHECK_EQ(nativeBoxes, 0);
     CHECK_EQ(foreignRegistrants, 0);
 }
 
@@ -568,6 +578,70 @@ static void test_shipped_docs_copy_rule()
     CHECK(!exists("docs/使用说明.html"));
 }
 
+static void test_gui_test_labels() {
+    const std::string cm = readFile(fs::path(g_mainDirW) / "CMakeLists.txt");
+    CHECK(cmakeNonCommentHas(cm,
+        "set_tests_properties(mcp_stdio PROPERTIES LABELS \"gui\")"));
+    CHECK(cmakeNonCommentHas(cm,
+        "set_tests_properties(mcp_stdio PROPERTIES SKIP_REGULAR_EXPRESSION \"PECIA-GATE-SKIP\")"));
+    // 跳过标记必须是专用词：泛词（如单独的 SKIP）会把带该词的失败输出
+    // 也判成 Skipped，真失败被吞。
+    CHECK(!cmakeNonCommentHas(cm, "SKIP_REGULAR_EXPRESSION \"SKIP\""));
+    CHECK(cmakeNonCommentHas(cm,
+        "set_tests_properties(vscroll_reach PROPERTIES LABELS \"gui\")"));
+    CHECK(cmakeNonCommentHas(cm,
+        "set_tests_properties(ui_smoke PROPERTIES LABELS \"gui\")"));
+    CHECK(cmakeNonCommentHas(cm,
+        "set_tests_properties(mainwindow_smoke PROPERTIES LABELS \"gui\")"));
+    int guiLabels = 0;
+    size_t labelPos = 0;
+    const std::string marker = "PROPERTIES LABELS \"gui\"";
+    while ((labelPos = cm.find(marker, labelPos)) != std::string::npos) {
+        ++guiLabels;
+        labelPos += marker.size();
+    }
+    CHECK_EQ(guiLabels, 4);
+}
+
+static void test_mcp_dispatcher_initialization_order() {
+    const std::string src = readFile(fs::path(g_mainDirW) / "agent/McpServer.cpp");
+    const size_t cls = src.find("class StdioDispatcher");
+    CHECK(cls != std::string::npos);
+    if (cls == std::string::npos) return;
+    const size_t sink = src.find("Sink sink_;", cls);
+    const size_t worker = src.find("std::thread worker_;", cls);
+    const size_t mutex = src.find("std::mutex mutex_;", cls);
+    const size_t cv = src.find("std::condition_variable cv_;", cls);
+    const size_t idle = src.find("std::condition_variable idleCv_;", cls);
+    const size_t sinkMutex = src.find("std::mutex sinkMutex_;", cls);
+    const size_t jobs = src.find("std::deque<Job> jobs_;", cls);
+    const size_t busy = src.find("bool busy_ = false;", cls);
+    const size_t stop = src.find("bool stop_ = false;", cls);
+    CHECK(sink != std::string::npos && sink < worker);
+    CHECK(mutex != std::string::npos && mutex < worker);
+    CHECK(cv != std::string::npos && cv < worker);
+    CHECK(idle != std::string::npos && idle < worker);
+    CHECK(sinkMutex != std::string::npos && sinkMutex < worker);
+    CHECK(jobs != std::string::npos && jobs < worker);
+    CHECK(busy != std::string::npos && busy < worker);
+    CHECK(stop != std::string::npos && stop < worker);
+}
+
+static void test_build_gate_commands() {
+    const std::string build = readFile(fs::path(g_mainDirW) / "build/5_build_pecia.bat");
+    const std::string full = readFile(fs::path(g_mainDirW) / "build/full.bat");
+    CHECK(build.find("if \"%PECIA_GUI_TESTS%\"==\"1\"") != std::string::npos);
+    CHECK(build.find("set \"PECIA_MCP_GATE=1\"") != std::string::npos);
+    CHECK(build.find("ctest -LE gui --output-on-failure") != std::string::npos);
+    CHECK(build.find("ctest --output-on-failure") != std::string::npos);
+    CHECK(full.find("set \"PECIA_GUI_TESTS=1\"") != std::string::npos);
+    CHECK(full.find("set \"PECIA_MCP_GATE=1\"") != std::string::npos);
+    CHECK(full.find("setlocal enabledelayedexpansion") <
+          full.find("set \"PECIA_GUI_TESTS=1\""));
+    CHECK(full.find("setlocal enabledelayedexpansion") <
+          full.find("set \"PECIA_MCP_GATE=1\""));
+}
+
 int main() {
     g_mainDirW = (fs::path(exeDirW()) / L".." / L"main").lexically_normal();
     test_key_files_exist();
@@ -582,6 +656,9 @@ int main() {
     test_dir_tree_matches();
     test_source_hygiene();
     test_shipped_docs_copy_rule();
+    test_gui_test_labels();
+    test_mcp_dispatcher_initialization_order();
+    test_build_gate_commands();
     int fails = test::failCount();
     std::fprintf(stderr, "%d checks, %d failures\n",
                  test::checkCount(), fails);

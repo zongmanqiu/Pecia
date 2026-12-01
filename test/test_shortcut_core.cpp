@@ -181,6 +181,15 @@ static void test_registry_bind_find() {
     CHECK(reg.find('g', FL_CTRL) != nullptr);
 }
 
+static void test_registry_bound_to() {
+    ShortcutRegistry reg;
+    reg.set("menu.edit.copy", 'c', FL_CTRL);
+    CHECK(reg.boundTo("menu.edit.copy", 'c', FL_CTRL));
+    CHECK(!reg.boundTo("menu.edit.copy", 'k', FL_CTRL));
+    reg.set("menu.edit.copy", 0, 0);
+    CHECK(!reg.boundTo("menu.edit.copy", 'c', FL_CTRL));
+}
+
 static void test_registry_conflicts() {
     ShortcutRegistry reg;
     reg.set("x", 'f', FL_CTRL);
@@ -221,6 +230,12 @@ static void test_static_actions() {
     // Defaults of the window ops that exist today.
     const ShortcutAction *next = shortcutFindAction("win.nexttab");
     CHECK(next && next->defKey == FL_Tab && (next->defMods & FL_CTRL));
+    const ShortcutAction *ok = shortcutFindAction("win.button.ok");
+    CHECK(ok != nullptr);
+    if (ok) {
+        CHECK(ok->defKey == FL_Enter);
+        CHECK(ok->defMods == FL_CTRL);
+    }
     // Every action belongs to the single Window group.
     for (int i = 0; i < g_shortcutActionCount; ++i) {
         CHECK(g_shortcutActions[i].group == SG_WINDOW);
@@ -238,6 +253,7 @@ int main() {
     test_parse_invalid();
     test_validate_rules();
     test_registry_bind_find();
+    test_registry_bound_to();
     test_registry_conflicts();
     test_static_actions();
     if (test::failCount() == 0) {
