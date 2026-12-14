@@ -131,6 +131,9 @@ public:
     bool nativeEditorShortcutAllowed(int key, unsigned mods) const;
     bool hasShortcutBinding(int key, unsigned mods) const;
     bool isMenuBarVisible() const { return m_showMenuBar; }
+    // Go To is navigation for ordinary read-only documents, but is disabled
+    // in preview-only mode (same rule for menu, command and shortcut paths).
+    bool canGoToLine() const;
 
     // Open a file into a new tab (or reuse an existing tab if the file
     // is already open).
@@ -242,14 +245,20 @@ public:
     // 所以中文系统出中文格式、英文系统出英文格式，无需维护格式表。
     static void cbTimeDate(Fl_Widget *w, void *data);
     static void cbSearchSelection(Fl_Widget *w, void *data); // 按配置的搜索引擎搜索选中内容
-    static void cbSendToAi(Fl_Widget *w, void *data);        // 选中内容直接发给 AI（自动开窗+发送+解除选中）
+    static void cbSendToAi(Fl_Widget *w, void *data);        // 选中内容引用到 AI 输入框（不自动发送、保留选区）
 
     // (m025) the AI chat runs in-process as m_aiChat; showAIChat() creates
     // it on demand. No ensure-running dance any more.
 
-    // 把任意文本推送给 AI 聊天窗口（未开则自动开窗；文本作为用户
-    // 消息出现在 AI 对话框）。供菜单“发送给 AI”与 Lua 控制台共用。
+    // 把任意文本作为用户消息推送给 AI 聊天窗口（未开则自动开窗；
+    // 面板轮询到日志新增会自动发出请求）。供 Lua 控制台 pecia.ai_send 与 MCP ai.send 共用；
+    // 菜单右键“引用到 AI”走的是 prefillInput（只填输入框、不发送），不经过这里。
     bool sendToAiChat(const std::string &text, std::string *errMsg) override;
+    // Same as sendToAiChat, but also reports the byte offset of the appended
+    // user turn. MCP's ai.send uses it so a client can poll ai.get(after=offset)
+    // and reliably get THIS question's reply instead of a stale one.
+    bool sendToAiChatWithOffset(const std::string &text, std::string *errMsg,
+                                long long *offsetOut);
     static void cbFind(Fl_Widget *w, void *data);
     static void cbFindNext(Fl_Widget *w, void *data);
     static void cbFindPrev(Fl_Widget *w, void *data);
@@ -435,6 +444,8 @@ private:
         std::string     draftId;
         unsigned long long draftContentRev = 0;
         bool            draftSavePending = false;
+        std::shared_ptr<std::atomic<bool>> alive =
+            std::make_shared<std::atomic<bool>>(true);
     };
 
     // --- Keyboard shortcut configuration (Settings > Shortcuts...) ---
@@ -675,6 +686,11 @@ public:
     // call the ai.send op makes; the menu item itself toggles, see cbAIChat).
     void showAIChat();
 
+    // Editor context-menu "Send to AI": quote the selected text into the AI
+    // input box WITHOUT sending. Defined in MainWindow_lua.cpp where the
+    // AIChatPane type is complete.
+    void quoteToAiChat(const std::string &text);
+
     // Tools bar. The toolbar is a HoverMenuBar: every top-level item is
     // one script button ("Scripts"/Misc for loose root .lua files, one
     // item per level-1 subfolder), each with a submenu of its scripts.
@@ -706,6 +722,9 @@ public:
     // m_statBuf keys the cache to its buffer: switching tabs used to reuse
     // the previous document's byte offset/line as this one's anchor, which
     // both showed wrong line numbers and could scan tens of MB per switch.
+    // The revision counter is deliberately NOT part of the key: it changes on
+    // every keystroke, which reset the anchor and forced a full count_lines()
+    // per character. A drifted line start is detected instead.
     int             m_statPos = -1;
     int             m_statLine = 1;
     int             m_statLineStart = 0;
@@ -782,6 +801,40 @@ public:
 
     // Tab management
     int  findTabByPath(const char *path) const;
+    // Normalized absolute identity (case-insensitive existing paths on
+    // Windows); empty/unresolvable paths never match an unnamed tab.
+    static std::string normalizedFilePath(const char *path);
+    // Shared pre-destroy boundary for every tab deletion path. It never
+    // dereferences the outgoing editor: its style ranges die with its page.
+    void detachTabBars();
+    // Invalidate a tab's Lua liveness token before erase/delete.
+    void retireTabLiveness(Tab &tab);
+    // Original-document identity for Lua runs and nested event pumps.
+    // `generation` changes on every add/erase; a captured Document* and
+    // buffer pointer are only safe to compare while the shared alive token
+    // and generation still identify the same live Tab slot.
+    struct LuaDocumentGuard {
+        std::shared_ptr<std::atomic<bool>> windowAlive;
+        unsigned long long generation = 0;
+        const Document *doc = nullptr;
+        const Fl_Text_Buffer *buffer = nullptr;
+        // Revision at script start. A nested ui.wait must not overwrite edits
+        // the user made while the script was suspended, even if tab identity
+        // and the active index stayed unchanged.
+        unsigned long long contentRev = 0;
+        // Set when close/replace detaches this exact tab, before any object
+        // deletion. Unlike comparing raw pointers after a generation change,
+        // reading this shared token does not dereference the old Document.
+        std::shared_ptr<std::atomic<bool>> tabAlive =
+            std::make_shared<std::atomic<bool>>(true);
+    };
+    LuaDocumentGuard captureLuaDocumentGuard(const Tab &tab) const;
+    bool validateLuaDocumentGuard(const LuaDocumentGuard &guard,
+                                  std::string *why) const;
+    // Advance only the revision baseline after this same Lua run successfully
+    // called doc.apply_edit/replace_all. Identity/edit-lock checks remain.
+    void noteLuaHostDocumentWrite(LuaDocumentGuard &guard) const;
+    unsigned long long m_tabGeneration = 0;
     int  addTab(Document *doc, const char *label);
     void switchToTab(int index);
     int  activeTabIndex() const;
@@ -843,6 +896,7 @@ public:
     // editor's cursor is blinked to avoid waking hidden editors.
     static void cursorBlinkCb(void *data);
     static void autoSaveCb(void *data);
+    int  m_autoSaveArmedInterval = -1;  // -1 = uninitialized; 0 = disabled
     bool m_cursorVisible;   // tracks the blink phase so we can re-apply it
                             // when switching tabs (newly-shown editor
                             // should start with a visible cursor)
@@ -856,6 +910,8 @@ public:
     // by another Pecia process.
     void syncFromConfig();
     void scheduleAutoSave();
+    // Surface a failed settings transaction in the status bar/op log.
+    void reportConfigSaveFailure();
 
     // Reload the theme preset from m_cfg and re-colour the whole window
     // (chrome, menus, status bar, tabs and every open editor). Called by

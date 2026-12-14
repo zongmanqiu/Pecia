@@ -10,6 +10,19 @@ if #input == 0 then
     return
 end
 
+-- Excel-style base-26 labels: a..z, aa..az, ba..zz, aaa...
+local function letter_label(value)
+    local chars = {}
+    while value > 0 do
+        value = value - 1
+        chars[#chars + 1] = string.char(97 + value % 26)
+        value = math.floor(value / 26)
+    end
+    local reversed = {}
+    for i = #chars, 1, -1 do reversed[#reversed + 1] = chars[i] end
+    return table.concat(reversed)
+end
+
 local out = {}
 local n = 1
 local start = 1
@@ -20,7 +33,7 @@ while start <= #input do
         if line:match("^%s*$") then
             out[#out + 1] = line
         else
-            out[#out + 1] = "(" .. string.char(96 + n) .. ") " .. line
+            out[#out + 1] = "(" .. letter_label(n) .. ") " .. line
             n = n + 1
         end
         local le = nl
@@ -30,7 +43,7 @@ while start <= #input do
     else
         local line = input:sub(start)
         if not line:match("^%s*$") then
-            out[#out + 1] = "(" .. string.char(96 + n) .. ") " .. line
+            out[#out + 1] = "(" .. letter_label(n) .. ") " .. line
         else
             out[#out + 1] = line
         end

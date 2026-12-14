@@ -166,37 +166,52 @@ Fl_Image *loadImageResource(int resid) {
 // Load exeDir/image/<base> as a Fl_Image*, trying .svg then .png. The caller
 // passes the URL-encoded base name (no extension). Returns nullptr if absent.
 Fl_Image *loadImageBase(const char *base) {
-    wchar_t exe[MAX_PATH];
-    wchar_t path[MAX_PATH];
-    if (GetModuleFileNameW(nullptr, exe, MAX_PATH) == 0) return nullptr;
-    wchar_t *slash = wcsrchr(exe, L'\\');
+    if (!base || !*base) return nullptr;
+    DWORD capacity = MAX_PATH;
+    std::wstring exe;
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        std::vector<wchar_t> buf(capacity, L'\0');
+        DWORD n = GetModuleFileNameW(nullptr, buf.data(), capacity);
+        if (n == 0) return nullptr;
+        if (n < capacity) {
+            exe.assign(buf.data(), n);
+            break;
+        }
+        if (capacity >= 32768) return nullptr;
+        capacity *= 2;
+    }
+    wchar_t *slash = wcsrchr(exe.data(), L'\\');
     if (!slash) return nullptr;
-    *(slash + 1) = 0;
-    char narrow[MAX_PATH * 2];
-    auto narrowize = [&](const wchar_t *p) -> const char * {
-        int n = WideCharToMultiByte(CP_UTF8, 0, p, -1, narrow,
-                                    (int)sizeof(narrow), nullptr, nullptr);
-        return n > 0 ? narrow : nullptr;
+    // Writing a NUL through data() does not shrink a std::wstring: the bytes
+    // after it would survive and make exe + L"image\\..." point at the plain
+    // exe directory instead of image/. Truncate the string itself.
+    exe.resize(static_cast<size_t>(slash - exe.data()) + 1);
+    const std::wstring baseWide(base, base + strlen(base));
+
+    auto tryLoad = [&](const wchar_t *ext) -> Fl_Image * {
+        std::wstring path = exe + L"image\\" + baseWide + ext;
+        if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES)
+            return nullptr;
+        int n = WideCharToMultiByte(CP_UTF8, 0, path.c_str(), -1,
+                                    nullptr, 0, nullptr, nullptr);
+        if (n <= 1) return nullptr;
+        std::vector<char> narrow(static_cast<size_t>(n), '\0');
+        if (WideCharToMultiByte(CP_UTF8, 0, path.c_str(), -1,
+                                narrow.data(), n, nullptr, nullptr) <= 0)
+            return nullptr;
+        if (wcscmp(ext, L".svg") == 0) {
+            Fl_SVG_Image *img = new Fl_SVG_Image(narrow.data());
+            if (img->w() > 0) return img;
+            delete img;
+        } else {
+            Fl_PNG_Image *img = new Fl_PNG_Image(narrow.data());
+            if (img->w() > 0) return img;
+            delete img;
+        }
+        return nullptr;
     };
-    swprintf(path, MAX_PATH, L"%simage\\%hs.svg", exe, base);
-    if (GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES) {
-        const char *np = narrowize(path);
-        if (np) {
-            Fl_SVG_Image *img = new Fl_SVG_Image(np);
-            if (img->w() > 0) return img;
-            delete img;
-        }
-    }
-    swprintf(path, MAX_PATH, L"%simage\\%hs.png", exe, base);
-    if (GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES) {
-        const char *np = narrowize(path);
-        if (np) {
-            Fl_PNG_Image *img = new Fl_PNG_Image(np);
-            if (img->w() > 0) return img;
-            delete img;
-        }
-    }
-    return nullptr;
+    if (Fl_Image *img = tryLoad(L".svg")) return img;
+    return tryLoad(L".png");
 }
 
 // Placeholder for a missing QR image.

@@ -15,3 +15,4 @@ bool MainWindow::hasShortcutBinding(int, unsigned) const { return false; }
 void MainWindow::syncPreviewMenu() {}
 void MainWindow::syncAutoRefreshMenu() {}
 MainWindow::Tab *MainWindow::activeTab() { return nullptr; }
+bool MainWindow::canGoToLine() const { return true; }

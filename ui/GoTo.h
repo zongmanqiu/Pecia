@@ -16,6 +16,8 @@ public:
     ~GoTo();
 
     void setEditor(Fl_Text_Editor *e);
+    // Drop the outgoing tab's editor before its page is destroyed.
+    void detachEditor() { m_editor = nullptr; }
 
     void activate();
 

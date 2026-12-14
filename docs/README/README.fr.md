@@ -5,8 +5,8 @@
 
 ---
 
-**⬇️ Télécharger 1.3.0: [Gitee](https://gitee.com/qiuzongman/pecia/releases/download/1.3.0/Pecia_x64_1.3.0.zip)**
- ｜ **[GitHub](https://github.com/zongmanqiu/Pecia/releases/download/1.3.0/Pecia_x64_1.3.0.zip)**
+**⬇️ Télécharger 1.3.1: [Gitee](https://gitee.com/qiuzongman/pecia/releases/download/1.3.1/Pecia_x64_1.3.1.zip)**
+ ｜ **[GitHub](https://github.com/zongmanqiu/Pecia/releases/download/1.3.1/Pecia_x64_1.3.1.zip)**
 
 > Dépôt: [Gitee](https://gitee.com/qiuzongman/pecia) | [GitHub](https://github.com/zongmanqiu/Pecia)
 
@@ -43,11 +43,11 @@
 ### Build (Recommandé : un seul clic)
 
 ```bat
-# Après le téléchargement du code source, il suffit de double-cliquer sur ce script.
-# Il exécute dans l'ordre : 1 vérification de la chaîne d'outils → 2 téléchargement de 6 bibliothèques tierces → 3 application des patches →
+REM Après le téléchargement du code source, il suffit de double-cliquer sur ce script.
+REM Il exécute dans l'ordre : 1 vérification de la chaîne d'outils → 2 téléchargement de 6 bibliothèques tierces → 3 application des patches →
 REM 4 cargo fetch + compilation de deux FFI Rust → 5 compilation FLTK + build CMake de Pecia →
-REM exécution par défaut des 33 tests sans fenêtre ; PECIA_GUI_TESTS=1 active aussi le vrai test MCP et exécute les 37 tests.
-# La durée du premier build dépend de la connexion et de la machine ; les builds suivants réutilisent le cache, compilation incrémentale + tests par défaut ≈ 1-2 minutes.
+REM exécution par défaut des tests sans fenêtre ; PECIA_GUI_TESTS=1 active aussi le vrai test MCP et exécute la suite complète.
+REM La durée du premier build dépend de la connexion et de la machine ; les builds suivants réutilisent le cache, compilation incrémentale + tests par défaut ≈ 1-2 minutes.
 build\full.bat
 ```
 
@@ -60,13 +60,14 @@ main/
 ├── CMakeLists.txt      Règles de build (point d'entrée CMake)
 ├── main.cpp            Point d'entrée du programme
 ├── README.md           Ce document (présentation du projet/téléchargement/interface/entrée du build)
-├── docs/               README dans d'autres langues (README.<lang>.md) + captures d'écran de l'interface + intro.pptx
+├── docs/               README dans d'autres langues (README.<lang>.md) + captures d'écran de l'interface
 ├── 目录结构说明.md      Spécifications des répertoires et modules (lecture obligatoire pour les nouveaux développeurs)
 ├── 开发指南.md         Flux de développement/publication, aperçu de l'architecture et liste de vérification avant commit
 ├── AGENTS.md           Conventions d'ingénierie (contributeurs/règles IA)
 ├── HISTORY.md          Historique des versions (à chaque publication, ajouter une nouvelle section de version en haut ; conserver l'ancien contenu inchangé)
 ├── LICENSE             Texte officiel verbatim d'AGPL-3.0 (UTF-8, sans BOM ; les termes ne doivent pas être modifiés)
 ├── THIRD-PARTY-NOTICES.md  Mentions des bibliothèques tierces (nom/version/licence/nombre de correctifs)
+├── licenses/           Textes de licences tierces (dont crates Rust)
 ├── .gitignore          Règles d'ignorance du contrôle de version
 ├── .gitattributes      Règles de fin de ligne et d'attributs de texte
 ├── core/               Logique pure (sans UI)
@@ -93,12 +94,12 @@ main/
 | C++ | C++17 | — |
 | FLTK | 1.4.5 | https://github.com/fltk/fltk |
 | Lua | 5.5.1 | https://github.com/lua/lua |
-| PCRE2 | 10.47 | https://github.com/PCRE2Project/pcre2 |
-| md4c | 2026-09-11 (10fa4f44) | https://github.com/mity/md4c |
+| PCRE2 | 10.49 | https://github.com/PCRE2Project/pcre2 |
+| md4c | 2026-10-19 (f9e5eb23) | https://github.com/mity/md4c |
 | litehtml | 0.10 | https://github.com/litehtml/litehtml |
-| stb | 2026-08-02 (2c980bb5) | https://github.com/nothings/stb |
+| stb | 2026-12-11 (21866938) | https://github.com/nothings/stb |
 | mmdr (mermaid-rs-renderer) | 0.3.1 | crates.io (cargo) |
-| RaTeX (rendu de formules, intégré) | 0.1.14 | crates.io (cargo) |
+| RaTeX (rendu de formules, intégré) | 0.1.16 | crates.io (cargo) |
 | Rust | ≥ 1.85 | https://rustup.rs |
 | Build | CMake + NMake Makefiles + MSVC | — |
 

@@ -10,11 +10,14 @@
 #include "mdview/image_export.h"
 #include "mdview/preprocess.h"
 
+#include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <set>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -62,8 +65,19 @@ static fs::path exe_dir()
     return fs::path(buf).parent_path();
 }
 
-int main()
+static std::string lowerAscii(std::string value)
 {
+    std::transform(value.begin(), value.end(), value.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return value;
+}
+
+int main(int argc, char **argv)
+{
+    bool realNetwork = false;
+    for (int i = 1; i < argc; ++i)
+        realNetwork = realNetwork || std::strcmp(argv[i], "--real-network") == 0;
+    constexpr int kSkipExitCode = 77;  // CTest SKIP_RETURN_CODE（由主审注册）
     // exe 在 build/ 下，故 exe_dir/.. 即仓库根，源码树在 repoRoot/main/。
     // 路径一律从 exe 位置推导，不出现绝对路径字面量。
     //
@@ -73,7 +87,14 @@ int main()
     //   build/ 下那份打包副本 —— 那份谁都能改、也可能过期，拿它当断言的基准
     //   等于没有基准；而且找不到时会打 SKIP 直接 return 0，测试永远绿。
     const fs::path repoRoot = fs::weakly_canonical(exe_dir() / L"..");
-    const fs::path outDir  = repoRoot / L"temp" / L"exp_out";
+    // Every invocation owns its whole output tree. Independent build trees or
+    // concurrent manual runs must not remove each other's exp_out/freshness
+    // fixtures. The source sample still comes from the real source tree.
+    const ULONGLONG runToken = GetTickCount64();
+    const fs::path runRoot = repoRoot / L"temp" /
+        (L"export_e2e_" + std::to_wstring(GetCurrentProcessId()) +
+         L"_" + std::to_wstring(runToken));
+    const fs::path outDir  = runRoot / L"exp_out";
 
     const fs::path mdPath = repoRoot / L"main" / L"example" / L"ex1.markdown" / L"ex1.md";
     if (!fs::exists(mdPath)) {
@@ -82,8 +103,10 @@ int main()
     }
 
     std::error_code ec;
-    fs::remove_all(outDir, ec);
+    fs::remove_all(runRoot, ec);
     fs::create_directories(outDir, ec);
+    const std::string remoteCacheRoot = (runRoot / "remote-cache").string();
+    remote_image_cache_setRootForTests(remoteCacheRoot);
 
     const std::string md = readAll(mdPath);
     if (md.empty()) { std::printf("FAIL: 读不到源 md\n"); return 1; }
@@ -93,9 +116,47 @@ int main()
                                         nullptr, "");
     if (html.empty()) { std::printf("FAIL: md_to_html 返回空\n"); return 1; }
 
+    // CTest must stay deterministic: the sample deliberately points at six
+    // third-party image hosts, and three retries per URL can exceed the 120 s
+    // gate during an outage. By default, serve the actual local sample images
+    // through the same fetch callback and exercise naming, collision handling,
+    // extension selection and file replacement. --real-network retains the
+    // original third-party connectivity audit.
+    RemoteFetchFn remoteFetch = default_remote_fetch();
+    if (!realNetwork) {
+        remoteFetch = [](const std::string& url, const std::string& dest) {
+            if (url.rfind("https://", 0) != 0 && url.rfind("http://", 0) != 0)
+                return false;
+            static const fs::path sourceDir =
+                fs::weakly_canonical(exe_dir() / L"..") /
+                L"main" / L"example" / L"ex1.markdown";
+            const std::string name = lowerAscii(remote_image_file_name(url));
+            if (name.empty()) return false;
+            static const std::pair<const char *, const char *> kFixtures[] = {
+                {"pecia.png", "sample-png.png"},
+                {"pecia.svg", "sample-svg.svg"},
+                {"result.png", "sample-png-alpha.png"},
+                {"e112.gif", "sample-gif.gif"},
+                {"180.jpg", "sample-jpg.jpg"},
+                {"320x180.webp", "sample-webp.webp"},
+            };
+            for (const auto& fixture : kFixtures) {
+                if (name != fixture.first) continue;
+                std::ifstream input(sourceDir / fixture.second,
+                                    std::ios::binary);
+                std::ofstream output(fs::path(dest), std::ios::binary | std::ios::trunc);
+                if (!input || !output) return false;
+                output << input.rdbuf();
+                output.close();
+                return static_cast<bool>(output) && fs::file_size(dest) > 0;
+            }
+            return false;
+        };
+    }
+
     // 第二步：远程图片本地化（导出路径允许补下载）
     std::string page = html;
-    localize_remote_images(page, outDir.string(), default_remote_fetch());
+    localize_remote_images(page, outDir.string(), remoteFetch);
 
     // ---- 回归门禁 ----
 
@@ -146,7 +207,7 @@ int main()
         const int before = count_remote_image_srcs(page);
         if (before > 0) {
             std::string retry = page;
-            localize_remote_images(retry, outDir.string(), default_remote_fetch());
+            localize_remote_images(retry, outDir.string(), remoteFetch);
             const int after = count_remote_image_srcs(retry);
             std::printf("补下载: 残留 %d -> %d\n", before, after);
             if (after < before) page = retry;
@@ -168,7 +229,7 @@ int main()
     };
 
     {
-        const fs::path root = repoRoot / L"temp" / L"export_freshness";
+        const fs::path root = runRoot / L"export_freshness";
         const fs::path srcDir = root / L"src";
         const fs::path outDir2 = root / L"out";
         std::error_code ecFresh;
@@ -181,19 +242,21 @@ int main()
         };
 
         const fs::path doc = srcDir / L"doc.md";
+        static const std::string kPng =
+            "\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
         writeRaw(doc, "![x](pic.png)\n");
-        writeRaw(srcDir / L"pic.png", "NEWNEW");
-        writeRaw(outDir2 / L"pic.png", "OLDOLD");
+        writeRaw(srcDir / L"pic.png", kPng + "NEW");
+        writeRaw(outDir2 / L"pic.png", kPng + "OLD");
 
         bool assetError = false;
         md_to_html("![x](pic.png)\n", outDir2.string(), doc.string(),
                    nullptr, "", false, &assetError);
-        check(readAll(outDir2 / L"pic.png") == "OLDOLD",
+        check(readAll(outDir2 / L"pic.png") == kPng + "OLD",
               "预览路径仍复用同大小本地图片");
 
         md_to_html("![x](pic.png)\n", outDir2.string(), doc.string(),
                    nullptr, "", true, &assetError);
-        check(!assetError && readAll(outDir2 / L"pic.png") == "NEWNEW",
+        check(!assetError && readAll(outDir2 / L"pic.png") == kPng + "NEW",
               "导出路径覆盖同大小本地图片");
 
         const std::string indexBeforeMissing = readAll(outDir2 / L"index.html");
@@ -212,6 +275,48 @@ int main()
         check(copyError, "导出时本地素材复制失败必须报错");
         check(readAll(outDir2 / L"index.html") == indexBeforeMissing,
               "素材复制失败不得覆盖旧 HTML");
+
+        // P2-18: only real image content may be copied; hidden files,
+        // non-image extensions, traversal and absolute paths are refused.
+        const fs::path secret = srcDir / L".env";
+        writeRaw(secret, "SECRET=do-not-copy");
+        writeRaw(srcDir / L"secret.png", "SECRET=not-a-png");
+        fs::create_directories(srcDir / L".ssh", ecFresh);
+        writeRaw(srcDir / L".ssh" / L"id.png", kPng);
+        fs::create_directories(srcDir / L"outside", ecFresh);
+        writeRaw(root / L"outside.png", kPng);
+        bool rejectedError = false;
+        md_to_html("![env](.env) ![fake](secret.png) ![hidden](.ssh/id.png) "
+                   "![up](../outside.png) ![abs](/absolute.png)\n",
+                   (root / L"rejected-out").string(), doc.string(), nullptr, "",
+                   true, &rejectedError, false);
+        check(!fs::exists(root / L"rejected-out" / L".env") &&
+              !fs::exists(root / L"rejected-out" / L"secret.png") &&
+              !fs::exists(root / L"rejected-out" / L".ssh") &&
+              !fs::exists(root / L"rejected-out" / L"outside.png"),
+              "隐藏/非图片/越界/绝对路径均不得复制为导出资产");
+
+        // Destination-specific traversal: the source normalizes inside the
+        // document root (src/nested), while build/../nested would escape the
+        // shallower export directory and write beside it.
+        fs::create_directories(srcDir / L"nested", ecFresh);
+        writeRaw(srcDir / L"nested" / L"pic.png", kPng + "NESTED");
+        bool dstEscapeError = false;
+        const std::string nestedDocDir = (srcDir / L"nested").string() + "\\";
+        md_to_html("![x](../nested/pic.png)\n",
+                   (root / L"rejected-out").string(), nestedDocDir,
+                   nullptr, "", true, &dstEscapeError, false);
+        check(dstEscapeError && !fs::exists(root / L"nested" / L"pic.png"),
+              "图片目标不得借 .. 越出导出目录");
+
+        // The earlier copy-failure case deliberately made out/pic.png a
+        // directory; remove that leftover before testing a real file copy.
+        fs::remove_all(outDir2 / L"pic.png", ecFresh);
+        bool dotSegmentError = false;
+        md_to_html("![x](img/../pic.png)\n", outDir2.string(), doc.string(),
+                   nullptr, "", true, &dotSegmentError, false);
+        check(!dotSegmentError && readAll(outDir2 / L"pic.png") == kPng + "NEW",
+              "规范化后仍在导出目录内的 img/../pic.png 合法");
 
         const fs::path atomicPage = root / L"atomic.html";
         writeRaw(atomicPage, "OLD");
@@ -364,14 +469,23 @@ int main()
     // 仅当"确实有远程图可下、但此刻一个都够不着"时才置 true；
     // 后面的本地化产物断言据此决定是断言还是 SKIP。
     bool remoteDownloadBlocked = false;
+    bool networkProbeAttempted = false;
     std::printf("残留远程图片数 = %d\n", remaining);
     if (remaining == 0) {
         check(true, "无残留远程 src（页面自包含）");
     } else {
         const std::vector<std::string> urls = collectRemoteSrcs(page);
-        RemoteFetchFn fetch = default_remote_fetch();
+        if (urls.empty()) {
+            // remaining>0 with an empty URL collector means the test's own
+            // parser/collection is broken, not a network outage. Never turn
+            // that into SKIP or a successful export.
+            check(false, "残留远程图片存在，但 URL 收集器没有返回任何 URL");
+            return 1;
+        }
+        RemoteFetchFn fetch = remoteFetch;
         bool anyReachable = false;
         for (const auto& u : urls) {
+            networkProbeAttempted = true;
             const fs::path probe = outDir / "__net_probe.tmp";
             const bool ok = fetch && fetch(u, probe.string());
             std::error_code rm;
@@ -494,42 +608,57 @@ int imgExt = 0;
     std::printf("产物目录里的 .img 文件数 = %d\n", imgExt);
     check(imgExt == 0, "产物目录不得含 .img 中间产物（每张图只存一份、且用原名）");
 
-    // temp 根下的 pecia_img_<hash>.img 缓存：先删掉历史残留（旧版本留下的，
-    // 不删的话这条断言检查的是"旧垃圾还在不在"而不是"新代码会不会产生"），
-    // 再跑一遍本地化，确认不会重新长出来。
+    // Snapshot legacy cache names in the shared build/temp directory, then
+    // prove this localization call does not ADD one. Never delete names here:
+    // another concurrently running test may own them.
     const fs::path tempRoot = repoRoot / L"build" / L"temp";
     std::error_code ec3;
     fs::create_directories(tempRoot, ec3);
-    int staleBefore = 0;
-    for (const auto& e : fs::directory_iterator(tempRoot)) {
-        if (e.is_regular_file() &&
-            e.path().filename().string().rfind("pecia_img_", 0) == 0) {
-            fs::remove(e.path());
-            ++staleBefore;
+    auto legacyCaches = [&]() {
+        std::set<std::string> names;
+        for (const auto& e : fs::directory_iterator(tempRoot, ec3)) {
+            if (e.is_regular_file(ec3)) {
+                const std::string name = e.path().filename().string();
+                if (name.rfind("pecia_img_", 0) == 0) names.insert(name);
+            }
         }
-    }
+        return names;
+    };
+    const std::set<std::string> beforeCaches = legacyCaches();
     std::string probe =
         "<html><body><img src=\"https://md-export-test.invalid/x.png\"></body></html>";
     localize_remote_images(probe, outDir.string(), nullptr);   // 渲染路径：不触网
-    int hashedCaches = 0;
-    for (const auto& e : fs::directory_iterator(tempRoot)) {
-        if (e.is_regular_file() &&
-            e.path().filename().string().rfind("pecia_img_", 0) == 0)
-            ++hashedCaches;
-    }
-    std::printf("清理旧残留 %d 个，本地化后新产生的哈希缓存 = %d\n",
-                staleBefore, hashedCaches);
-    check(hashedCaches == 0, "不得再产生 pecia_img_<hash>.img 缓存（旧文件已清理）");
+    const std::set<std::string> afterCaches = legacyCaches();
+    int newHashedCaches = 0;
+    for (const std::string& name : afterCaches)
+        if (beforeCaches.count(name) == 0) ++newHashedCaches;
+    std::printf("历史残留 %zu 个，本次新增哈希缓存 = %d\n",
+                beforeCaches.size(), newHashedCaches);
+    check(newHashedCaches == 0, "不得再产生 pecia_img_<hash>.img 缓存");
 
     std::printf("本地图片引用 = %d  缺失 = %d\n", localRefs, localMissing);
     check(localRefs > 0, "页面含本地图片引用（样例文档应带 sample-*）");
     check(localMissing == 0, "本地图片全部已拷入输出目录");
 
-    // 公式 / mermaid 资源
-    const bool hasFormulaDir = fs::is_directory(outDir / "formulas");
-    const bool hasMermaidDir = fs::is_directory(outDir / "mermaid");
-    std::printf("formulas 目录=%d  mermaid 目录=%d\n", (int)hasFormulaDir,
-                (int)hasMermaidDir);
+    // 公式 / mermaid 资源：目录存在不等于图片生成成功。样例同时包含两者，
+    // 必须至少有一个非空产物；否则预处理/F FI 静默跳过会被当成全绿。
+    auto hasNonEmptyAsset = [](const fs::path& dir) {
+        std::error_code assetEc;
+        if (!fs::is_directory(dir, assetEc)) return false;
+        for (fs::directory_iterator it(dir, assetEc), end;
+             !assetEc && it != end; it.increment(assetEc)) {
+            if (!it->is_regular_file(assetEc)) continue;
+            const auto size = fs::file_size(it->path(), assetEc);
+            if (!assetEc && size > 0) return true;
+        }
+        return false;
+    };
+    const bool hasFormula = hasNonEmptyAsset(outDir / "formulas");
+    const bool hasMermaid = hasNonEmptyAsset(outDir / "mermaid");
+    std::printf("formulas 非空产物=%d  mermaid 非空产物=%d\n",
+                (int)hasFormula, (int)hasMermaid);
+    check(hasFormula, "样例公式至少生成一个非空 PNG");
+    check(hasMermaid, "样例 Mermaid 图至少生成一个非空 PNG");
 
     // ---- 双形态门禁：doc_dir 的两种传法都必须能把本地图拷进 build_dir ----
     // 上面那段用的是【文件全路径】（形态 A，导出路径）。但 MainWindow 预览
@@ -539,7 +668,7 @@ int imgExt = 0;
     // 预览页里的 sample-* 全部断链，而导出页一切正常 —— 两者症状相反，
     // 只测一边必然漏。这里两种形态各跑一遍，输出到不同目录互不干扰。
     {
-        const fs::path outB = repoRoot / L"temp" / L"exp_out_dirform";
+        const fs::path outB = runRoot / L"exp_out_dirform";
         std::error_code ec2;
         fs::remove_all(outB, ec2);
         fs::create_directories(outB, ec2);
@@ -582,7 +711,7 @@ int imgExt = 0;
             "## 被保护的标题\n"
             "\n"
             "正文段落。\n";
-        const fs::path trapDir = repoRoot / L"temp" / L"trap_out";
+        const fs::path trapDir = runRoot / L"trap_out";
         fs::remove_all(trapDir, ec);
         fs::create_directories(trapDir, ec);
         const std::string trapHtml =
@@ -604,7 +733,7 @@ int imgExt = 0;
             "```text\n"
             "before $$inside-code$$ after\n"
             "```\n";
-        const fs::path fenceDir = repoRoot / L"temp" / L"fence_out";
+        const fs::path fenceDir = runRoot / L"fence_out";
         fs::remove_all(fenceDir, ec);
         fs::create_directories(fenceDir, ec);
         const std::string fenceHtml =
@@ -623,7 +752,7 @@ int imgExt = 0;
     {
         const std::string jsMd =
             "[click](JavaScript:alert(1)) [up](JAVASCRIPT:alert(2)) [lo](javascript:alert(3))\n";
-        const fs::path jsDir = repoRoot / L"temp" / L"jsurl_out";
+        const fs::path jsDir = runRoot / L"jsurl_out";
         fs::remove_all(jsDir, ec);
         fs::create_directories(jsDir, ec);
         md_to_html(jsMd, jsDir.string(), std::string(), nullptr, std::string());
@@ -957,7 +1086,51 @@ int imgExt = 0;
         check(tb.find("about:blank") != std::string::npos, "中和后写入 about:blank");
     }
 
+    // ---- P1-12/P1-14: omitted-semicolon numeric entities and URL contexts ----
+    {
+        std::string urls =
+            "<a href=\"javascript&#58/alert(1)\">x</a>"
+            "<a href=\"data:text/html;base64,PHNjcmlwdD4=\">d</a>"
+            "<form action=\"data:text/html,x\"><button>go</button></form>"
+            "<img src=\"data:image/svg+xml;base64,PHN2Zz4=\">"
+            "<img src=\"data:image/png;base64,iVBORw0KGgo=\">"
+            "<meta http-equiv=\"refres&#104\" content=\"0;url=x\">";
+        sanitizeBrowserHtml(urls);
+        check(urls.find("&#58/") == std::string::npos &&
+              urls.find("about:blank") != std::string::npos,
+              "无分号十进制实体不得隐藏 javascript:");
+        check(urls.find("data:text/html") == std::string::npos,
+              "导航与表单不得保留 data: URL");
+        check(urls.find("data:image/svg+xml") == std::string::npos,
+              "图片不得接受活动 SVG data URL");
+        check(urls.find("data:image/png;base64") != std::string::npos,
+              "安全 PNG data URL 保留");
+        check(urls.find("http-equiv") == std::string::npos,
+              "无分号实体编码的 meta refresh 必须删除");
+        check(is_openable_image_name("active.svg") &&
+              !is_external_openable_image_name("active.svg"),
+              "SVG 可在内嵌预览，但不得交给外部默认程序");
+    }
+
     std::printf("\n%d checks, %d failed\n", checks, fails);
     std::printf("产物: %s\n", index.string().c_str());
-    return fails ? 1 : 0;
+    if (fails) {
+        std::printf("保留失败现场: %s\n", runRoot.string().c_str());
+        return 1;
+    }
+    if (!realNetwork && remoteDownloadBlocked) {
+        std::printf("FAIL: deterministic local fetch left remote image srcs\n");
+        return 1;
+    }
+    int exitCode = 0;
+    if (remoteDownloadBlocked && networkProbeAttempted) {
+        // Unique marker plus conventional 77. CTest must register either the
+        // dedicated skip regex or SKIP_RETURN_CODE=77 (主审负责 CMake).
+        std::printf("PECIA-GATE-SKIP: remote image network unreachable; "
+                    "network-dependent assertions skipped\n");
+        exitCode = kSkipExitCode;
+    }
+    std::error_code cleanupEc;
+    fs::remove_all(runRoot, cleanupEc);
+    return cleanupEc ? 1 : exitCode;
 }

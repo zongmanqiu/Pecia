@@ -15,6 +15,7 @@
 #include "ui/ConfirmDialog.h"
 #include "ui/InfoWindow.h"
 #include "core/Config.h"
+#include "core/TextStatistics.h"
 #include "core/Theme.h"
 #include "core/I18n.h"
 #include "core/UiBridge.h"
@@ -215,126 +216,72 @@ void MainWindow::cbSelectFont(Fl_Widget * /*w*/, void *data) {
     }
 }
 
-// View > Statistics... - shows detailed document statistics.
+// View > Statistics... - full document plus the current non-empty selection.
 void MainWindow::cbStatistics(Fl_Widget * /*w*/, void *data) {
     MainWindow *self = static_cast<MainWindow *>(data);
     if (!self || !self->activeTab()) return;
     Fl_Text_Buffer *buf = self->activeTab()->doc->buffer();
-    const char *text = buf->text();
-    int len = buf->length();
+    if (!buf) return;
 
-    int totalChars = len;
-    int charsNoSpace = 0;
-    int cjkChars = 0;
-    int words = 0;
-    int paragraphs = 0;
-    int lines = 0;
-    int emptyLines = 0;
+    auto statsFor = [](const char *text, int len) {
+        TextStatisticsData s;
+        calculateTextStatistics(text, len > 0 ? static_cast<std::size_t>(len) : 0, s);
+        return s;
+    };
 
-    bool inWord = false;
-    bool inParagraph = false;
-    bool prevWasNewline = false;
-    bool lineHasContent = false;   // current line has any non-whitespace
+    char *full = buf->text();
+    const TextStatisticsData document = statsFor(full, buf->length());
+    free(full);
 
-    int i = 0;
-    while (i < len) {
-        unsigned char c = (unsigned char)text[i];
-
-        if (c == '\n') {
-            lines++;
-            if (!lineHasContent) emptyLines++;   // blank line (empty or whitespace-only)
-            if (inParagraph && prevWasNewline) {
-                paragraphs++;
-                inParagraph = false;
-            }
-            prevWasNewline = true;
-            lineHasContent = false;
-            i++;
-            continue;
-        }
-        prevWasNewline = false;
-
-        if (c != ' ' && c != '\t' && c != '\r') {
-            charsNoSpace++;
-            inParagraph = true;
-            lineHasContent = true;
-        }
-
-        if (c >= 0x80) {
-            int seqLen = 1;
-            if ((c & 0xE0) == 0xC0) seqLen = 2;
-            else if ((c & 0xF0) == 0xE0) seqLen = 3;
-            else if ((c & 0xF8) == 0xF0) seqLen = 4;
-
-            if (seqLen >= 3 && i + seqLen <= len) {
-                unsigned int cp = 0;
-                if (seqLen == 3) {
-                    cp = ((c & 0x0F) << 12) |
-                         (((unsigned char)text[i+1] & 0x3F) << 6) |
-                         ((unsigned char)text[i+2] & 0x3F);
-                } else if (seqLen == 4) {
-                    cp = ((c & 0x07) << 18) |
-                         (((unsigned char)text[i+1] & 0x3F) << 12) |
-                         (((unsigned char)text[i+2] & 0x3F) << 6) |
-                         ((unsigned char)text[i+3] & 0x3F);
-                }
-                if ((cp >= 0x4E00 && cp <= 0x9FFF) ||
-                    (cp >= 0x3400 && cp <= 0x4DBF) ||
-                    (cp >= 0x20000 && cp <= 0x2A6DF) ||
-                    (cp >= 0x3000 && cp <= 0x303F) ||
-                    (cp >= 0xFF00 && cp <= 0xFFEF) ||
-                    (cp >= 0x2E80 && cp <= 0x2EFF) ||
-                    (cp >= 0x31C0 && cp <= 0x31EF) ||
-                    (cp >= 0xF900 && cp <= 0xFAFF) ||
-                    (cp >= 0xAC00 && cp <= 0xD7AF) ||
-                    (cp >= 0x3040 && cp <= 0x309F) ||
-                    (cp >= 0x30A0 && cp <= 0x30FF)) {
-                    cjkChars++;
-                }
-            }
-            i += seqLen;
-            if (inWord) inWord = false;
-            continue;
-        }
-
-        bool isWordChar = ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '\'');
-        if (isWordChar) {
-            if (!inWord) {
-                inWord = true;
-                words++;
-            }
-        } else {
-            inWord = false;
-        }
-        i++;
+    int selStart = 0, selEnd = 0;
+    const bool hasSelection = buf->selection_position(&selStart, &selEnd) &&
+                              selEnd > selStart;
+    TextStatisticsData selection;
+    if (hasSelection) {
+        char *selected = buf->text_range(selStart, selEnd);
+        selection = statsFor(selected, selEnd - selStart);
+        free(selected);
     }
-    if (len > 0 && text[len-1] != '\n') {
-        lines++;
-        if (!lineHasContent) emptyLines++;
+
+    auto rowsFor = [](const TextStatisticsData &s, bool includeBytes) {
+        std::vector<InfoRow> rows = {
+            { I18n::get("statistics.characters"), std::to_string(s.characters) },
+            { I18n::get("statistics.wordchars"), std::to_string(s.charactersNoSpace) },
+            { I18n::get("statistics.cjk"), std::to_string(s.cjkCharacters) },
+            { I18n::get("statistics.words"), std::to_string(s.words) },
+            { I18n::get("statistics.paragraphs"), std::to_string(s.paragraphs) },
+            { I18n::get("statistics.emptylines"), std::to_string(s.emptyLines) },
+            { I18n::get("statistics.lines"), std::to_string(s.lines) }
+        };
+        if (includeBytes)
+            rows.push_back({ I18n::get("statistics.utf8bytes"),
+                             std::to_string(s.utf8Bytes) });
+        return rows;
+    };
+
+    std::vector<InfoRow> rows;
+    if (hasSelection) {
+        rows.push_back({ I18n::get("statistics.selection"), "" });
+        auto selectedRows = rowsFor(selection, false);
+        rows.insert(rows.end(), selectedRows.begin(), selectedRows.end());
+        rows.push_back({ I18n::get("statistics.document"), "" });
     }
-    if (inParagraph) paragraphs++;
-    free((void *)text);
+    auto documentRows = rowsFor(document, true);
+    rows.insert(rows.end(), documentRows.begin(), documentRows.end());
 
     InfoWindow iw;
     iw.setTheme(&self->m_theme, self->m_cfg->getUiFontSize());
-    iw.setTitle(I18n::get("statistics.title"));
-    iw.setWidth(320);
-    iw.setRows({
-        { I18n::get("statistics.characters"),        std::to_string(totalChars) },
-        { I18n::get("statistics.wordchars"),         std::to_string(charsNoSpace) },
-        { I18n::get("statistics.cjk"),               std::to_string(cjkChars) },
-        { I18n::get("statistics.words"),             std::to_string(words) },
-        { I18n::get("statistics.paragraphs"),        std::to_string(paragraphs) },
-        { I18n::get("statistics.emptylines"),        std::to_string(emptyLines) },
-        { I18n::get("statistics.lines"),             std::to_string(lines) }
-    });
+    iw.setTitle(I18n::get(hasSelection ? "statistics.title_selection"
+                                       : "statistics.title"));
+    iw.setWidth(340);
+    iw.setRows(rows);
     iw.show();
 }
 
 // Edit > Go To... - shows the Go To bar
 void MainWindow::cbGotoLine(Fl_Widget * /*w*/, void *data) {
     MainWindow *self = static_cast<MainWindow *>(data);
-    if (!self) return;
+    if (!self || !self->canGoToLine()) return;
     Tab *t = self->activeTab();
     if (!t) return;
 

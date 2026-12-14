@@ -33,6 +33,7 @@
 #include <litehtml.h>
 
 #include <cstdio>
+#include <map>
 #include <set>
 #include <string>
 #include <vector>
@@ -197,6 +198,22 @@ void check_operator_eq_fields()
     CHECK(c1 == c2);
     c2.set_order(1);
     CHECK(!(c1 == c2));
+
+    // Diagnostic dump must read each field from its own member. Historically
+    // min_height/max_height were both printed from the corresponding width.
+    css_properties dump;
+    dump.set_min_width(css_length(11, css_units_px));
+    dump.set_min_height(css_length(22, css_units_px));
+    dump.set_max_width(css_length(33, css_units_px));
+    dump.set_max_height(css_length(44, css_units_px));
+    const auto attrs = dump.dump_get_attrs();
+    std::map<std::string, std::string> values;
+    for (const auto &attr : attrs)
+        values[std::get<0>(attr)] = std::get<1>(attr);
+    CHECK(values["min_width"].find("11") != std::string::npos);
+    CHECK(values["min_height"].find("22") != std::string::npos);
+    CHECK(values["max_width"].find("33") != std::string::npos);
+    CHECK(values["max_height"].find("44") != std::string::npos);
 }
 
 #undef FLIP

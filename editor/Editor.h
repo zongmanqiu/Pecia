@@ -209,6 +209,11 @@ private:
     void applyLineHighlight();
 
     bool applyIncrementalStyleEdit(int pos, int nInserted, int nDeleted);
+    // Keep an existing style buffer exactly aligned with the text buffer.
+    // Edit coordinates allow a cheap splice; invalid/missing coordinates
+    // fall back to an ordinary full resize. No buffer is created merely to
+    // satisfy this invariant (large files intentionally have none).
+    void ensureStyleBufferLength(int pos = -1, int nInserted = 0, int nDeleted = 0);
     void rebuildStyleRange(int start, int end);
 
     // Scan the buffer for http:// / https:// URLs and mark them

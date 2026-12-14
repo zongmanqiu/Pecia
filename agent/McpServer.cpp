@@ -15,6 +15,7 @@
 #include <io.h>
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <list>
 #include <map>
 #include <mutex>
@@ -390,7 +391,7 @@ unsigned long long beginRequestCancellation(const std::string &idJson, bool *cre
     }
     if (staleTicket) {
         const bool cancelled = HostRegistry::instance().cancel(staleTicket);
-        opLog("mcp: reused id %s: previous queued operation %s", idJson.c_str(),
+        opLog("mcp: reused request id: previous queued operation %s",
               cancelled ? "cancelled" : "already running or completed");
     }
     return gen;
@@ -470,7 +471,7 @@ void rememberTimedOutTicket(const std::string &idJson, const HostRegistry::Ticke
     }
     if (cancelNow) {
         const bool cancelled = HostRegistry::instance().cancel(ticket);
-        opLog("mcp: cancellation %s: %s", idJson.c_str(),
+        opLog("mcp: timed-out request cancellation: %s",
               cancelled ? "queued operation cancelled"
                         : "operation already running or completed; it may still be applied");
     }
@@ -505,19 +506,21 @@ void cancelTimedOutTicket(const OpValue *requestId)
     }
     if (!haveTicket) return;
     const bool cancelled = HostRegistry::instance().cancel(ticket);
-    opLog("mcp: cancellation %s: %s", key.c_str(),
+    opLog("mcp: cancellation notification: %s",
           cancelled ? "queued operation cancelled"
                     : "operation already running or completed; it may still be applied");
 }
 
 // JSON-RPC-level call: args map already validated by caller of dispatch.
-std::string handleToolsCall(const OpValue &req, const std::string &idJson)
+std::string handleToolsCall(const OpValue &req, const std::string &idJson,
+                            std::string *toolNameOut = nullptr)
 {
     const OpValue *params = req.find("params");
     const OpValue *nameV = params ? params->find("name") : nullptr;
     if (!nameV || nameV->kind() != OpValue::Kind::Str)
         return errorObj(idJson, -32602, "params.name missing");
     const std::string tool = nameV->getString();
+    if (toolNameOut) *toolNameOut = tool;
 
     const OpDef *def = HostRegistry::instance().find(tool);
     if (!def)
@@ -700,15 +703,29 @@ std::string handleLine(const std::string &line, std::string *idOut = nullptr)
     if (method == "tools/list") return notif ? "" : resultObj(idJson, buildToolsList());
     if (method == "tools/call") {
         if (notif) {
-            // ONE rule for every method: a notification is EXECUTED but
-            // never answered. Dropping the call instead would leave the
-            // agent believing a write happened that never did - the tool
-            // really runs on the UI thread, it just has nobody to answer.
-            const std::string frame = handleToolsCall(msg, idJson);
-            if (!frame.empty()) opLog("mcp: notification tool call: %s", frame.c_str());
+            // Audit P2-17: a tool call without an id has no response channel
+            // and must not execute writes (doc.apply_edit/console.set).
+            // Protocol notifications remain consumed and unanswered.
             return "";
         }
-        return handleToolsCall(msg, idJson);
+        std::string tool;
+        const auto started = std::chrono::steady_clock::now();
+        std::string frame = handleToolsCall(msg, idJson, &tool);
+        const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - started).count();
+        // Metadata only: never log the request frame, arguments, result text,
+        // or the response frame. Those can contain document/console bodies.
+        std::string safeTool;
+        safeTool.reserve(tool.size());
+        for (unsigned char c : tool) {
+            const bool allowed = isalnum(c) || c == '.' || c == '_' || c == '-';
+            safeTool += allowed ? (char)c : '?';
+        }
+        if (safeTool.size() > 80) safeTool.resize(80);
+        opLog("mcp: tool=%s response_bytes=%zu elapsed_ms=%lld",
+              safeTool.empty() ? "(invalid)" : safeTool.c_str(), frame.size(),
+              (long long)elapsedMs);
+        return frame;
     }
 
     if (notif) return "";   // unknown notifications are silently consumed
@@ -943,11 +960,12 @@ int runFixtureRound()
         // float anywhere (incl. id position) is outside our int64 JSON
         // contract: the whole line is a parse error, connection survives
         {R"({"jsonrpc":"2.0","id":1.5,"method":"ping"})", "\"code\":-32700"},
-        // every method is notification-safe: consumed, never answered
+        // every method is notification-safe: consumed, never answered.
+        // tools/call is additionally NOT executed without an id (P2-17).
         {R"({"jsonrpc":"2.0","method":"initialize","params":{"protocolVersion":"2025-11-25"}})", ""},
         {R"({"jsonrpc":"2.0","method":"ping"})", ""},
         {R"({"jsonrpc":"2.0","method":"tools/list"})", ""},
-        {R"({"jsonrpc":"2.0","method":"tools/call","params":{"name":"echo","arguments":{"text":"x"}}})", ""},
+        {R"({"jsonrpc":"2.0","method":"tools/call","params":{"name":"echo","arguments":{"text":"notification-secret"}}})", ""},
         // an id of a type JSON-RPC does not allow -> Invalid Request
         {R"({"jsonrpc":"2.0","id":true,"method":"ping"})", "\"code\":-32600"},
         {R"({"jsonrpc":"2.0","id":{"a":1},"method":"ping"})", "\"code\":-32600"},
@@ -980,6 +998,29 @@ int runFixtureRound()
             std::fprintf(stderr, "FAIL selftest golden: %s\n  want [%s]\n  got  [%s]\n",
                          n.line.c_str(), n.mustContain, got.c_str());
         }
+    }
+
+    // P2-17 behavior: a notification tools/call must not reach the registry.
+    {
+        static int notificationCalls = 0;
+        OpDef probe;
+        probe.name = "notification_probe";
+        probe.description = "selftest only";
+        probe.args = {};
+        probe.perm = OpPerm::Read;
+        probe.handler = [](const std::map<std::string, OpValue>&) {
+            ++notificationCalls;
+            return OpOutcome::success(OpValue::makeBool(true));
+        };
+        void* const owner = &probe;
+        HostRegistry::instance().add(probe, owner);
+        const std::string notification =
+            R"({"jsonrpc":"2.0","method":"tools/call","params":{"name":"notification_probe","arguments":{}}})";
+        if (!handleLine(notification).empty() || notificationCalls != 0) {
+            ++fails;
+            std::fprintf(stderr, "FAIL notification tools/call executed\n");
+        }
+        HostRegistry::instance().removeOwner(owner);
     }
 
     // serverInfo carries the build's own identity. This used to be a literal,

@@ -14,6 +14,25 @@
 
 ---
 
+## 1.3.1 (2026-12-15)
+
+**Changed**
+
+- **Send to AI now quotes instead of sending**: the editor's "Send to AI" no longer fires a request the moment text is selected. It places the selection into the AI input box as a quote, so you can type an instruction such as "translate" or "polish" first and send it yourself - no more request going out before you said what to do, and no more losing the selection.
+- **Release notes render as Markdown**: the update page no longer shows raw `**bold**` and `code` markers. Notes use the same full rendering as the editor preview - headings, lists and inline code are laid out properly.
+
+**Added**
+
+- **Local AI servers need no API key**: when the endpoint points at the local machine (localhost / 127.0.0.1), the API key can be left empty to connect straight to a local model; public endpoints still require a key.
+- **Fuller script listing**: `script.list` now includes scripts in every group, including sub-groups, so scripts nested two levels deep are no longer missed.
+
+**Fixed**
+
+- **Readable AI errors**: HTTP 401 / 403 / 404 / 429, timeouts and offline cases now show a short message instead of pasting a whole HTML error page into the chat. Oversized requests are rejected with a notice instead of risking unexpected overage.
+- **Misspelled script arguments are rejected**: unknown parameter names or invalid values are refused rather than silently ignored.
+- **Status files are no longer exposed**: the scripting interface can only read document files, not configuration, chat history or other runtime state files.
+- **Fewer occasional crashes**: exception guards were added to several timer-driven tasks, reducing rare unexpected exits during long sessions.
+
 ## 1.3.0 (2026-12-01)
 
 **Added**

@@ -5,8 +5,8 @@
 
 ---
 
-**⬇️ indir 1.3.0: [Gitee](https://gitee.com/qiuzongman/pecia/releases/download/1.3.0/Pecia_x64_1.3.0.zip)**
- ｜ **[GitHub](https://github.com/zongmanqiu/Pecia/releases/download/1.3.0/Pecia_x64_1.3.0.zip)**
+**⬇️ indir 1.3.1: [Gitee](https://gitee.com/qiuzongman/pecia/releases/download/1.3.1/Pecia_x64_1.3.1.zip)**
+ ｜ **[GitHub](https://github.com/zongmanqiu/Pecia/releases/download/1.3.1/Pecia_x64_1.3.1.zip)**
 
 > Deposu: [Gitee](https://gitee.com/qiuzongman/pecia) | [GitHub](https://github.com/zongmanqiu/Pecia)
 
@@ -45,8 +45,8 @@
 ```bat
 REM Kaynak kodunu indirdikten sonra, yalnızca bu betiği çift tıklayın.
 REM Sırasıyla şunları çalıştırır: 1 araç zinciri kontrolü → 2 altı üçüncü taraf kütüphanesi indirme → 3 yamaları uygulama →
-REM 4 cargo fetch + iki Rust FFI derleme → 5 FLTK + CMake ile Pecia üçlüsünü derleme →
-REM varsayılan: 33 penceresiz test; PECIA_GUI_TESTS=1 tüm 37 testi (GUI + gerçek MCP) çalıştırır.
+REM 4 cargo fetch + iki Rust FFI derleme → 5 FLTK + CMake ile Pecia'yı derleme →
+REM varsayılan: penceresiz testler; PECIA_GUI_TESTS=1 GUI ve gerçek MCP dahil tüm testleri çalıştırır.
 REM İlk çalışma süresi internet ve bilgisayara bağlıdır; bundan sonra önbellek kullanılır, artımlı derleme + test yaklaşık 1-2 dakika sürer.
 build\full.bat
 ```
@@ -60,13 +60,14 @@ main/
 ├── CMakeLists.txt      Derleme kuralları (CMake girişi)
 ├── main.cpp            Program girişi
 ├── README.md           Bu belge (proje tanıtımı/indirme/arayüz/derleme girişi)
-├── docs/               Diğer dillerdeki README sürümleri (README.<lang>.md) + arayüz ekran görüntüleri + intro.pptx
+├── docs/               Diğer dillerdeki README sürümleri (README.<lang>.md) + arayüz ekran görüntüleri
 ├── 目录结构说明.md      Dizin ve modül standartları (devralma okuması zorunlu)
 ├── 开发指南.md         Geliştirme/sürüm akışı, mimari genel bakış ve commit öncesi kontrol listesi
 ├── AGENTS.md           Mühendislik kuralları (katkıda bulunanlar/YA kuralları)
 ├── HISTORY.md          Sürüm geçmişi (yayın sırasında en üste yeni bir sürüm bölümü ekleyin; eski içeriği değiştirmeden bırakın)
 ├── LICENSE             AGPL-3.0 resmi metninin birebir hali (UTF-8, BOM yok; koşullar değiştirilemez)
 ├── THIRD-PARTY-NOTICES.md  Üçüncü taraf kütüphane bildirimleri (ad/sürüm/lisans/yama sayısı)
+├── licenses/           Üçüncü taraf lisans metinleri (Rust crate'leri dahil)
 ├── .gitignore          Sürüm kontrolü yoksayma kuralları
 ├── .gitattributes      Satır sonu ve metin özniteliği kuralları
 ├── core/               Çekirdek saf mantık (UI yok)
@@ -93,12 +94,12 @@ main/
 | C++ | C++17 | — |
 | FLTK | 1.4.5 | https://github.com/fltk/fltk |
 | Lua | 5.5.1 | https://github.com/lua/lua |
-| PCRE2 | 10.47 | https://github.com/PCRE2Project/pcre2 |
-| md4c | 2026-09-11 (10fa4f44) | https://github.com/mity/md4c |
+| PCRE2 | 10.49 | https://github.com/PCRE2Project/pcre2 |
+| md4c | 2026-10-19 (f9e5eb23) | https://github.com/mity/md4c |
 | litehtml | 0.10 | https://github.com/litehtml/litehtml |
-| stb | 2026-08-02 (2c980bb5) | https://github.com/nothings/stb |
+| stb | 2026-12-11 (21866938) | https://github.com/nothings/stb |
 | mmdr (mermaid-rs-renderer) | 0.3.1 | crates.io (cargo) |
-| RaTeX (formül işleme, dahili) | 0.1.14 | crates.io (cargo) |
+| RaTeX (formül işleme, dahili) | 0.1.16 | crates.io (cargo) |
 | Rust | ≥ 1.85 | https://rustup.rs |
 | Derleme | CMake + NMake Makefiles + MSVC | — |
 

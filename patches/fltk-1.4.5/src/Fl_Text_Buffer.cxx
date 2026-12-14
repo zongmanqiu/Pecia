@@ -629,6 +629,10 @@ int Fl_Text_Buffer::undo(int *cursorPos) {
     delete action;
 
     if (ret) {
+      // PATCHED by Pecia (Patch 6): the generated redo action must carry
+      // the same transaction flag as the action just undone. Otherwise
+      // redo() stops after the first primitive event of a grouped undo.
+      mUndo->group = isGroup;
       // push the generated undo action to the redo list
       mRedoList->push(mUndo);
       // PATCHED by Pecia (Patch 6): apply_undo no longer pushes

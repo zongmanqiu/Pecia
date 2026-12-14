@@ -20,6 +20,7 @@
 #include <FL/Fl_Group.H>
 
 #include "core/ShortcutCore.h"
+#include "AIChat/AiChatLog.h"
 
 class Fl_Text_Display;
 class Fl_Text_Buffer;
@@ -69,6 +70,16 @@ public:
     // which is a button.
     void focusInput();
 
+    // Put quoted text into the input box for the user to annotate (e.g.
+    // "translate this:"), WITHOUT sending anything. The editor's selection is
+    // left intact by the caller; the user decides what to ask for.
+    void prefillInput(const std::string &text);
+
+    // Snapshot of the input box text (no ownership transfer). Exposed so
+    // regressions can assert that quoteToAiChat filled the box without
+    // sending anything; harmless for production callers.
+    std::string currentInputText() const;
+
     // Internal geometry, from this pane's own x/y/w/h (see .cpp).
     void relayout();
 
@@ -99,8 +110,13 @@ private:
     // exe 同级 ai_chat.txt，追加式日志：每条消息发送/收到时立即落盘，
     // "清除"才清空——不点清除就不消失。格式与解析见 AIChat/AiChatLog.h。
     const std::wstring &chatLogPath() const { return m_logPath; }
-    void appendChatFile(const char *role, const std::string &text);
-    void loadChatLog();
+    bool appendChatFile(const char *role, const std::string &text,
+                        long long *beforeSize = nullptr,
+                        long long *newSize = nullptr);
+    bool commitAssistantReply(const std::string &content);
+    void finishRequestUi(bool releaseClaim = true);
+    bool loadChatLog(bool allowAutoSend = true);
+    void rebuildChatView(const std::vector<ai_chat_log::Entry> &entries);
 
     // Cursor blink: toggles the input editor's cursor every 500ms,
     // same as MainWindow::cursorBlinkCb (FLTK has no built-in blink).
@@ -117,6 +133,18 @@ private:
     // doSend()（输入框路径）在追加完 user 记录后也走到这里。
     void startRequest();
     long long m_logSize = -1;   // 上次已知的日志文件字节数（-1 = 尚未统计）
+    bool m_logDirtyWhileBusy = false;
+    long long m_requestInsertOffset = 0;
+    long long m_requestExpectedSize = 0;
+    std::string m_requestPrefixHash;
+    // File offset of the trailing user turn whose request was actually
+    // started. Empty replies/errors must not make reload auto-send it again.
+    long long m_requestedUserOffset = -1;
+    std::string m_requestedUserIdentity;
+    // Claim contention is transient (another instance may finish and release
+    // between polls). Retry at a low frequency instead of losing the turn.
+    unsigned long long m_nextClaimRetryTick = 0;
+    std::unique_ptr<ai_chat_log::RequestClaim> m_requestClaim;
 
     struct Result {
         AIChatPane *owner;
@@ -146,6 +174,8 @@ private:
 
     std::vector<std::pair<std::string, std::string>> m_history;
     std::size_t m_loadOmitted = 0;  // log entries older than the 100-message replay cap
+    long long   m_historyFileOffset = 0; // marker of the last replayed entry
+    bool        m_historyReady = false;  // a complete log was parsed
     bool        m_busy = false;
 
     // Cancellation flag for the in-flight AI request. Shared ownership with

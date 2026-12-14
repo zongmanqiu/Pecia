@@ -499,6 +499,14 @@ public:
         // Unregister from the shared IME hook before the widget goes away.
         ImeInPlace::release(this);
 #endif
+        // highlight_data() does not take ownership. Detach first so FLTK does
+        // not retain a pointer into the style buffer while the base class
+        // destructor runs, then release the buffer this editor allocated.
+        Fl_Text_Buffer *styles = m_styleBuf;
+        if (m_hlDataSet)
+            highlight_data(nullptr, nullptr, 0, 'A', nullptr, nullptr);
+        m_styleBuf = nullptr;
+        delete styles;
     }
 
     // ---- ImeInPlace::Host (same composition path as the main editor) ----

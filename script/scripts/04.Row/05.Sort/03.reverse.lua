@@ -49,7 +49,6 @@ end
 
 for i = 1, math.floor(#lines / 2) do
     lines[i], lines[#lines - i + 1] = lines[#lines - i + 1], lines[i]
-    eols[i], eols[#eols - i + 1] = eols[#eols - i + 1], eols[i]
 end
 
 local out = {}

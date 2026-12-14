@@ -58,17 +58,22 @@ void MainWindow::trimSoonCb(void *data)
 void MainWindow::statusUpdateCb(void *data) {
     auto *self = static_cast<MainWindow *>(data);
     if (!self) return;
-    self->updateStatusBar();
-    // 预览状态归一化（兜"分屏下把内容删空"的输入路径）：空文档 + 仅预览 →
-    // 退回分屏；菜单"仅预览"的置灰跟着"当前文档是否为空"走——菜单项亮着但
-    // 点下去被拒绝时，界面上没有任何反馈，看起来就是坏了。每次按键后跑一次，
-    // 判空是 O(1) 短路（长度 0 / 超长不扫内容，见 hasPreviewContent）。
-    self->normalizePreviewState();
-    // If line highlight is on, update it when cursor moves to a new line.
-    // updateLineHighlight() is a no-op if the line hasn't changed.
-    if (self->m_cfg->getHighlightCurrentLine()) {
-        Tab *t = self->activeTab();
-        if (t) t->editor->updateLineHighlight();
+    // Red line 6: timer callback - never let an exception escape (fastfail).
+    try {
+        self->updateStatusBar();
+        // 预览状态归一化（兜"分屏下把内容删空"的输入路径）：空文档 + 仅预览 →
+        // 退回分屏；菜单"仅预览"的置灰跟着"当前文档是否为空"走——菜单项亮着但
+        // 点下去被拒绝时，界面上没有任何反馈，看起来就是坏了。每次按键后跑一次，
+        // 判空是 O(1) 短路（长度 0 / 超长不扫内容，见 hasPreviewContent）。
+        self->normalizePreviewState();
+        // If line highlight is on, update it when cursor moves to a new line.
+        // updateLineHighlight() is a no-op if the line hasn't changed.
+        if (self->m_cfg->getHighlightCurrentLine()) {
+            Tab *t = self->activeTab();
+            if (t) t->editor->updateLineHighlight();
+        }
+    } catch (...) {
+        opLog("statusUpdateCb: swallowed exception");
     }
 }
 
@@ -87,11 +92,17 @@ void MainWindow::statusUpdateCb(void *data) {
 void MainWindow::cursorBlinkCb(void *data) {
     auto *self = static_cast<MainWindow *>(data);
     if (!self) return;
-    self->m_cursorVisible = !self->m_cursorVisible;
-    Tab *t = self->activeTab();
-    if (t && Fl::focus() == t->editor && self->shown()) {
-        t->editor->show_cursor(self->m_cursorVisible ? 1 : 0);
-        t->editor->damage(FL_DAMAGE_CHILD);
+    // Red line 6: timer callback. Re-arm outside the try so one failure
+    // cannot permanently stop the blinking caret.
+    try {
+        self->m_cursorVisible = !self->m_cursorVisible;
+        Tab *t = self->activeTab();
+        if (t && Fl::focus() == t->editor && self->shown()) {
+            t->editor->show_cursor(self->m_cursorVisible ? 1 : 0);
+            t->editor->damage(FL_DAMAGE_CHILD);
+        }
+    } catch (...) {
+        opLog("cursorBlinkCb: swallowed exception");
     }
     Fl::add_timeout(0.5, cursorBlinkCb, self);
 }
@@ -199,33 +210,52 @@ void MainWindow::autoSaveCb(void *data) {
     if (!self) return;
 
     int interval = self->m_cfg->getAutoSaveInterval();
-    if (interval <= 0) return;   // auto-save disabled
-
-    // Save every dirty tab that already has a file path.
-    // Unnamed files are skipped (no prompt).
-    for (int i = 0; i < (int)self->m_tabsList.size(); ++i) {
-        Document *doc = self->m_tabsList[i].doc;
-        if (!doc->isDirty()) continue;
-        if (!doc->filePath()[0]) continue;   // never auto-save unnamed
-        // A lossy target needs an explicit user choice ("save as UTF-8").
-        // Skip it here instead of popping a modal from the timer callback.
-        if (!doc->canEncode(doc->encoding())) continue;
-        doc->saveFile();
-        // Silently update UI (no error alert on failure — auto-save
-        // should be unobtrusive).
-        self->updateTabLabel(i);
-        self->updateTitle();
-        self->updateStatusBar();
+    if (interval <= 0) {
+        // Record the disabled state: otherwise the stale armed interval makes
+        // scheduleAutoSave() think a timer is still running and re-enabling
+        // auto-save never arms one again.
+        self->m_autoSaveArmedInterval = 0;
+        return;
     }
 
-    // Re-arm for the next interval.
+    // Red line 6: timer callback. saveFile() does file IO and the UI updates
+    // can allocate; an escaping exception here would fastfail (0xC0000409)
+    // and bypass the crash handler. Swallow and log, then re-arm regardless
+    // so a single failure cannot silently kill auto-save for the session.
+    try {
+        // Save every dirty tab that already has a file path.
+        // Unnamed files are skipped (no prompt).
+        for (int i = 0; i < (int)self->m_tabsList.size(); ++i) {
+            Document *doc = self->m_tabsList[i].doc;
+            if (!doc->isDirty()) continue;
+            if (!doc->filePath()[0]) continue;   // never auto-save unnamed
+            // A lossy target needs an explicit user choice ("save as UTF-8").
+            // Skip it here instead of popping a modal from the timer callback.
+            if (!doc->canEncode(doc->encoding())) continue;
+            doc->saveFile();
+            // Silently update UI (no error alert on failure — auto-save
+            // should be unobtrusive).
+            self->updateTabLabel(i);
+            self->updateTitle();
+            self->updateStatusBar();
+        }
+    } catch (...) {
+        opLog("autoSaveCb: swallowed exception");
+    }
+
+    // Re-arm for the next interval and remember the active period.
+    self->m_autoSaveArmedInterval = interval;
     Fl::add_timeout((double)interval, autoSaveCb, self);
 }
 
 void MainWindow::scheduleAutoSave() {
-    // Remove any pending auto-save timer.
+    const int interval = m_cfg->getAutoSaveInterval();
+    // syncFromConfig() runs for every settings.ini change. Re-arm only when
+    // the effective interval actually changes; unrelated settings must not
+    // continually postpone a due auto-save. The first call always arms.
+    if (interval == m_autoSaveArmedInterval) return;
+    m_autoSaveArmedInterval = interval;
     Fl::remove_timeout(autoSaveCb, this);
-    int interval = m_cfg->getAutoSaveInterval();
     if (interval > 0) {
         Fl::add_timeout((double)interval, autoSaveCb, this);
     }

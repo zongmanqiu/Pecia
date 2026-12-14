@@ -12,6 +12,7 @@
 #include "ui/MainWindow.h"
 
 #include "core/HostOps.h"
+#include "core/OpLog.h"           // drainUiQueue: log any escaping handler exception
 #include "editor/Document.h"
 #include "editor/Editor.h"
 #include "core/PathUtils.h"
@@ -46,6 +47,7 @@
 #include <cctype>
 #include <deque>
 #include <mutex>
+#include <set>
 
 // ---------------------------------------------------------------------------
 // UI dispatch queue
@@ -118,7 +120,18 @@ void drainUiQueue(void *)
             g_uiQueue.pop_front();
         }
         g_inHostHandler++;
-        task.fn(task.arg);
+        // Red line 6: this is an Fl::awake callback. An exception escaping it
+        // becomes a 0xC0000409 fastfail (no dump) and would skip the decrement
+        // below, wedging g_inHostHandler > 0 so no packet ever drains again.
+        // applyPacket() already catches its own handler exceptions, but the
+        // awake-entry point must be self-contained: swallow + log here too.
+        try {
+            task.fn(task.arg);
+        } catch (const std::exception &e) {
+            opLog("drainUiQueue: handler exception: %s", e.what());
+        } catch (...) {
+            opLog("drainUiQueue: unknown handler exception");
+        }
         g_inHostHandler--;
     }
 }
@@ -243,10 +256,25 @@ void MainWindow::registerHostOps()
     std::shared_ptr<std::atomic<bool>> alive = m_alive;
     reg.setWriteGate([this, alive](const std::string &opName) {
         if (!alive->load()) return false;   // the owning window is gone
-        Tab *t = activeTab();
-        if (!t || !t->doc) return true;
-        if (opName == "doc.save") return !t->doc->isReadOnly();
-        return t->doc->isEditable();
+
+        // Non-document operations must remain usable in preview-only mode
+        // and for read-only documents. Only operations that mutate the
+        // active text buffer (and doc.save's file overwrite) need a gate.
+        static const std::set<std::string> kDocumentWriteOps = {
+            "doc.apply_edit", "doc.replace_all", "lua.run", "script.run"
+        };
+        if (kDocumentWriteOps.count(opName) != 0) {
+            Tab *t = activeTab();
+            return !t || !t->doc || t->doc->isEditable();
+        }
+        if (opName == "doc.save") {
+            Tab *t = activeTab();
+            return !t || !t->doc || !t->doc->isReadOnly();
+        }
+        // doc.open/new, tab.switch, console.set/show, script.save, ai.send
+        // and UI operations do not modify the active document. Their own
+        // handlers enforce dirty-document prompts, path safety and IO errors.
+        return true;
     });
 
     // ---- helpers shared by handlers ------------------------------------
@@ -321,9 +349,10 @@ void MainWindow::registerHostOps()
              [activeBuf](const std::map<std::string, OpValue> &) -> OpOutcome {
         Fl_Text_Buffer *buf = activeBuf();
         if (!buf) return OpOutcome::fail("not_found: no active document");
+        const int length = buf->length();
         char *t = buf->text();
         if (!t) return OpOutcome::fail("internal: text");
-        std::string md = t;
+        std::string md(t, static_cast<size_t>(length));
         free(t);
         std::vector<PreviewHeading> hs;
         extractOutlineHeadings(md, hs);
@@ -348,9 +377,10 @@ void MainWindow::registerHostOps()
         if (!buf) return OpOutcome::fail("not_found: no active document");
         const std::string &needle = a.at("needle").getString();
         if (needle.empty()) return OpOutcome::fail("bad_arg: needle is empty");
+        const int length = buf->length();
         char *t = buf->text();
         if (!t) return OpOutcome::fail("internal: text");
-        std::string all = t;
+        std::string all(t, static_cast<size_t>(length));
         free(t);
         OpValue lst = OpValue::makeList();
         size_t pos = 0;
@@ -362,25 +392,47 @@ void MainWindow::registerHostOps()
     }});
 
     reg.add({"script.list",
-             "Script bar catalog: {root:[names], groups:[{name, scripts:[names]}]} (paths relative to script/).",
+             "Script bar catalog: {root:[names], groups:[{name, scripts:[names], subGroups:[...]}], all:[relative paths]}. "
+             "Use `all` for discovery: every runnable script's path relative to script/, no extension "
+             "(e.g. \"Row/dedupe\"), including level-2 groups that `groups` alone used to omit. "
+             "Pass any `all` entry directly to script.run's `name`.",
              {},
              OpPerm::Read,
              [](const std::map<std::string, OpValue> &) -> OpOutcome {
         ScriptCatalog cat = scriptManagerScan();
         OpValue m = OpValue::makeMap();
         OpValue root = OpValue::makeList();
-        for (const auto &s : cat.rootScripts) root.push(OpValue::makeStr(s));
+        OpValue all = OpValue::makeList();
+        for (const auto &s : cat.rootScripts) {
+            root.push(OpValue::makeStr(s));
+            all.push(OpValue::makeStr(s));
+        }
         m.set("root", std::move(root));
         OpValue groups = OpValue::makeList();
-        for (const auto &g : cat.groups) {
+        // Recursively serialize one level of group (level-1 or level-2) and
+        // collect every script's runnable relative path into `all`.
+        auto serializeGroup = [&](const ScriptGroup &g, const std::string &prefix,
+                                  auto &&self) -> OpValue {
             OpValue gm = OpValue::makeMap();
             gm.set("name", OpValue::makeStr(g.name));
+            gm.set("display_name", OpValue::makeStr(g.displayName));
+            const std::string groupPath = prefix + g.name + "/";
             OpValue sl = OpValue::makeList();
-            for (const auto &s : g.scripts) sl.push(OpValue::makeStr(s));
+            for (const auto &s : g.scripts) {
+                sl.push(OpValue::makeStr(s));
+                all.push(OpValue::makeStr(groupPath + s));
+            }
             gm.set("scripts", std::move(sl));
-            groups.push(std::move(gm));
-        }
+            OpValue subs = OpValue::makeList();
+            for (const auto &sub : g.subGroups)
+                subs.push(self(sub, groupPath, self));
+            gm.set("subGroups", std::move(subs));
+            return gm;
+        };
+        for (const auto &g : cat.groups)
+            groups.push(serializeGroup(g, "", serializeGroup));
         m.set("groups", std::move(groups));
+        m.set("all", std::move(all));
         m.set("root_path", OpValue::makeStr(cat.rootPath));
         return OpOutcome::success(std::move(m));
     }});
@@ -395,17 +447,57 @@ void MainWindow::registerHostOps()
         if (name.find('/') != std::string::npos || name.find('\\') != std::string::npos
             || name.find("..") != std::string::npos || name.empty() || name.front() == '.')
             return OpOutcome::fail("bad_arg: bare file name required");
+        // Compare suffixes and the blacklist case-insensitively. Windows'
+        // filesystem is case-insensitive, so a case-sensitive comparison here
+        // is a bypass: "Script.Last.txt" misses the "script.last.txt" blacklist
+        // yet fl_fopen() still opens the same state file. Lowercase a copy for
+        // all checks; keep the original `name` for the actual path below.
+        std::string lower = name;
+        for (size_t i = 0; i < lower.size(); ++i) {
+            const unsigned char c = static_cast<unsigned char>(lower[i]);
+            if (c >= 'A' && c <= 'Z') lower[i] = static_cast<char>(c - 'A' + 'a');
+        }
+        // Only shipped documentation is readable through this op. Without a
+        // suffix whitelist, runtime state files that happen to be .txt or
+        // .json next to the exe (ai_chat.txt, script.last.txt, settings.ini,
+        // update.cache.json ...) leak through a bare name, breaking the
+        // documented "MCP exposes no settings reader" boundary.
+        static const char *const kAllowedSuffix[] = {".txt", ".md", ".html"};
+        bool allowed = false;
+        for (const char *suf : kAllowedSuffix) {
+            if (lower.size() >= std::strlen(suf) &&
+                lower.compare(lower.size() - std::strlen(suf), std::strlen(suf), suf) == 0) {
+                allowed = true;
+                break;
+            }
+        }
+        if (!allowed)
+            return OpOutcome::fail("bad_arg: only shipped .txt/.md/.html docs are readable");
+        // Explicitly reject known runtime state files that use an allowed
+        // suffix. The suffix gate alone cannot tell lua_api.txt (shipped doc)
+        // from ai_chat.txt (private log), so name them here. Compared against
+        // the lowercased copy so case variants cannot slip through.
+        static const char *const kStateFiles[] = {
+            "ai_chat.txt", "ai_chat.log.txt", "script.last.txt"
+        };
+        for (const char *bad : kStateFiles) {
+            if (lower == bad)
+                return OpOutcome::fail("bad_arg: runtime state file is not documentation");
+        }
         // Install layout (docs/RELEASE_CHECKLIST.md §三): the API text ships as
-        // script/lua_api.txt, handbook pages land in docs/ when the updater
-        // fetches them, and root files sit next to the exe. Looking only in the
-        // exe directory made this answer not_found for lua_api.txt - the first
-        // call the instructions tell every agent to make.
-        static const char *const subdirs[] = { "script", "docs", "" };
+        // script/lua_api.txt and handbook pages land in docs/ when the updater
+        // fetches them. Only those two shipped-doc directories are searched.
+        // The exe root is deliberately NOT included: it holds runtime state
+        // (ai_chat.txt, script.last.txt, settings.ini) and arbitrary user files
+        // (todo.md), none of which are documentation. A bare-name blacklist
+        // cannot cover that set completely (8.3 short names, new state files),
+        // so restricting the search root closes the gap structurally instead.
+        static const char *const subdirs[] = { "script", "docs" };
         const std::string base = pathutil::exeDir() + "\\";
         std::string path;
         FILE *f = nullptr;
         for (const char *sub : subdirs) {
-            path = *sub ? base + sub + "\\" + name : base + name;
+            path = base + sub + "\\" + name;
             f = fl_fopen(path.c_str(), "rb");
             if (f) break;
         }
@@ -438,10 +530,18 @@ void MainWindow::registerHostOps()
         const std::string &oldT = a.at("old_text").getString();
         const std::string &newT = a.at("new_text").getString();
         if (oldT.empty()) return OpOutcome::fail("bad_arg: old_text is empty");
+        const int length = buf->length();
         char *t = buf->text();
         if (!t) return OpOutcome::fail("internal: text");
-        std::string all = t;
+        std::string all(t, static_cast<size_t>(length));
         free(t);
+        // The editor/FLTK line layout and undo paths are not NUL-safe. Files
+        // containing NUL are rejected by Document; do not let a host write
+        // introduce one into a live buffer and then hang the UI.
+        if (oldT.find('\0') != std::string::npos ||
+            newT.find('\0') != std::string::npos ||
+            all.find('\0') != std::string::npos)
+            return OpOutcome::fail("bad_arg: NUL is not supported in editor text");
         size_t at;
         if (a.count("anchor")) {
             const std::string &anc = a.at("anchor").getString();
@@ -464,7 +564,7 @@ void MainWindow::registerHostOps()
             return OpOutcome::fail("not_found: old_text at target position");
         buf->undo_begin();          // one undo step for the whole edit
         buf->remove((int)at, (int)(at + oldT.size()));
-        buf->insert((int)at, newT.c_str());
+        buf->insert((int)at, newT.data(), static_cast<int>(newT.size()));
         buf->undo_end();
         OpValue m = OpValue::makeMap();
         m.set("pos", OpValue::makeInt((long long)at));
@@ -482,10 +582,15 @@ void MainWindow::registerHostOps()
         const std::string &needle = a.at("search").getString();
         const std::string &repl = a.at("replace").getString();
         if (needle.empty()) return OpOutcome::fail("bad_arg: search is empty");
+        const int length = buf->length();
         char *t = buf->text();
         if (!t) return OpOutcome::fail("internal: text");
-        std::string all = t;
+        std::string all(t, static_cast<size_t>(length));
         free(t);
+        if (needle.find('\0') != std::string::npos ||
+            repl.find('\0') != std::string::npos ||
+            all.find('\0') != std::string::npos)
+            return OpOutcome::fail("bad_arg: NUL is not supported in editor text");
         int count = 0;
         size_t pos = 0;
         while ((pos = all.find(needle, pos)) != std::string::npos) {
@@ -507,10 +612,10 @@ void MainWindow::registerHostOps()
         // history. Fl_Text_Buffer::text() clears mUndo/mUndoList (see
         // src/Fl_Text_Buffer.cxx:309-311), so the whole-buffer write wiped
         // every edit the user could still undo - and the replace itself was
-        // not undoable either. select()+replace_selection() goes through the
-        // normal BufReplace path, which is undoable.
-        buf->select(0, buf->length());
-        buf->replace_selection(out.c_str());
+        // not undoable either. replace() goes through the normal buffer
+        // replacement path inside the same undo transaction and accepts an
+        // explicit length so embedded NUL bytes survive the write-back.
+        buf->replace(0, buf->length(), out.data(), static_cast<int>(out.size()));
         buf->undo_end();
         return OpOutcome::success(OpValue::makeInt(count));
     }});
@@ -637,7 +742,17 @@ void MainWindow::registerHostOps()
 
     // Shared tail: push the script's final cursor/selection back into the
     // editor (same contract as the script bar path).
-    auto syncEditorAfterRun = [this](LuaEditorHost &host) {
+    auto syncEditorAfterRun = [this](LuaEditorHost &host,
+                                     std::shared_ptr<LuaDocumentGuard> guard) {
+        // Never derive the post-run editor from whatever tab is active now:
+        // ui.wait may have closed/switched tabs. The engine has already
+        // refused the commit if this fails; skip cursor/selection sync too.
+        if (!guard) return;
+        // A successful run commits scratch edits straight to the live buffer,
+        // so the guard's revision is stale by design. Refresh it first, or
+        // validate() rejects our own write and the caret never moves.
+        noteLuaHostDocumentWrite(*guard);
+        if (!validateLuaDocumentGuard(*guard, nullptr)) return;
         Tab *t = activeTab();
         if (!t || !t->editor || !t->doc) return;
         Fl_Text_Buffer *buf = t->doc->buffer();
@@ -695,6 +810,23 @@ void MainWindow::registerHostOps()
         host.buffer = buf;
         host.cursorPos = t->editor->insert_position();
         host.hasSelection = buf->selection_position(&host.selStart, &host.selEnd);
+        auto documentGuard = std::make_shared<LuaDocumentGuard>(
+            captureLuaDocumentGuard(*t));
+        host.validate = [this, documentGuard](std::string *why) {
+            // Token check FIRST: only a live window may re-enter its members.
+            if (!documentGuard->windowAlive || !documentGuard->windowAlive->load() ||
+                !documentGuard->tabAlive || !documentGuard->tabAlive->load()) {
+                if (why) *why = "document_closed_during_wait";
+                return false;
+            }
+            return validateLuaDocumentGuard(*documentGuard, why);
+        };
+        host.noteHostDocumentWrite = [this, documentGuard]() {
+            noteLuaHostDocumentWrite(*documentGuard);
+        };
+        host.beforeHostDocumentWrite = [this, documentGuard](std::string *why) {
+            return validateLuaDocumentGuard(*documentGuard, why);
+        };
         // The selection can be stated explicitly: most built-in scripts act
         // ONLY on a selection, and an agent has no mouse. [sel_start, sel_end)
         // are byte offsets into the document.
@@ -723,10 +855,13 @@ void MainWindow::registerHostOps()
         std::string err;
         char langCode[16] = "en";
         m_cfg->getLang(langCode, sizeof(langCode), "en");
+        const std::shared_ptr<std::atomic<bool>> windowAlive = m_alive;
         const bool ok = m_luaEngine->run(a.at("code").getString(), host,
                                          nullptr, &err, nullptr, langCode,
                                          &res, &opts);
-        syncEditorAfterRun(host);
+        if (!windowAlive || !windowAlive->load())
+            return OpOutcome::fail("document_closed_during_wait");
+        syncEditorAfterRun(host, documentGuard);
         // The user sees their document change; give them the one-line
         // reason. No info window here - it is modal and would stall the
         // single-in-flight endpoint (m037).
@@ -787,11 +922,28 @@ void MainWindow::registerHostOps()
         for (const auto &li : I18n::scanLanguages()) knownLangs.push_back(li.code);
         const LuaParamSet decls = luaParseParams(script, langCode, knownLangs);
         const OpValue *pmap = a.count("params") ? &a.at("params") : nullptr;
+        if (pmap && !pmap->isMap())
+            return OpOutcome::fail("bad_arg: params must be a map");
+        // Reject unknown keys and non-string values instead of silently
+        // ignoring them: a typo'd param name used to vanish and the script
+        // would run with its default, which is worse than a clear error.
+        if (pmap) {
+            for (const auto &kv : pmap->map()) {
+                bool declared = false;
+                for (const LuaParam &p : decls.params) {
+                    if (p.name == kv.first) { declared = true; break; }
+                }
+                if (!declared)
+                    return OpOutcome::fail("bad_arg: unknown param: " + kv.first);
+                if (kv.second.kind() != OpValue::Kind::Str)
+                    return OpOutcome::fail("bad_arg: param must be a string: " + kv.first);
+            }
+        }
         std::vector<std::pair<std::string, std::string>> paramValues;
         for (const LuaParam &p : decls.params) {
             std::string v;
             bool given = false;
-            if (pmap && pmap->kind() == OpValue::Kind::Map) {
+            if (pmap) {
                 if (const OpValue *pv = pmap->find(p.name)) {
                     v = pv->getString();
                     given = true;
@@ -813,6 +965,23 @@ void MainWindow::registerHostOps()
         host.buffer = buf;
         host.cursorPos = t->editor->insert_position();
         host.hasSelection = buf->selection_position(&host.selStart, &host.selEnd);
+        auto documentGuard = std::make_shared<LuaDocumentGuard>(
+            captureLuaDocumentGuard(*t));
+        host.validate = [this, documentGuard](std::string *why) {
+            // Token check FIRST: only a live window may re-enter its members.
+            if (!documentGuard->windowAlive || !documentGuard->windowAlive->load() ||
+                !documentGuard->tabAlive || !documentGuard->tabAlive->load()) {
+                if (why) *why = "document_closed_during_wait";
+                return false;
+            }
+            return validateLuaDocumentGuard(*documentGuard, why);
+        };
+        host.noteHostDocumentWrite = [this, documentGuard]() {
+            noteLuaHostDocumentWrite(*documentGuard);
+        };
+        host.beforeHostDocumentWrite = [this, documentGuard](std::string *why) {
+            return validateLuaDocumentGuard(*documentGuard, why);
+        };
         // The selection can be stated explicitly: most built-in scripts act
         // ONLY on a selection, and an agent has no mouse. [sel_start, sel_end)
         // are byte offsets into the document.
@@ -838,10 +1007,13 @@ void MainWindow::registerHostOps()
 
         LuaRunResult res;
         std::string err;
+        const std::shared_ptr<std::atomic<bool>> windowAlive = m_alive;
         const bool ok = m_luaEngine->run(script, host, nullptr, &err,
                                          paramValues.empty() ? nullptr : &paramValues,
                                          langCode, &res, &opts);
-        syncEditorAfterRun(host);
+        if (!windowAlive || !windowAlive->load())
+            return OpOutcome::fail("document_closed_during_wait");
+        syncEditorAfterRun(host, documentGuard);
         // The user sees their document change; give them the one-line
         // reason. No info window here - it is modal and would stall the
         // single-in-flight endpoint (m037).
@@ -918,46 +1090,92 @@ void MainWindow::registerHostOps()
             if (!overwrite) return OpOutcome::fail("bad_arg: exists (pass overwrite=true)");
         }
         const std::string text = luaDraftText();
-        FILE *fp = fl_fopen(target.c_str(), "wb");
-        if (!fp) return OpOutcome::fail("internal: cannot write " + target);
-        fwrite("\xEF\xBB\xBF", 1, 3, fp);          // BOM: matches the script bar loader
-        fwrite(text.data(), 1, text.size(), fp);
-        fclose(fp);
+        static unsigned long saveSequence = 0;
+        const std::string tmp = target + ".tmp." +
+            std::to_string(GetCurrentProcessId()) + "." +
+            std::to_string(++saveSequence);
+        FILE *fp = fl_fopen(tmp.c_str(), "wb");
+        if (!fp) return OpOutcome::fail("internal: cannot write " + tmp);
+        bool ok = fwrite("\xEF\xBB\xBF", 1, 3, fp) == 3;  // BOM: script loader
+        if (ok && !text.empty())
+            ok = fwrite(text.data(), 1, text.size(), fp) == text.size();
+        if (fflush(fp) != 0) ok = false;
+        if (fclose(fp) != 0) ok = false;
+        if (!ok) {
+            std::error_code removeError;
+            std::filesystem::remove(pathutil::fromUtf8(tmp), removeError);
+            return OpOutcome::fail("internal: incomplete script write " + target);
+        }
+#if defined(_WIN32)
+        const std::wstring wtmp = pathutil::fromUtf8(tmp).wstring();
+        const std::wstring wtarget = pathutil::fromUtf8(target).wstring();
+        // The final publish, not the earlier fopen probe, decides whether an
+        // existing target may be replaced. Without REPLACE_EXISTING, Windows
+        // fails atomically if another process created the target after the
+        // probe (or if an existing unreadable target made that probe fail).
+        DWORD moveFlags = MOVEFILE_WRITE_THROUGH;
+        if (overwrite) moveFlags |= MOVEFILE_REPLACE_EXISTING;
+        ok = MoveFileExW(wtmp.c_str(), wtarget.c_str(), moveFlags) != 0;
+#else
+        std::error_code existsError;
+        if (!overwrite && std::filesystem::exists(
+                pathutil::fromUtf8(target), existsError)) {
+            ok = false;
+        } else {
+            ok = std::rename(tmp.c_str(), target.c_str()) == 0;
+        }
+#endif
+        if (!ok) {
+            std::error_code removeError;
+            std::filesystem::remove(pathutil::fromUtf8(tmp), removeError);
+            return OpOutcome::fail("internal: cannot publish script " + target);
+        }
         reloadScriptBar();
         return OpOutcome::success(OpValue::makeStr(target));
     }});
 
     reg.add({"ai.send",
-             "Append text to the built-in AI chat as a user message (opens the AI column, independent of the preview column). Independent of MCP: this feeds Pecia's OWN configured endpoint, not the caller.",
+             "Append text to the built-in AI chat as a user message (opens the AI column, independent of the preview column). Independent of MCP: this feeds Pecia's OWN configured endpoint, not the caller. Returns int = byte offset of the appended turn: pass it as ai.get's `after` to fetch THIS question's reply (poll until non-empty) instead of a stale earlier answer.",
              {{"text", "string", "user message"}},
              OpPerm::Write,
              [this](const std::map<std::string, OpValue> &a) -> OpOutcome {
         std::string err;
-        if (!sendToAiChat(a.at("text").getString(), &err))
+        long long offset = -1;
+        if (!sendToAiChatWithOffset(a.at("text").getString(), &err, &offset))
             return OpOutcome::fail("internal: " + err);
-        return OpOutcome::success(OpValue::makeBool(true));
+        return OpOutcome::success(OpValue::makeInt(offset));
     }});
 
     reg.add({"ai.get",
-             "Last assistant reply in the built-in AI chat log (\"\" when none). Returns str.",
-             {},
+             "Assistant reply in the built-in AI chat log. Without `after`: the last reply (\"\" when none). With `after` (byte offset returned by ai.send): the first assistant reply that starts after that offset (\"\" until it arrives) - poll to wait for a specific answer. Returns str.",
+             {{"after", "int?", "byte offset from ai.send; only replies after it count"}},
              OpPerm::Read,
-             [this](const std::map<std::string, OpValue> &) -> OpOutcome {
+             [this](const std::map<std::string, OpValue> &a) -> OpOutcome {
+        const long long after = a.count("after") ? a.at("after").getInt() : -1;
         const std::wstring logPath = aiChatLogPath();
         FILE *fp = _wfopen(logPath.c_str(), L"rb");
         if (!fp) return OpOutcome::success(OpValue::makeStr(std::string()));
-        std::string raw;
-        {
-            char chunk[8192];
-            size_t got = 0;
-            while ((got = fread(chunk, 1, sizeof(chunk), fp)) > 0)
-                raw.append(chunk, got);
+        // Align with AIChatPane's load guard: never materialize an unbounded
+        // log into memory just to read the last reply.
+        constexpr long long kMaxLogBytes = 64LL << 20;
+        if (_fseeki64(fp, 0, SEEK_END) != 0) { fclose(fp); return OpOutcome::fail("internal: seek"); }
+        const __int64 sz = _ftelli64(fp);
+        if (sz < 0 || sz > kMaxLogBytes) {
             fclose(fp);
+            return OpOutcome::fail(sz > kMaxLogBytes
+                ? "internal: chat log exceeds 64 MB"
+                : "internal: size");
         }
-        std::string last;
-        for (const auto &e : ai_chat_log::parseChatLog(raw))
-            if (e.role == "assistant") last = e.content;
-        return OpOutcome::success(OpValue::makeStr(std::move(last)));
+        if (_fseeki64(fp, 0, SEEK_SET) != 0) { fclose(fp); return OpOutcome::fail("internal: rewind"); }
+        std::string raw((size_t)sz, '\0');
+        if (!raw.empty() && fread(&raw[0], 1, raw.size(), fp) != raw.size()) {
+            fclose(fp);
+            return OpOutcome::fail("internal: short read");
+        }
+        fclose(fp);
+        const std::string reply =
+            ai_chat_log::replyAfter(ai_chat_log::parseChatLog(raw), after);
+        return OpOutcome::success(OpValue::makeStr(reply));
     }});
 
     // -----------------------------------------------------------------

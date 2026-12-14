@@ -244,6 +244,58 @@ int main() {
         CHECK(out == c.expect);
     }
 
+    // --- 5. regressions: selection preservation and EOL slots ---------
+    // These scripts now return replacement text; running them with the
+    // original `input` must retain the selected body exactly once.
+    static const BehCase selectionCases[] = {
+        {"06.Markdown/06.Insert/03.image.lua", "abc", "![abc]()"},
+        {"06.Markdown/06.Insert/04.link.lua",  "abc", "[abc]()"},
+    };
+    for (const auto &c : selectionCases) {
+        bool ok = false;
+        const std::string src = readFile(root / fs::path(c.rel), &ok);
+        CHECK(ok);
+        if (!ok) continue;
+        std::string out, err;
+        CHECK(runScriptWithInput(src, c.input, out, err));
+        CHECK(out == c.expect);
+    }
+
+    // Sorting reverses text lines but never moves the EOL associated with
+    // a line slot: "a\nb" -> "b\na", not "ba\n".
+    {
+        bool ok = false;
+        const fs::path p = root / "04.Row/05.Sort/03.reverse.lua";
+        const std::string src = readFile(p, &ok);
+        CHECK(ok);
+        std::string out, err;
+        if (ok && runScriptWithInput(src, "a\nb", out, err)) {
+            CHECK(out == "b\na");
+        } else {
+            CHECK(false);
+        }
+    }
+
+    // Excel-style labels stay alphabetic beyond 26 and never index string
+    // bytes outside 1..255.
+    {
+        bool ok = false;
+        const fs::path p = root / "01.No/04_letter_dot.lua";
+        const std::string src = readFile(p, &ok);
+        CHECK(ok);
+        std::string out, err;
+        if (ok && runScriptWithInput(src,
+                "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\n"
+                "l11\nl12\nl13\nl14\nl15\nl16\nl17\nl18\nl19\nl20\n"
+                "l21\nl22\nl23\nl24\nl25\nl26\nl27", out, err)) {
+            CHECK(out.find("Z. l26") != std::string::npos);
+            CHECK(out.find("AA. l27") != std::string::npos);
+            CHECK(out.find("[") == std::string::npos);
+        } else {
+            CHECK(false);
+        }
+    }
+
     std::fprintf(stderr, "%d checks, %d failures\n",
                  test::checkCount(), test::failCount());
     return test::failCount() ? 1 : 0;

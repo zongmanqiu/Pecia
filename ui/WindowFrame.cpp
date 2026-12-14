@@ -617,9 +617,11 @@ void WindowFrame::applyMaximized(Fl_Window *win) {
     HWND hwnd = fl_xid(win);
     if (!hwnd) return;
 
-    // Get the work area (screen minus taskbar)
-    RECT work;
-    SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+    // Use the monitor containing this window, not the primary display.
+    HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi = { sizeof(mi) };
+    if (!mon || !GetMonitorInfoW(mon, &mi)) return;
+    const RECT &work = mi.rcWork;
 
     // Account for the custom frame offset:
     // The NC_PAD pixels on left/right/bottom are non-client areas that

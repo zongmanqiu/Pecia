@@ -6,7 +6,7 @@ REM Pecia's Markdown preview renders Mermaid diagrams and LaTeX formulas through
 REM two Rust FFI crates that we wrote ourselves:
 REM
 REM   .thirdparty/mermaid-rs-renderer-0.3.1/mmdr-ffi/  -> mermaid_ffi.lib
-REM   .thirdparty/RaTeX-0.1.14/ratex-ffi/              -> ratex_ffi.lib
+REM   .thirdparty/RaTeX-0.1.16/ratex-ffi/              -> ratex_ffi.lib
 REM
 REM Both need a Rust toolchain AND their upstream crates downloaded from
 REM crates.io. This script does the two things that the C/C++ libraries do not
@@ -29,7 +29,7 @@ setlocal enabledelayedexpansion
 
 call "%~dp0_common.bat"
 if %ERRORLEVEL% neq 0 (
-    pause
+    if not "!PECIA_CHAINED!"=="1" if not "!PECIA_NO_PAUSE!"=="1" pause
     exit /b 1
 )
 
@@ -41,7 +41,7 @@ echo.
 where cargo >nul 2>&1
 if %ERRORLEVEL% neq 0 (
     echo   [ERROR] wei zhao dao cargo - qing an zhuang Rust: https://rustup.rs
-    pause
+    if not "!PECIA_CHAINED!"=="1" if not "!PECIA_NO_PAUSE!"=="1" pause
     exit /b 1
 )
 
@@ -57,7 +57,7 @@ if not exist "%RATEX_FFI_DIR%\Cargo.toml" (
 )
 if "!FFI_FAIL!"=="1" (
     echo   qing xian yun xing 3_patch.bat
-    pause
+    if not "!PECIA_CHAINED!"=="1" if not "!PECIA_NO_PAUSE!"=="1" pause
     exit /b 1
 )
 
@@ -69,14 +69,14 @@ echo.
 echo   mermaid-ffi:
 call "%SCRIPT_DIR%_common.bat" :fetch_rust_deps "%MMDR_FFI_DIR%"
 if !ERRORLEVEL! neq 0 (
-    pause
+    if not "!PECIA_CHAINED!"=="1" if not "!PECIA_NO_PAUSE!"=="1" pause
     exit /b 1
 )
 echo.
 echo   ratex-ffi:
 call "%SCRIPT_DIR%_common.bat" :fetch_rust_deps "%RATEX_FFI_DIR%"
 if !ERRORLEVEL! neq 0 (
-    pause
+    if not "!PECIA_CHAINED!"=="1" if not "!PECIA_NO_PAUSE!"=="1" pause
     exit /b 1
 )
 echo.
@@ -93,13 +93,13 @@ set "SKIPPED=0"
 
 call :build_one "%MMDR_FFI_DIR%" "mermaid-rs-renderer-0.3.1" "mermaid_ffi.lib" "mermaid-ffi" 2
 if !ERRORLEVEL! neq 0 (
-    pause
+    if not "!PECIA_CHAINED!"=="1" if not "!PECIA_NO_PAUSE!"=="1" pause
     exit /b 1
 )
 
-call :build_one "%RATEX_FFI_DIR%" "RaTeX-0.1.14" "ratex_ffi.lib" "ratex-ffi" 3
+call :build_one "%RATEX_FFI_DIR%" "RaTeX-0.1.16" "ratex_ffi.lib" "ratex-ffi" 3
 if !ERRORLEVEL! neq 0 (
-    pause
+    if not "!PECIA_CHAINED!"=="1" if not "!PECIA_NO_PAUSE!"=="1" pause
     exit /b 1
 )
 
@@ -116,7 +116,7 @@ echo   %RATEX_FFI_DIR%\target\release\ratex_ffi.lib
 echo.
 
 cd /d "%SCRIPT_DIR%"
-if not "!PECIA_CHAINED!"=="1" pause
+if not "!PECIA_CHAINED!"=="1" if not "!PECIA_NO_PAUSE!"=="1" pause
 exit /b 0
 
 

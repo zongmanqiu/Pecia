@@ -1,6 +1,7 @@
 // LuaEngine.h - embedded Lua 5.5 runtime for user text-processing scripts
 #pragma once
 
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -21,6 +22,27 @@ struct LuaEditorHost {
     int  selStart = 0;                  // selection range; selStart == selEnd => none
     int  selEnd = 0;
     bool hasSelection = false;
+
+    // Optional liveness/commit gate. The UI binds this to the ORIGINAL tab,
+    // not to whatever happens to be active after a nested ui.wait event pump.
+    // It is called before accessing the live buffer at run start, after UI
+    // callbacks that may pump events, and again immediately before commit.
+    // Returning false means "do not touch buffer/editor"; why receives a
+    // stable machine-readable reason when provided.
+    std::function<bool(std::string *why)> validate;
+
+    // Optional notification after a host op successfully writes the live
+    // document (doc.apply_edit / doc.replace_all). The host may advance its
+    // guard's own-write baseline; unrelated UI/event-pump operations must NOT
+    // call it. When set, the engine will not overwrite those direct writes
+    // with the stale scratch snapshot at final commit.
+    std::function<void()> noteHostDocumentWrite;
+
+    // Called BEFORE dispatching doc.apply_edit/replace_all. It revalidates the
+    // original tab/document so a nested tab.switch/doc.open cannot redirect a
+    // write into another document. Returns false and a stable reason when the
+    // original host is no longer writable.
+    std::function<bool(std::string *why)> beforeHostDocumentWrite;
 };
 
 // LuaEngine

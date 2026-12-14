@@ -7,6 +7,7 @@
 #include "image_export.h"
 
 #include "core/PathUtils.h"
+#include "url_entities.h"
 
 #include <algorithm>
 #include <atomic>
@@ -15,6 +16,7 @@
 #include <cstdio>
 #include <cwchar>
 #include <filesystem>
+namespace fs = std::filesystem;
 #include <string>
 #include <thread>
 #include <utility>
@@ -51,22 +53,32 @@ unsigned img_url_hash(const std::string& s)
     return h;
 }
 
-// Minimal entity decoding: md4c escapes "&" as "&amp;" inside attributes, but
-// 文件名是从原始 URL 推出来的，所以先解码再取 basename。
+// md4c escapes "&" as "&amp;" and hand-authored HTML may use numeric entities.
+// Decode with the same rules as the browser sanitizer before classifying URL
+// schemes or deriving a local file name.
 std::string decode_attr_entities(const std::string& s)
 {
+    return pecia_url::decodeEntities(s);
+}
+
+// Decode only percent-octets in one URL path segment. Entity decoding has
+// already happened at the attribute layer. Invalid escapes are kept literal;
+// decoded separators and other path-significant bytes are later sanitized.
+std::string decode_url_path_octets(const std::string& path)
+{
     std::string out;
-    out.reserve(s.size());
-    for (size_t i = 0; i < s.size();) {
-        if (s[i] == '&') {
-            if (s.compare(i, 5, "&amp;") == 0)  { out += '&';  i += 5; continue; }
-            if (s.compare(i, 4, "&lt;") == 0)   { out += '<';  i += 4; continue; }
-            if (s.compare(i, 4, "&gt;") == 0)   { out += '>';  i += 4; continue; }
-            if (s.compare(i, 6, "&quot;") == 0) { out += '"';  i += 6; continue; }
-            if (s.compare(i, 5, "&#39;") == 0)  { out += '\''; i += 5; continue; }
-            if (s.compare(i, 6, "&apos;") == 0) { out += '\''; i += 6; continue; }
+    out.reserve(path.size());
+    for (size_t i = 0; i < path.size();) {
+        if (path[i] == '%' && i + 2 < path.size()) {
+            const int hi = pecia_url::hexDigit(path[i + 1]);
+            const int lo = pecia_url::hexDigit(path[i + 2]);
+            if (hi >= 0 && lo >= 0) {
+                out += static_cast<char>((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
         }
-        out += s[i++];
+        out += path[i++];
     }
     return out;
 }
@@ -77,6 +89,7 @@ std::string url_image_ext(const std::string& url)
 {
     size_t end = url.find_first_of("?#");
     std::string path = url.substr(0, end == std::string::npos ? url.size() : end);
+    path = decode_url_path_octets(path);
     size_t slash = path.find_last_of("/\\");
     size_t dot = path.find_last_of('.');
     if (dot == std::string::npos) return {};
@@ -276,19 +289,46 @@ bool http_get_once(const std::string& url, const std::string& dest)
                 }
             }
         } else if (gotResponse && status >= 200 && status < 300) {
-            HANDLE f = CreateFileW(widen(dest).c_str(), GENERIC_WRITE, 0, nullptr,
-                                   CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            // Reject an announced oversized body before creating the file.
+            // A missing/lying length is still bounded by the read loop below.
+            DWORD contentLength = 0;
+            DWORD clSize = sizeof(contentLength);
+            const bool announcedTooLarge =
+                WinHttpQueryHeaders(hq,
+                    WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
+                    WINHTTP_HEADER_NAME_BY_INDEX, &contentLength, &clSize,
+                    WINHTTP_NO_HEADER_INDEX) &&
+                contentLength > kMaxRemoteImageBytes;
+            HANDLE f = announcedTooLarge ? INVALID_HANDLE_VALUE
+                : CreateFileW(widen(dest).c_str(), GENERIC_WRITE, 0, nullptr,
+                              CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
             if (f != INVALID_HANDLE_VALUE) {
                 BYTE buf[16384];
-                DWORD got = 0, total = 0;
-                while (WinHttpReadData(hq, buf, sizeof(buf), &got) && got) {
+                DWORD got = 0;
+                unsigned long long total = 0;
+                bool readOk = true;
+                for (;;) {
+                    if (!WinHttpReadData(hq, buf, sizeof(buf), &got)) {
+                        readOk = false;   // transport error/truncation
+                        break;
+                    }
+                    if (got == 0) break;  // clean EOF
+                    if (total + got > kMaxRemoteImageBytes) {
+                        readOk = false;   // oversized: no partial image is kept
+                        break;
+                    }
                     DWORD written = 0;
                     // 短写也是失败：按实际写入量累加并核对，不能拿请求量当成功。
-                    if (!WriteFile(f, buf, got, &written, nullptr) || written != got) break;
+                    if (!WriteFile(f, buf, got, &written, nullptr) || written != got) {
+                        readOk = false;
+                        break;
+                    }
                     total += written;
                 }
-                CloseHandle(f);
-                ok = (total > 0);
+                if (!FlushFileBuffers(f)) readOk = false;
+                if (!CloseHandle(f)) readOk = false;
+                ok = readOk && total > 0;
+                if (!ok) DeleteFileW(widen(dest).c_str());
             }
         }
         if (hq) WinHttpCloseHandle(hq);
@@ -314,8 +354,9 @@ std::string sanitize_file_name(const std::string& in)
     std::string out;
     out.reserve(in.size());
     for (unsigned char c : in) {
-        if (c < 0x20 || c == '"' || c == '*' || c == '?' || c == '<' ||
-            c == '>' || c == '|')
+        if (c < 0x20 || c == 0x7f || c == '"' || c == '*' || c == '?' ||
+            c == '<' || c == '>' || c == '|' || c == '/' || c == '\\' ||
+            c == ':')
             out += '_';
         else
             out += (char)c;
@@ -331,6 +372,7 @@ std::string url_basename(const std::string& url, const std::string& ext)
 {
     size_t end = url.find_first_of("?#");
     std::string path = url.substr(0, end == std::string::npos ? url.size() : end);
+    path = decode_url_path_octets(path);
     size_t slash = path.find_last_of("/\\");
     std::string base = (slash == std::string::npos) ? path : path.substr(slash + 1);
     size_t dot = base.find_last_of('.');
@@ -403,6 +445,7 @@ struct RemoteImgRef {
     size_t valueBegin = 0;
     size_t valueEnd = 0;
     std::string url;
+    bool remote = false;
 };
 
 size_t find_img_open(const std::string& html, size_t from)
@@ -468,7 +511,7 @@ bool img_src_value(const std::string& html, size_t lt, size_t gt,
 
 // Collect every remote IMG src occurrence (not just one per URL) so a
 // repeated image can be rewritten without assuming double quotes.
-std::vector<RemoteImgRef> collect_remote_img_refs(const std::string& html)
+std::vector<RemoteImgRef> collect_img_refs(const std::string& html)
 {
     std::vector<RemoteImgRef> refs;
     size_t scan = 0;
@@ -482,8 +525,9 @@ std::vector<RemoteImgRef> collect_remote_img_refs(const std::string& html)
             ref.url = decode_attr_entities(html.substr(ref.valueBegin,
                                                        ref.valueEnd - ref.valueBegin));
             const std::string lower = lower_copy(ref.url);
-            if (lower.rfind("http://", 0) == 0 || lower.rfind("https://", 0) == 0)
-                refs.push_back(ref);
+            ref.remote = lower.rfind("http://", 0) == 0 ||
+                         lower.rfind("https://", 0) == 0;
+            refs.push_back(ref);
         }
         scan = gt + 1;
     }
@@ -498,7 +542,8 @@ std::vector<RemoteImgRef> collect_remote_img_refs(const std::string& html)
 std::vector<std::string> collect_remote_img_srcs(const std::string& html)
 {
     std::vector<std::string> attrs;
-    for (const RemoteImgRef& ref : collect_remote_img_refs(html)) {
+    for (const RemoteImgRef& ref : collect_img_refs(html)) {
+        if (!ref.remote) continue;
         if (std::find(attrs.begin(), attrs.end(), ref.url) == attrs.end())
             attrs.push_back(ref.url);
     }
@@ -540,18 +585,176 @@ std::string remote_image_file_name(const std::string& url)
     return fb;
 }
 
+std::string RemoteImageNameAllocator::key(const std::string& name)
+{
+    // Windows file names are case-insensitive beyond ASCII. Return a wide
+    // invariant-culture lowercase key so Ä/ä cannot be allocated as two
+    // distinct assets that overwrite each other on disk. This is a collision
+    // key, not a linguistic comparison used for sorting or display.
+    if (name.empty()) return {};
+    const int wideLen = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+                                            name.data(),
+                                            static_cast<int>(name.size()),
+                                            nullptr, 0);
+    if (wideLen <= 0) return name;  // invalid UTF-8: exact-byte fallback
+    std::wstring wide(static_cast<size_t>(wideLen), L'\0');
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name.data(),
+                            static_cast<int>(name.size()), wide.data(),
+                            wideLen) != wideLen)
+        return name;
+    const int foldedLen = LCMapStringEx(LOCALE_NAME_INVARIANT,
+        LCMAP_LOWERCASE, wide.data(), wideLen, nullptr, 0,
+        nullptr, nullptr, 0);
+    if (foldedLen <= 0) return name;
+    std::wstring folded(static_cast<size_t>(foldedLen), L'\0');
+    if (LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_LOWERCASE,
+                      wide.data(), wideLen, folded.data(), foldedLen,
+                      nullptr, nullptr, 0) != foldedLen)
+        return name;
+    const int utf8Len = WideCharToMultiByte(CP_UTF8, 0, folded.data(),
+        foldedLen, nullptr, 0, nullptr, nullptr);
+    if (utf8Len <= 0) return name;
+    std::string result(static_cast<size_t>(utf8Len), '\0');
+    if (WideCharToMultiByte(CP_UTF8, 0, folded.data(), foldedLen,
+                            result.data(), utf8Len, nullptr, nullptr) != utf8Len)
+        return name;
+    return result;
+}
+
+bool RemoteImageNameAllocator::isTaken(const std::string& name) const
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    const std::string folded = key(name);
+    return std::any_of(m_taken.begin(), m_taken.end(),
+                       [&](const std::string& other) { return key(other) == folded; });
+}
+
+bool RemoteImageNameAllocator::reserve(const std::string& name)
+{
+    if (name.empty()) return false;
+    std::lock_guard<std::mutex> lock(m_mutex);
+    const std::string folded = key(name);
+    const bool taken = std::any_of(m_taken.begin(), m_taken.end(),
+                                   [&](const std::string& other) {
+                                       return key(other) == folded;
+                                   });
+    if (taken) return false;
+    m_taken.push_back(name);
+    m_explicitNames.push_back(name);
+    return true;
+}
+
+void RemoteImageNameAllocator::reserveLocalReference(const std::string& reference)
+{
+    if (reference.empty() || lower_copy(reference).compare(0, 5, "data:") == 0) return;
+    if (reference.find("://") != std::string::npos) return;
+    std::string decoded = reference;
+    for (size_t i = 0; i + 2 < decoded.size();) {
+        auto hex = [](char c) -> int {
+            if (c >= '0' && c <= '9') return c - '0';
+            if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+            if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+            return -1;
+        };
+        const int hi = hex(decoded[i + 1]), lo = hex(decoded[i + 2]);
+        if (hi >= 0 && lo >= 0) {
+            decoded.replace(i, 3, 1, (char)((hi << 4) | lo));
+            i += 1;
+        } else ++i;
+    }
+    if (decoded.empty() || decoded.find(':') != std::string::npos ||
+        decoded.find('\0') != std::string::npos) return;
+    // Export preserves relative directories: img/logo.png is written under
+    // img/ and cannot collide with a remote image at the output root. Normalize
+    // dot segments lexically (no disk access), so ./logo.png and
+    // img/../logo.png still claim the root-level name they actually write.
+    const fs::path rel = pathutil::fromUtf8(decoded).lexically_normal();
+    if (rel.empty() || rel.has_root_path() || rel.has_parent_path()) return;
+    const std::string name = rel.filename().u8string();
+    if (!name.empty() && name != "." && name != "..") {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        const std::string folded = key(name);
+        const bool knownLocal = std::any_of(m_localNames.begin(), m_localNames.end(),
+            [&](const std::string& other) { return key(other) == folded; });
+        if (!knownLocal) m_localNames.push_back(name);
+        const bool taken = std::any_of(m_taken.begin(), m_taken.end(),
+            [&](const std::string& other) { return key(other) == folded; });
+        if (!taken) m_taken.push_back(name);
+    }
+}
+
+void RemoteImageNameAllocator::allowUrlBase(const std::string& url)
+{
+    const std::string base = remote_image_file_name(url);
+    if (base.empty()) return;
+    std::lock_guard<std::mutex> lock(m_mutex);
+    const std::string folded = key(base);
+    // Explicit document-local claims outrank every URL, regardless of the
+    // order in which refs were scanned or a preview mapping was forked.
+    const bool localClaim = std::any_of(m_localNames.begin(), m_localNames.end(),
+        [&](const std::string& name) { return key(name) == folded; });
+    if (localClaim) return;
+    const bool explicitClaim = std::any_of(m_explicitNames.begin(), m_explicitNames.end(),
+        [&](const std::string& name) { return key(name) == folded; });
+    if (explicitClaim) return;
+    // A name already assigned to any URL in this allocator is not a stale
+    // directory entry; keep it reserved for the existing mapping.
+    for (const auto &entry : m_byUrl)
+        if (key(entry.second) == folded) return;
+    // A directory scan records only "some ordinary file has this basename".
+    // That is not proof that the current URL created or owns it. Keep the
+    // reservation and choose a non-colliding name; only an already established
+    // URL mapping (checked above) may reuse the existing output name.
+    return;
+}
+
+void RemoteImageNameAllocator::reserveDirectory(const std::string& dir)
+{
+    if (dir.empty()) return;
+    std::error_code ec;
+    const fs::path root = pathutil::fromUtf8(dir);
+    if (!fs::is_directory(root, ec)) return;
+    std::lock_guard<std::mutex> lock(m_mutex);
+    for (fs::directory_iterator it(root, fs::directory_options::skip_permission_denied, ec),
+         end; !ec && it != end; it.increment(ec)) {
+        std::error_code fileEc;
+        if (!it->is_regular_file(fileEc)) continue;
+        const std::string name = it->path().filename().u8string();
+        if (name.empty()) continue;
+        const std::string folded = key(name);
+        const bool taken = std::any_of(m_taken.begin(), m_taken.end(),
+                                       [&](const std::string& other) {
+                                           return key(other) == folded;
+                                       });
+        if (!taken) m_taken.push_back(name);
+    }
+}
+
 std::string RemoteImageNameAllocator::assign(const std::string& url)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
     const auto existing = m_byUrl.find(url);
-    if (existing != m_byUrl.end()) return existing->second;
+    if (existing != m_byUrl.end()) {
+        const std::string folded = key(existing->second);
+        const bool localConflict = std::any_of(m_localNames.begin(), m_localNames.end(),
+            [&](const std::string& name) { return key(name) == folded; });
+        if (!localConflict) return existing->second;
+        // Drop only this URL's stale mapping. Its old name stays in m_taken
+        // for the local asset, and the collision loop below picks a new one.
+        m_byUrl.erase(existing);
+    }
 
     const std::string base = remote_image_file_name(url);
     if (base.empty()) return {};
     std::string unique = base;
-    for (size_t n = 2;; ++n) {
-        if (std::find(m_taken.begin(), m_taken.end(), unique) == m_taken.end())
-            break;
+    auto taken = [&](const std::string& candidate) {
+        const std::string folded = key(candidate);
+        return std::any_of(m_taken.begin(), m_taken.end(),
+                           [&](const std::string& other) {
+                               return key(other) == folded;
+                           });
+    };
+    for (size_t n = 2; taken(unique); ++n) {
         const size_t dot = base.find_last_of('.');
         unique = base.substr(0, dot) + "_" + std::to_string(n) +
                  base.substr(dot);
@@ -566,6 +769,8 @@ void RemoteImageNameAllocator::clear()
     std::lock_guard<std::mutex> lock(m_mutex);
     m_byUrl.clear();
     m_taken.clear();
+    m_explicitNames.clear();
+    m_localNames.clear();
 }
 
 std::shared_ptr<RemoteImageNameAllocator> RemoteImageNameAllocator::fork() const
@@ -574,12 +779,25 @@ std::shared_ptr<RemoteImageNameAllocator> RemoteImageNameAllocator::fork() const
     std::lock_guard<std::mutex> lock(m_mutex);
     copy->m_byUrl = m_byUrl;
     copy->m_taken = m_taken;
+    copy->m_explicitNames = m_explicitNames;
+    copy->m_localNames = m_localNames;
     return copy;
 }
 
 bool is_openable_image_name(const std::string& url_or_path)
 {
     return !url_image_ext(url_or_path).empty();
+}
+
+bool is_preview_image_name(const std::string& url_or_path)
+{
+    return is_openable_image_name(url_or_path);
+}
+
+bool is_external_openable_image_name(const std::string& url_or_path)
+{
+    const std::string ext = url_image_ext(url_or_path);
+    return !ext.empty() && ext != ".svg";
 }
 
 static std::string g_remoteCacheRootOverride;
@@ -681,7 +899,7 @@ void localize_remote_images(std::string& html, const std::string& build_dir,
                             const std::shared_ptr<RemoteImageNameAllocator>& allocator)
 {
     if (build_dir.empty()) return;
-    std::vector<RemoteImgRef> refs = collect_remote_img_refs(html);
+    std::vector<RemoteImgRef> refs = collect_img_refs(html);
     if (refs.empty()) return;
 
     std::string root = build_dir;
@@ -694,12 +912,27 @@ void localize_remote_images(std::string& html, const std::string& build_dir,
     std::shared_ptr<RemoteImageNameAllocator> owned;
     if (!allocator) owned = std::make_shared<RemoteImageNameAllocator>();
     RemoteImageNameAllocator& names = allocator ? *allocator : *owned;
+    // Existing top-level files include local images copied by md_to_html and
+    // assets from earlier renders. Never let a remote basename displace them.
+    names.reserveDirectory(root);
+    // md_to_html copies local assets just before this function in the export
+    // path, but a fresh output directory may not contain them yet at naming
+    // time. Reserve every local IMG reference from this HTML explicitly.
+    // Two phases are essential: releasing stale directory names and then
+    // reserving ALL local references before any remote assignment. A local
+    // logo.png appearing before/after its remote namesake must always win;
+    // interleaving these operations let allowUrlBase erase that reservation.
+    for (const RemoteImgRef& ref : refs)
+        if (ref.remote) names.allowUrlBase(ref.url);
+    for (const RemoteImgRef& ref : refs)
+        if (!ref.remote) names.reserveLocalReference(ref.url);
 
     std::map<std::string, std::string> chosen;
     std::map<std::string, bool> fetchResults;
     std::vector<std::pair<RemoteImgRef, std::string>> replacements;
 
     for (const RemoteImgRef& ref : refs) {
+        if (!ref.remote) continue;
         if (cancelled && cancelled->load()) break;
         auto known = chosen.find(ref.url);
         if (known == chosen.end()) {

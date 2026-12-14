@@ -14,6 +14,7 @@
 #include <imm.h>
 
 #include "ui/NativeSubclass.h"
+#include "core/OpLog.h"
 
 #include <string>
 #include <vector>
@@ -75,6 +76,7 @@ void ensureHook(HWND hwnd) {
 }
 
 LRESULT CALLBACK imeWindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    try {
     if (msg == WM_IME_SETCONTEXT) {
         if (focusedHost(hwnd))
             lParam &= ~ISC_SHOWUICOMPOSITIONWINDOW;
@@ -130,6 +132,10 @@ LRESULT CALLBACK imeWindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
 
     return nativeSubclass::forward(hwnd, (WNDPROC)&imeWindowProc, msg,
                                    wParam, lParam);
+    } catch (...) {
+        opLog("imeWindowProc: unknown exception msg=%u", msg);
+        return 0;
+    }
 }
 
 }  // namespace

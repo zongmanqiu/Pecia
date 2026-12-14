@@ -191,6 +191,14 @@ struct LuaScratch {
     int              outCap = 32768;
     int              resCap = 32768;
     bool             outTruncated = false;
+    // Original-document liveness gate. It may run after win:* UI callbacks
+    // pump the event loop; must never touch a host buffer itself.
+    std::function<bool(std::string *)> validateHost;
+    std::function<void()> noteHostWrite;
+    std::function<bool(std::string *)> beforeHostWrite;
+    bool             hostValid = true;
+    std::string      hostError;
+    bool             hostWroteDocument = false;
 };
 
 // Nested-run guard (m025): scripts run serially on the UI thread, but a
@@ -262,6 +270,19 @@ LuaScratch *getScratch(lua_State *L) {
     LuaScratch *s = static_cast<LuaScratch *>(lua_touserdata(L, -1));
     lua_pop(L, 1);
     return s;
+}
+
+// UI callbacks (and pecia.ui.wait through the host registry) pump the
+// event loop. Re-check the ORIGINAL document after every such return; once
+// invalid, the scratch run may continue computing but can never commit.
+void revalidateHostAfterUi(lua_State *L) {
+    LuaScratch *s = getScratch(L);
+    if (!s || !s->hostValid || !s->validateHost) return;
+    std::string why;
+    if (!s->validateHost(&why)) {
+        s->hostValid = false;
+        s->hostError = why.empty() ? "document_closed_or_changed_during_wait" : why;
+    }
 }
 
 std::string *getOutput(lua_State *L) {
@@ -484,7 +505,41 @@ static int l_pecia_op(lua_State *L)
             args[def->args[i].name] = std::move(v);
         }
     }
+    LuaScratch *scratchCtx = getScratch(L);
+    const bool documentWrite = strcmp(name, "doc.apply_edit") == 0 ||
+                               strcmp(name, "doc.replace_all") == 0;
+    if (scratchCtx && documentWrite) {
+        std::string why;
+        if (!scratchCtx->hostValid) {
+            why = scratchCtx->hostError.empty()
+                ? "document_changed_during_wait" : scratchCtx->hostError;
+        } else if (scratchCtx->beforeHostWrite &&
+                   !scratchCtx->beforeHostWrite(&why)) {
+            scratchCtx->hostValid = false;
+            scratchCtx->hostError = why;
+        }
+        if (!why.empty()) {
+            lua_pushnil(L);
+            lua_pushstring(L, why.c_str());
+            return 2;
+        }
+    }
     OpOutcome o = HostRegistry::instance().dispatch(name, args);
+    // Only operations that pump nested UI need an immediate revalidation.
+    // doc.apply_edit/replace_all are this same script's own writes; checking
+    // their revision here would reject the run before it can finish. Their
+    // successful result advances the host's own-write baseline below.
+    if (strcmp(name, "ui.wait") == 0 || strcmp(name, "ui.send") == 0) {
+        revalidateHostAfterUi(L);
+    } else if (o.ok && documentWrite) {
+        LuaScratch *s = getScratch(L);
+        const bool changed = strcmp(name, "doc.apply_edit") == 0 ||
+            (o.value.kind() == OpValue::Kind::Int && o.value.getInt() > 0);
+        if (s && s->hostValid && changed) {
+            s->hostWroteDocument = true;
+            if (s->noteHostWrite) s->noteHostWrite();
+        }
+    }
     if (!o.ok) {
         lua_pushnil(L);
         lua_pushstring(L, o.err.c_str());
@@ -573,6 +628,7 @@ int l_win_message(lua_State *L) {
     // 非 headless 却未安装 bridge 只会发生在测试壳里：静默 no-op。
     if (UiBridge *bridge = uiBridge())
         bridge->message("Pecia", text ? text : "", I18n::get("dlg.ok"));
+    revalidateHostAfterUi(L);
     return 0;
 }
 
@@ -598,6 +654,7 @@ int l_win_question(lua_State *L) {
             I18n::get("dlg.yes"), I18n::get("dlg.no"), nullptr);
         yes = choice == ConfirmChoice::First;
     }
+    revalidateHostAfterUi(L);
     lua_pushboolean(L, yes ? 1 : 0);
     return 1;
 }
@@ -619,10 +676,11 @@ int l_win_input(lua_State *L) {
     if (g_uiHooks.input) {
         char buf[4096];
         buf[0] = 0;
-        if (g_uiHooks.input(g_uiHooks.ud, prompt, dflt, buf, (int)sizeof(buf)))
-            lua_pushstring(L, buf);
-        else
-            lua_pushnil(L);
+        const bool accepted = g_uiHooks.input(
+            g_uiHooks.ud, prompt, dflt, buf, (int)sizeof(buf));
+        revalidateHostAfterUi(L);
+        if (accepted) lua_pushstring(L, buf);
+        else lua_pushnil(L);
         return 1;
     }
     // No hooks installed (unit tests / tools without a main window).
@@ -667,6 +725,7 @@ int l_win_select(lua_State *L) {
         for (size_t i = 0; i < opts.size(); ++i) rows[i] = opts[i].c_str();
         const int idx = g_uiHooks.select(g_uiHooks.ud, prompt, rows.data(),
                                         (int)rows.size(), pre);
+        revalidateHostAfterUi(L);
         if (idx >= 0 && idx < (int)opts.size()) lua_pushstring(L, opts[idx].c_str());
         else lua_pushnil(L);
         return 1;
@@ -1400,6 +1459,14 @@ bool LuaEngine::run(const std::string &script,
         if (errMsg) *errMsg = "no document buffer";
         return false;
     }
+    if (host.validate) {
+        std::string why;
+        if (!host.validate(&why)) {
+            if (errMsg) *errMsg = why.empty()
+                ? "document_closed_or_changed_during_wait" : why;
+            return false;
+        }
+    }
     // m025: a script dispatching back into the engine (pecia.* -> run) would
     // clobber this run's scratch/sink slots - reject the re-entry cleanly.
     // Explicit (non-RAII) depth accounting: +1 here, -1 on both exits below.
@@ -1477,6 +1544,9 @@ bool LuaEngine::run(const std::string &script,
     if (host.hasSelection)
         scratch.select(host.selStart, host.selEnd);
     LuaScratch ctx = { &scratch, &scratchCursor };
+    ctx.validateHost = host.validate;
+    ctx.noteHostWrite = host.noteHostDocumentWrite;
+    ctx.beforeHostWrite = host.beforeHostDocumentWrite;
     if (opts) ctx.opts = *opts;
     auto clampCap = [](int c) { return c <= 0 ? 32768 : (c > 65536 ? 65536 : c); };
     ctx.outCap = clampCap(opts ? opts->outputCap : 0);
@@ -1602,6 +1672,27 @@ bool LuaEngine::run(const std::string &script,
         return false;
     }
 
+    // Final lifecycle/edit-lock gate. This is the only point where the live
+    // host buffer is touched after the initial snapshot. A tab close, tab
+    // replacement, switch away from the original document, or newly applied
+    // edit lock during ui.wait therefore discards the scratch result.
+    if (!ctx.hostValid) {
+        ok = false;
+        if (errMsg) *errMsg = ctx.hostError.empty()
+            ? "document_closed_or_changed_during_wait" : ctx.hostError;
+    } else if (host.validate) {
+        std::string why;
+        if (!host.validate(&why)) {
+            ok = false;
+            if (errMsg) *errMsg = why.empty()
+                ? "document_closed_or_changed_during_wait" : why;
+        }
+    }
+    if (!ok) {
+        free(origText);
+        return false;
+    }
+
     // Read the script's final state from the scratch.
     char *finalText = scratch.text();
     int finalLen = scratch.length();
@@ -1618,21 +1709,54 @@ bool LuaEngine::run(const std::string &script,
     // undo/redo stack and made the script result un-undoable); replace()
     // inside undo_begin/undo_end is safe now - apply_undo no longer
     // pollutes the undo history.
+    if (finalLen > 0 && finalText &&
+        memchr(finalText, '\0', static_cast<size_t>(finalLen)) != nullptr) {
+        // The editor and FLTK undo/layout paths do not support embedded NUL.
+        // Reject the script result atomically instead of writing a truncated
+        // or structurally unsafe buffer.
+        ok = false;
+        if (errMsg) *errMsg = "NUL is not supported in editor text";
+        free(origText);
+        free(finalText);
+        return false;
+    }
     bool changed = (finalLen != origLen) ||
                    (origLen > 0 && memcmp(origText, finalText, origLen) != 0);
+    if (ctx.hostWroteDocument) {
+        // Direct host writes already updated the live document. Silently
+        // discarding additional scratch edits would lose user-visible script
+        // work, so require one write path per run. Host-only writes are kept.
+        if (changed) {
+            ok = false;
+            if (errMsg)
+                *errMsg = "cannot combine direct host document writes with scratch-buffer edits";
+            free(origText);
+            free(finalText);
+            return false;
+        }
+        // Scratch positions are stale after direct host edits. Tell the UI
+        // tail to clear any old selection and place the caret at the end of
+        // the updated live buffer instead.
+        host.hasSelection = false;
+        host.selStart = host.selEnd = 0;
+        host.cursorPos = host.buffer->length();
+        if (result) result->applied = true;
+    }
     if (changed) {
         host.buffer->undo_begin();
-        host.buffer->replace(0, origLen, finalText ? finalText : "");
+        host.buffer->replace(0, origLen, finalText ? finalText : "", finalLen);
         host.buffer->undo_end();
         if (result) result->applied = true;
     }
-    // The script's final selection/cursor always win (positions refer to
-    // the final text; when nothing changed they simply mirror the input).
-    host.buffer->select(fSelStart, fSelEnd);
-    host.cursorPos = finalCursor;
-    host.hasSelection = fHasSel;
-    host.selStart = fSelStart;
-    host.selEnd = fSelEnd;
+    if (!ctx.hostWroteDocument) {
+        // The script's final selection/cursor always win (positions refer to
+        // the final text; when nothing changed they simply mirror the input).
+        host.buffer->select(fSelStart, fSelEnd);
+        host.cursorPos = finalCursor;
+        host.hasSelection = fHasSel;
+        host.selStart = fSelStart;
+        host.selEnd = fSelEnd;
+    }
 
     free(origText);
     free(finalText);

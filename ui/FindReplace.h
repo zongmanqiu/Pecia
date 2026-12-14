@@ -22,6 +22,13 @@ public:
     ~FindReplace();
 
     void setEditor(Fl_Text_Editor *e);
+    // Lifetime boundary for tab close/replace: detach WITHOUT touching the
+    // old editor (it may already be deleted), cancel pending count callbacks,
+    // and drop the match-highlight owner. Safe to call before page deletion.
+    void detachEditor();
+    // Clear live ranges only when the bar is still bound to this exact editor.
+    // Used by tab switching before the outgoing page becomes unreachable.
+    void clearMatchHighlightIfBound(Fl_Text_Editor *editor);
 
     void activate(const char *initialText = nullptr, bool focusReplace = false);
 
@@ -119,6 +126,10 @@ private:
     // callback must then discard its stale snapshot instead of displaying
     // the old file's match numbers on the new tab.
     Fl_Text_Buffer *m_countOwner = nullptr;
+    // Incremented on every detach/cancel. Timeout data remains `this` (the
+    // bar outlives tabs), and the generation makes an already-dequeued or
+    // duplicate callback unable to continue an obsolete count.
+    unsigned long long m_countGeneration = 0;
     void startAsyncCount();
     void startIndexScan();
     void cancelCount();             // abort an in-flight chunked count (tab switch)

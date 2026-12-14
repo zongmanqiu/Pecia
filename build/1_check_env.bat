@@ -24,7 +24,7 @@ setlocal enabledelayedexpansion
 
 call "%~dp0_common.bat"
 if %ERRORLEVEL% neq 0 (
-    pause
+    if not "!PECIA_CHAINED!"=="1" if not "!PECIA_NO_PAUSE!"=="1" pause
     exit /b 1
 )
 
@@ -134,7 +134,7 @@ if "!ENV_FAIL!"=="1" (
     echo ======================================
     echo.
     cd /d "%SCRIPT_DIR%"
-    if not "!PECIA_CHAINED!"=="1" pause
+    if not "!PECIA_CHAINED!"=="1" if not "!PECIA_NO_PAUSE!"=="1" pause
     exit /b 1
 )
 
@@ -142,5 +142,5 @@ echo   gong ju lian jian cha tong guo
 echo.
 
 cd /d "%SCRIPT_DIR%"
-if not "!PECIA_CHAINED!"=="1" pause
+if not "!PECIA_CHAINED!"=="1" if not "!PECIA_NO_PAUSE!"=="1" pause
 exit /b 0

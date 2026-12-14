@@ -47,7 +47,7 @@ static std::wstring widen(const char *utf8) {
     return w;
 }
 
-// temp/<exe-base-name>_ops-YYYYMMDD_HHMMSS.log next to the executable.
+// temp/<exe-base-name>_ops-YYYYMMDD_HHMMSS-<pid>.log next to the executable.
 // Returned path is UTF-8; call sites open it through fl_fopen.
 static const char *logFileName() {
     static char path[1024];
@@ -92,9 +92,13 @@ static const char *logFileName() {
         // 启动时间戳（首次调用时定死，一次运行一个文件）
         SYSTEMTIME st;
         GetLocalTime(&st);
-        snprintf(path, sizeof(path), "%s\\%s_ops-%04u%02u%02u_%02u%02u%02u.log",
+        // The timestamp alone is not unique: single-tab mode starts several
+        // windows in the same second, and sharing a log lets one process's
+        // 1 MB trim rewrite/clobber another process's diagnostic history.
+        snprintf(path, sizeof(path), "%s\\%s_ops-%04u%02u%02u_%02u%02u%02u-%lu.log",
                  dir, base,
-                 st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+                 st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond,
+                 GetCurrentProcessId());
         cachedEpoch = g_opLogRootEpoch;
         inited = true;
     }

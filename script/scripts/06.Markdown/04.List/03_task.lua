@@ -46,7 +46,8 @@ for line in (input:gsub("\r\n", "\n") .. "\n"):gmatch("(.-)\n") do
             end
             changed = changed + 1
         else
-            outLine = "- [ ] " .. line
+            local indent, rest = line:match("^([ \t]*)(.*)$")
+            outLine = indent .. "- [ ] " .. rest
             changed = changed + 1
         end
     end

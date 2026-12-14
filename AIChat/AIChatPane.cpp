@@ -8,6 +8,7 @@
 #include "core/Config.h"
 #include "core/I18n.h"
 #include "core/Theme.h"
+#include "core/OpLog.h"
 #include "ui/ToolHost.h"
 #include "ThemeWidgets.h"
 #include "ui/Layout.h"
@@ -26,6 +27,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cwchar>
+#include <algorithm>
+#include <cerrno>
 #include <thread>
 #include <windows.h>
 
@@ -38,6 +41,18 @@ const int BTN_GAP = 8;
 
 // (r042d: the context depth is user-configurable via
 // Config::kDefaultAiContextTurns / the AI settings page - see doSend.)
+
+std::string logChangeHash(const std::string &bytes) {
+    uint64_t h = 1469598103934665603ull;
+    for (unsigned char c : bytes) {
+        h ^= c;
+        h *= 1099511628211ull;
+    }
+    char hex[17];
+    snprintf(hex, sizeof(hex), "%016llx",
+             static_cast<unsigned long long>(h));
+    return hex;
+}
 
 const char *kSystemPrompt =    "你是 Pecia 的 AI 助手，帮助用户撰写、润色、翻译和整理各种文本。"
     "请直接运用你的文本能力完成任务（数据清洗、去重、整理、翻译、润色、格式化等），"
@@ -223,7 +238,18 @@ AIChatPane::~AIChatPane() {
     Fl::remove_timeout(logPollCb, this);    // cancel the log poll (dangling this otherwise)
     Fl::remove_timeout(s_timerCb, this);    // cancel the elapsed-time timer (dangling this otherwise)
     if (m_cancelRequested) m_cancelRequested->store(true);
+    m_requestClaim.reset();
     if (s_active.load() == this) s_active.store(nullptr);
+    // FLTK removes buffer callbacks but does not own external text buffers.
+    // Detach while the widgets are still alive; Fl_Group subsequently deletes
+    // its children, whose now-null buffer pointers are safe. The editor's
+    // private style buffer is released by ThemedTextEditor's destructor.
+    if (m_inputEdit) m_inputEdit->buffer(nullptr);
+    delete m_inputBuf;
+    m_inputBuf = nullptr;
+    if (m_chatDisp) m_chatDisp->buffer(nullptr);
+    delete m_chatBuf;
+    m_chatBuf = nullptr;
 }
 
 int AIChatPane::handle(int event) {
@@ -276,6 +302,26 @@ void AIChatPane::focusInput() {
     if (m_inputEdit && m_inputEdit->visible()) m_inputEdit->take_focus();
 }
 
+void AIChatPane::prefillInput(const std::string &text) {
+    if (!m_inputBuf || text.empty()) return;
+    // Append to any text the user already typed, on a new line, so repeated
+    // "send to AI" quotes do not overwrite each other. Nothing is sent: the
+    // user adds the instruction and presses Send themselves.
+    const char *cur = m_inputBuf->text();
+    std::string next = (cur && *cur) ? std::string(cur) + "\n" + text : text;
+    m_inputBuf->text(next.c_str());
+    free((void *)cur);
+    focusInput();
+}
+
+std::string AIChatPane::currentInputText() const {
+    if (!m_inputBuf) return std::string();
+    const char *cur = m_inputBuf->text();
+    std::string out = cur ? cur : "";
+    free((void *)cur);
+    return out;
+}
+
 // Re-read the shortcut.* config keys (shared settings.ini) and rebuild
 // the local dispatch registry. Called at startup and whenever the
 // settings.ini watcher fires (e.g. after the main window's Shortcuts
@@ -312,40 +358,32 @@ void AIChatPane::applyShortcuts() {
 // is sent as an AI message immediately (auto-send) and the main window's
 // selection is cleared so a later reply insertion replaces nothing.
 void AIChatPane::logPollCb(void *data) {
-    auto *self = static_cast<AIChatPane *>(data);
-    if (self) self->pollChatLog();
+    try {
+        auto *self = static_cast<AIChatPane *>(data);
+        if (self) self->pollChatLog();
+    } catch (...) {
+        opLog("AIChatPane::logPollCb: unknown exception");
+    }
     Fl::add_timeout(0.15, logPollCb, data);
 }
 
-void AIChatPane::pollChatLog() {
-    // 文件大小变了 = 有人追加了记录（主窗口的"发送到 AI"，或本窗口自己——
-    // 自己的追加已经在写入时更新过 m_logSize，不会走到这里）。重载与
-    // "尾部未回复 user 记录 → 自动发送"的检查都在 loadChatLog() 里
-    // （构造启动加载也走它：主窗口先追加、后拉起本窗口的场景里，启动读到
-    // 的大小就是终值，轮询永远看不到"变化"——检查必须挂在加载上而不是
-    // 变化上，否则窗口关闭期间的推送永远无人补发）。
-    WIN32_FILE_ATTRIBUTE_DATA fa;
-    if (!GetFileAttributesExW(chatLogPath().c_str(),
-                              GetFileExInfoStandard, &fa))
-        return;   // 文件还不存在：没有历史，也没有待发记录
-    long long size = ((long long)fa.nFileSizeHigh << 32) | fa.nFileSizeLow;
-    if (m_logSize >= 0 && size == m_logSize) return;
-    loadChatLog();
-}
-
 void AIChatPane::cursorBlinkCb(void *data) {
-    auto *self = static_cast<AIChatPane *>(data);
-    if (!self) return;
-    self->m_cursorVisible = !self->m_cursorVisible;
-    // Only blink when the input editor has keyboard focus and the pane is
-    // the zone's occupant (the old window's shown() flag has no meaning
-    // for a docked child - visible() is the same question).
-    if (self->m_inputEdit && Fl::focus() == self->m_inputEdit &&
-        self->visible()) {
-        self->m_inputEdit->show_cursor(self->m_cursorVisible ? 1 : 0);
-        self->m_inputEdit->damage(FL_DAMAGE_CHILD);
+    try {
+        auto *self = static_cast<AIChatPane *>(data);
+        if (!self) return;
+        self->m_cursorVisible = !self->m_cursorVisible;
+        // Only blink when the input editor has keyboard focus and the pane is
+        // the zone's occupant (the old window's shown() flag has no meaning
+        // for a docked child - visible() is the same question).
+        if (self->m_inputEdit && Fl::focus() == self->m_inputEdit &&
+            self->visible()) {
+            self->m_inputEdit->show_cursor(self->m_cursorVisible ? 1 : 0);
+            self->m_inputEdit->damage(FL_DAMAGE_CHILD);
+        }
+    } catch (...) {
+        opLog("AIChatPane::cursorBlinkCb: unknown exception");
     }
-    Fl::add_timeout(0.5, cursorBlinkCb, self);
+    Fl::add_timeout(0.5, cursorBlinkCb, data);
 }
 
 void AIChatPane::setStatus(const char *text) {
@@ -389,34 +427,68 @@ void AIChatPane::appendTurn(const char *roleLabel, const std::string &text,
 // ---------------------------------------------------------------------------
 
 void AIChatPane::cbSend(Fl_Widget *, void *data) {
-    static_cast<AIChatPane *>(data)->doSend();
+    try {
+        static_cast<AIChatPane *>(data)->doSend();
+    } catch (...) {
+        opLog("AIChatPane::cbSend: unknown exception");
+    }
 }
 void AIChatPane::cbClear(Fl_Widget *, void *data) {
     AIChatPane *self = static_cast<AIChatPane *>(data);
     if (!self) return;
+    try {
 
-    // Cancel any in-flight AI request.
-    if (self->m_busy) {
-        if (self->m_cancelRequested) self->m_cancelRequested->store(true);
-        // Stop the elapsed-time display and restore the plain title.
-        self->m_sendTime = 0;
-        Fl::remove_timeout(s_timerCb, self);
-        self->emitElapsed(-1);
-        self->m_busy = false;
-        // Invalidate the in-flight request's result: bumping the generation
-        // makes s_handleResult drop it even if the cancel flag checked too
-        // late and the reply already arrived.
-        ++self->m_requestGen;
+    // Truncate the persistent log FIRST. If opening/writing/closing fails,
+    // retain both the file and the visible history; otherwise the next poll
+    // would resurrect it and may auto-send an unanswered user turn.
+    ai_chat_log::LogLock lock(self->chatLogPath());
+    if (!lock.owned()) {
+        self->setStatus(I18n::getOr("ai.clearfailed",
+            "Could not lock the AI chat log; history was not cleared."));
+        return;
+    }
+    FILE *f = _wfopen(self->chatLogPath().c_str(), L"wb");
+    if (!f) {
+        self->setStatus(I18n::getOr("ai.clearfailed",
+            "Could not clear the AI chat log; history was kept."));
+        return;
+    }
+    const bool flushOk = fflush(f) == 0;
+    const bool closeOk = fclose(f) == 0;
+    if (!flushOk || !closeOk) {
+        self->setStatus(I18n::getOr("ai.clearfailed",
+            "Could not finish clearing the AI chat log; reload before sending."));
+        // We cannot safely claim the file is empty. Force a full reload from
+        // disk, do not reset m_logSize to zero, and block requests built on
+        // stale history until that reload succeeds.
+        self->m_logSize = -1;
+        self->m_historyReady = false;
+        return;
     }
 
+    // File is confirmed truncated. Only now invalidate a late reply and reset
+    // the in-memory/polling state.
+    if (self->m_busy) {
+        if (self->m_cancelRequested) self->m_cancelRequested->store(true);
+        self->finishRequestUi();
+        ++self->m_requestGen;
+    }
+    self->m_requestClaim.reset();
+    self->m_requestPrefixHash.clear();
+    self->m_requestedUserOffset = -1;
+    self->m_requestedUserIdentity.clear();
+    self->m_nextClaimRetryTick = 0;
+    self->m_requestInsertOffset = 0;
+    self->m_logDirtyWhileBusy = false;
     self->m_history.clear();
     self->m_loadOmitted = 0;
-    self->m_chatBuf->text("");
-    // 历史日志跟着清空：文件是唯一持久层，内存清了文件不清，
-    // 下次启动又全回来了（"不点清除就不消失"的反面——点了清除就消失）。
-    FILE *f = _wfopen(self->chatLogPath().c_str(), L"wb");
-    if (f) fclose(f);
-    self->m_logSize = 0;   // 记账归零，轮询不会把"刚清空"当成外部追加
+    if (self->m_chatBuf) self->m_chatBuf->text("");
+    self->m_logSize = 0;
+    } catch (...) {
+        opLog("AIChatPane::cbClear: unknown exception");
+        self->m_logSize = -1; // do not claim a cleared state after an exception
+        self->m_historyReady = false;
+    }
 }
 // ---------------------------------------------------------------------------
 // Send / receive
@@ -427,6 +499,14 @@ void AIChatPane::doSend() {
     // 日志文件（+内存缓存+对话窗格）→ startRequest() 完成实际请求。
     // key/endpoint 的校验在 startRequest() 里做（两条路径共用）。
     if (m_busy) return;
+    if (!m_historyReady) {
+        loadChatLog(false);
+        if (!m_historyReady) {
+            setStatus(I18n::getOr("ai.logreadfailed",
+                "The AI chat log could not be read; message was not sent."));
+            return;
+        }
+    }
     const char *prompt = m_inputBuf->text();
     if (!prompt || !*prompt) { free((void *)prompt); setStatus(I18n::get("ai.noprompt")); return; }
 
@@ -437,9 +517,21 @@ void AIChatPane::doSend() {
     // available where it is unambiguous: the editor's context menu
     // "Send to AI" appends the selection as its own user message.
 
+    // Persist first. A short write/close failure must not enter the in-memory
+    // history/size accounting or start a request that cannot be recovered.
+    long long userBlockOffset = -1;
+    if (!appendChatFile("user", message, &userBlockOffset, &m_logSize)) {
+        setStatus(I18n::getOr("ai.logwritefailed",
+            "Could not save the message to the AI chat log; it was not sent."));
+        return;
+    }
+    m_historyFileOffset = userBlockOffset;
+    m_requestedUserOffset = -1;  // a genuinely new user turn may be sent
+    m_requestedUserIdentity.clear();
+    m_nextClaimRetryTick = 0;
+    m_historyReady = true;
     m_history.push_back({"user", message});
     appendTurn(I18n::get("chat.you"), message);
-    appendChatFile("user", message);   // 发送即落盘：崩溃也不丢这条输入
     m_inputBuf->text("");
 
     startRequest();
@@ -449,7 +541,38 @@ void AIChatPane::doSend() {
 // 输入框手动发送（doSend 追加完 user 记录）、文件轮询发现主窗口追加的
 // 推送记录、回复落盘后发现仍有未回复的 user 记录（排队）。
 void AIChatPane::startRequest() {
-    if (m_busy || m_history.empty()) return;
+    if (m_busy || !m_historyReady || m_history.empty()) return;
+    // Only one live request per shared log. Another Pecia instance may own
+    // the claim; its OS lock disappears if it crashes.
+    // The previous request's claim stays held across result reconciliation
+    // and an immediately queued next request.
+    auto claim = m_requestClaim
+        ? std::move(m_requestClaim)
+        : std::make_unique<ai_chat_log::RequestClaim>(chatLogPath());
+    if (!claim->owned()) {
+        // Another instance owns the tail turn. Say so instead of silently
+        // ignoring the click: retries continue every 1.5 s until it finishes.
+        setStatus(I18n::getOr("ai.otherbusy",
+            "Another Pecia window is answering this message; please wait."));
+        // Keep the trailing user turn eligible and retry at a low frequency.
+        // loadChatLog() itself does not need to rerun for an unchanged file.
+        m_nextClaimRetryTick = GetTickCount64() + 1500;
+        return;
+    }
+    // Claim was acquired. Non-claim early exits (for example a missing API
+    // key) must not turn unchanged-file polling into a repeated retry loop.
+    m_nextClaimRetryTick = 0;
+    if (m_history.back().first != "user") {
+        m_requestClaim.reset();
+        return;
+    }
+    const std::string &userIdentity = m_history.back().second;
+    if (ai_chat_log::sameUserTurnIdentity(
+            m_requestedUserOffset, m_requestedUserIdentity,
+            m_historyFileOffset, userIdentity)) {
+        m_requestClaim.reset();
+        return;
+    }
     char keyBuf[512], modelBuf[256], endpointBuf[512];
     if (m_appCfg) {
         m_appCfg->getAiKey(keyBuf, sizeof(keyBuf), "");
@@ -462,10 +585,21 @@ void AIChatPane::startRequest() {
     const char *key = keyBuf;
     const char *model = modelBuf;
     const char *endpoint = endpointBuf;
-    if (!key || !*key) { setStatus(I18n::get("ai.notconfigured")); return; }
     // Not configured is not the same failure as a network error: telling the
     // user to check the key when the URL is blank sends them to the wrong page.
-    if (!model || !*model || !endpoint || !*endpoint) { setStatus(I18n::get("ai.notconfigured")); return; }
+    // An empty key is fine for a loopback endpoint (local server), matching
+    // AiApiClient's own check; only a public endpoint needs one.
+    if (!model || !*model || !endpoint || !*endpoint) {
+        m_requestClaim.reset();
+        setStatus(I18n::get("ai.notconfigured"));
+        return;
+    }
+    const AiEndpointParts parsed = parseAiEndpoint(endpoint);
+    if ((!key || !*key) && !(parsed.valid && aiIsLoopbackHost(parsed.host))) {
+        m_requestClaim.reset();
+        setStatus(I18n::get("ai.notconfigured"));
+        return;
+    }
 
     std::vector<AiChatMessage> msgs;
     std::string sysPrompt = kSystemPrompt;
@@ -511,6 +645,28 @@ void AIChatPane::startRequest() {
     }
 
     m_busy = true;
+    m_logDirtyWhileBusy = false;
+    m_requestedUserOffset = m_historyFileOffset;
+    m_requestedUserIdentity = m_history.back().second;
+    m_nextClaimRetryTick = 0;
+    m_requestInsertOffset = m_historyFileOffset;
+    m_requestExpectedSize = m_logSize;
+    // Filled from the file below; if it cannot be read, no rewrite is safe.
+    m_requestPrefixHash.clear();
+    if (m_logSize == 0) m_requestPrefixHash = logChangeHash(std::string());
+    if (m_logSize > 0 && m_logSize < (64LL << 20)) {
+        FILE *pf = _wfopen(chatLogPath().c_str(), L"rb");
+        if (pf) {
+            std::string prefix(static_cast<size_t>(m_logSize), '\0');
+            const size_t got = fread(&prefix[0], 1, prefix.size(), pf);
+            fclose(pf);
+            if (got == prefix.size()) {
+                // FNV-1a is only a change detector, not a security hash.
+                m_requestPrefixHash = logChangeHash(prefix);
+            }
+        }
+    }
+    m_requestClaim = std::move(claim);
     // Start the elapsed-time display in the title bar (Send button width
     // stays fixed). A queued request can be started from s_handleResult
     // while the previous request's repeating timeout is still registered;
@@ -547,50 +703,74 @@ void AIChatPane::startRequest() {
             r->ok = false;
             r->error = "internal error";
         }
-        Fl::awake(s_handleResult, r);
+        try {
+            Fl::awake(s_handleResult, r);
+        } catch (...) {
+            delete r; // no UI callback will take ownership
+            opLog("AIChatPane: Fl::awake(result) failed");
+        }
     }).detach();
 }
 
 void AIChatPane::s_handleResult(void *data) {
-    Result *r = static_cast<Result *>(data);
+    std::unique_ptr<Result> r(static_cast<Result *>(data));
     AIChatPane *self = r->owner;
-    if (self == s_active.load() && self && r->gen == self->m_requestGen) {
-        self->m_busy = false;
-        // Stop the elapsed-time display, restore the plain title. A queued
-        // request below starts a fresh timer; leaving this one registered
-        // would double the tick rate.
-        Fl::remove_timeout(s_timerCb, self);
-        self->m_sendTime = 0;
-        self->emitElapsed(-1);
-        if (r->ok) {
-            self->m_history.push_back({"assistant", r->content});
-            self->appendTurn(I18n::get("chat.ai"), r->content);
-            self->appendChatFile("assistant", r->content);
-            // No "Sent" status line - it would just pollute the chat pane.
-        } else {
-            self->setStatus(r->error.empty() ? I18n::get("ai.error") : r->error.c_str());
+    if (!self || self != s_active.load() || r->gen != self->m_requestGen)
+        return;
+    try {
+        const bool wasBusy = self->m_busy;
+        bool replyDurable = false;
+        self->finishRequestUi(false);
+        if (r->ok && wasBusy) {
+            replyDurable = self->commitAssistantReply(r->content);
+            if (!replyDurable) {
+                self->setStatus(I18n::getOr("ai.logwritefailed",
+                    "The reply could not be saved safely; reloading the chat log."));
+            }
+        } else if (!r->ok) {
+            self->setStatus(r->error.empty() ? I18n::get("ai.error")
+                                             : r->error.c_str());
         }
-        // 排队检查：请求进行中主窗口又追加了 user 记录（连续"发送到 AI"）
-        // → 回复落盘后还有未回答的 user 轮次，立即接着发。判据用 user/
-        // assistant 计数而不是看尾部（回复追加后尾部是 assistant，新推送
-        // 夹在中间）。只在本请求**成功**时排队：失败的请求（网络/Key 问题）
-        // 不自动重试，避免错误风暴；恢复手段是用户看到错误提示后手动重发。
-        if (r->ok) {
-            size_t users = 0, assistants = 0;
-            for (const auto &t : self->m_history)
-                (t.first == "user" ? users : assistants)++;
-            if (users > assistants) self->startRequest();
+        // Keep the claim until the rebuilt view knows whether another queued
+        // user turn exists; otherwise a second process could claim it in the
+        // gap and send the same tail twice.
+        if (self->m_logDirtyWhileBusy || r->ok) {
+            self->m_logDirtyWhileBusy = false;
+            const bool reloaded = self->loadChatLog(false);
+            if (!reloaded) replyDurable = false;
         }
+        // A later unanswered user turn may be sent only after this reply is
+        // durable. Failure does not auto-retry to avoid an error loop.
+        if (replyDurable && !self->m_history.empty() &&
+            self->m_history.back().first == "user" &&
+            !ai_chat_log::sameUserTurnIdentity(
+                self->m_requestedUserOffset, self->m_requestedUserIdentity,
+                self->m_historyFileOffset,
+                self->m_history.back().second)) {
+            self->startRequest(); // moves the existing claim into the new request
+        }
+        // Do not release the claim if startRequest() just installed a new
+        // in-flight request; only the idle/finished path releases it.
+        if (!self->m_busy) self->m_requestClaim.reset();
+    } catch (...) {
+        opLog("AIChatPane::s_handleResult: unknown exception");
+        // The result was never reconciled, so the UI must still leave the busy
+        // state: finishRequestUi stops the elapsed-time timer, which otherwise
+        // repeats forever, and releases the cross-process claim.
+        self->finishRequestUi(true);
     }
-    delete r;
 }
 
 void AIChatPane::s_timerCb(void *data) {
-    AIChatPane *self = static_cast<AIChatPane *>(data);
-    if (!self || self->m_sendTime == 0) return;   // reply arrived, stop
-    // Show the elapsed time in the title bar (not on the Send button, so
-    // the button width stays constant for the whole request).
-    self->emitElapsed((long long)(time(nullptr) - self->m_sendTime));
+    try {
+        auto *self = static_cast<AIChatPane *>(data);
+        if (!self || self->m_sendTime == 0) return;   // reply arrived, stop
+        // Show the elapsed time in the title bar (not on the Send button, so
+        // the button width stays constant for the whole request).
+        self->emitElapsed((long long)(time(nullptr) - self->m_sendTime));
+    } catch (...) {
+        opLog("AIChatPane::s_timerCb: unknown exception");
+    }
     Fl::repeat_timeout(1.0, s_timerCb, data);
 }
 
@@ -601,7 +781,8 @@ void AIChatPane::s_timerCb(void *data) {
 //     就不消失。不需要"窗口关闭时保存"：没有未落盘的窗口期。
 //   · 格式与容错解析见 AIChat/AiChatLog.h（有独立门禁 test_ai_chat_log）。
 // ---------------------------------------------------------------------------
-void AIChatPane::appendChatFile(const char *role, const std::string &text) {
+bool AIChatPane::appendChatFile(const char *role, const std::string &text,
+                                long long *beforeSize, long long *newSize) {
     SYSTEMTIME st;
     GetLocalTime(&st);
     char ts[40];
@@ -609,53 +790,253 @@ void AIChatPane::appendChatFile(const char *role, const std::string &text) {
              st.wYear, st.wMonth, st.wDay,
              st.wHour, st.wMinute, st.wSecond);
     std::string block = ai_chat_log::serializeTurn(role, ts, text);
-    FILE *f = _wfopen(chatLogPath().c_str(), L"ab");
-    if (!f) return;   // 磁盘只读等场景静默放弃：聊天功能本身不受影响
-    fwrite(block.data(), 1, block.size(), f);
-    fclose(f);
-    // 自己的追加不需要等轮询发现：直接记账，pollChatLog() 比较大小时
-    // 就不会把这条当成"外部写入"而多做一次全量重载。
-    m_logSize += (long long)block.size();
+    long long before = 0, after = 0;
+    if (!ai_chat_log::appendBlockChecked(chatLogPath(), block, &before, &after)) {
+        opLog("AIChatPane: log append/flush/close failed");
+        return false;
+    }
+    if (beforeSize) *beforeSize = before;
+    if (newSize) *newSize = after;
+    return true;
 }
 
-void AIChatPane::loadChatLog() {
-    // 读全文件（宽路径打开，兼容中文安装目录；64MB sanity 同 loadScript）。
-    FILE *f = _wfopen(chatLogPath().c_str(), L"rb");
-    if (!f) { m_logSize = -1; return; }
-    fseek(f, 0, SEEK_END);
-    long size = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    if (size <= 0 || size >= (64 << 20)) { fclose(f); m_logSize = size; return; }
-    std::string buf((size_t)size, '\0');
-    bool ok = fread(&buf[0], 1, (size_t)size, f) == (size_t)size;
-    fclose(f);
-    if (!ok) return;
-
-    // 文件是唯一状态源：重载 = 清空内存缓存与对话窗格后整体回放。轮询发现
-    // 外部追加（主窗口"发送到 AI"）时走同一条路。
+void AIChatPane::rebuildChatView(
+        const std::vector<ai_chat_log::Entry> &entries) {
     m_history.clear();
+    m_historyReady = true;
     if (m_chatBuf) m_chatBuf->text("");
-
-    std::vector<ai_chat_log::Entry> entries = ai_chat_log::parseChatLog(buf);
-    // UI/内存只回放最近 100 条：更早的仍留在文件里（"不点清除就不消失"），
-    // 但对话窗格与发送上下文（最近 50 轮）不需要无限增长。
     const size_t total = entries.size();
-    const size_t skip = ai_chat_log::recentHistoryStart(total, 100);
+    // The displayed/replayed history must use the SAME depth as the request
+    // builder (startRequest), otherwise a 100-turn setting asks for 200
+    // messages while the pane only kept 100: the extra context was invisible
+    // and the truncation notice counted a different omitted set. Derive the
+    // cap from config with a null-appCfg fallback (tests construct no Config).
+    size_t maxMessages = (size_t)Config::kDefaultAiContextTurns * 2;
+    if (m_appCfg)
+        maxMessages = (size_t)m_appCfg->getAiContextTurns() * 2;
+    const size_t skip = ai_chat_log::recentHistoryStart(total, maxMessages);
     m_loadOmitted = skip;
+    m_historyFileOffset = skip < total
+        ? static_cast<long long>(entries[skip].fileOffset) : 0;
     for (size_t i = skip; i < total; ++i) {
         const ai_chat_log::Entry &e = entries[i];
         m_history.push_back({e.role, e.content});
+        m_historyFileOffset = static_cast<long long>(e.fileOffset);
         appendTurn(e.role == "user" ? I18n::get("chat.you") : I18n::get("chat.ai"),
                    e.content, e.time);
     }
-    m_logSize = size;   // 记账到当前读取位置，pollChatLog 以此判断外部追加
+}
 
-    // ★ 尾部是一条尚未回复的 user 记录（主窗口追加的推送；或上次窗口关闭
-    //   时请求被打断）→ 自动发起请求。检查必须在这里而不是 pollChatLog：
-    //   "主窗口先追加、后拉起窗口"的启动场景里，启动读到的就是终值大小，
-    //   轮询永远看不到变化。忙时跳过（回复落盘后 s_handleResult 会按
-    //   user/assistant 计数再次检查，形成自然的排队）；文件加载本身不改
-    //   文件大小，这里不会自己触发自己造成循环。
-    if (!m_history.empty() && m_history.back().first == "user" && !m_busy)
+bool AIChatPane::loadChatLog(bool allowAutoSend) {
+    // Lock out another instance's append while reading a consistent prefix.
+    ai_chat_log::LogLock lock(chatLogPath());
+    if (!lock.owned()) {
+        m_historyReady = false;
+        return false;
+    }
+    FILE *f = _wfopen(chatLogPath().c_str(), L"rb");
+    if (!f) {
+        if (errno == ENOENT) {
+            // No log yet is a confirmed empty history, not a read failure.
+            m_logSize = 0;
+            m_historyFileOffset = 0;
+            std::vector<ai_chat_log::Entry> empty;
+            rebuildChatView(empty);
+            return true;
+        }
+        m_logSize = -1;
+        m_historyReady = false;
+        return false;
+    }
+    if (_fseeki64(f, 0, SEEK_END) != 0) { fclose(f); return false; }
+    const __int64 fileSize = _ftelli64(f);
+    if (fileSize < 0 || _fseeki64(f, 0, SEEK_SET) != 0) {
+        fclose(f); return false;
+    }
+    if (fileSize == 0) {
+        fclose(f);
+        m_logSize = 0;
+        m_historyFileOffset = 0;
+        std::vector<ai_chat_log::Entry> empty;
+        rebuildChatView(empty);
+        return true;
+    }
+    if (fileSize >= (64LL << 20)) {
+        fclose(f);
+        m_logSize = fileSize;
+        m_historyReady = false;
+        return false;
+    }
+    std::string buf(static_cast<size_t>(fileSize), '\0');
+    const size_t got = fread(&buf[0], 1, buf.size(), f);
+    const bool readOk = got == buf.size() && ferror(f) == 0;
+    const bool closeOk = fclose(f) == 0;
+    if (!readOk || !closeOk) {
+        m_logSize = -1;
+        m_historyReady = false;
+        return false;
+    }
+
+    std::vector<ai_chat_log::Entry> entries = ai_chat_log::parseChatLog(buf);
+    rebuildChatView(entries);
+    m_logSize = fileSize;
+
+    // Startup and external-append recovery auto-send only when no request is
+    // active. startRequest() also takes the cross-process claim.
+    if (allowAutoSend && !m_busy && !m_history.empty() &&
+        m_history.back().first == "user" &&
+        !ai_chat_log::sameUserTurnIdentity(
+            m_requestedUserOffset, m_requestedUserIdentity,
+            m_historyFileOffset, m_history.back().second) &&
+        GetTickCount64() >= m_nextClaimRetryTick)
         startRequest();
+    return true;
+}
+
+void AIChatPane::pollChatLog() {
+    if (m_busy) {
+        // Do not clear/rebuild the history used by the in-flight request.
+        // Remember that the file changed and reconcile after the result.
+        WIN32_FILE_ATTRIBUTE_DATA fa;
+        if (GetFileAttributesExW(chatLogPath().c_str(),
+                                 GetFileExInfoStandard, &fa)) {
+            const long long size = ((long long)fa.nFileSizeHigh << 32) |
+                                   fa.nFileSizeLow;
+            if (size != m_requestExpectedSize) m_logDirtyWhileBusy = true;
+        }
+        return;
+    }
+    WIN32_FILE_ATTRIBUTE_DATA fa;
+    if (!GetFileAttributesExW(chatLogPath().c_str(),
+                              GetFileExInfoStandard, &fa))
+        return;
+    const long long size = ((long long)fa.nFileSizeHigh << 32) |
+                           fa.nFileSizeLow;
+    if (m_historyReady && m_logSize >= 0 && size == m_logSize) {
+        // A previous attempt may have lost the cross-process claim without
+        // any file-size change. Retry that same unsent turn at a low rate.
+        if (!m_history.empty() && m_history.back().first == "user" &&
+            !ai_chat_log::sameUserTurnIdentity(
+                m_requestedUserOffset, m_requestedUserIdentity,
+                m_historyFileOffset, m_history.back().second) &&
+            m_nextClaimRetryTick != 0 &&
+            GetTickCount64() >= m_nextClaimRetryTick)
+            startRequest();
+        return;
+    }
+    loadChatLog();
+}
+
+void AIChatPane::finishRequestUi(bool releaseClaim) {
+    Fl::remove_timeout(s_timerCb, this);
+    m_sendTime = 0;
+    m_busy = false;
+    emitElapsed(-1);
+    if (releaseClaim) m_requestClaim.reset();
+}
+
+bool AIChatPane::commitAssistantReply(const std::string &content) {
+    // Serialize with external appenders. If the file changed underneath this
+    // request beyond ordinary appends, do not rewrite it; append the reply and
+    // force a full reload, preserving every byte already on disk.
+    ai_chat_log::LogLock lock(chatLogPath());
+    if (!lock.owned()) return false;
+
+    std::string block = ai_chat_log::serializeTurn(
+        "assistant", nullptr, content);
+    if (block.empty()) return false;
+
+    FILE *rf = _wfopen(chatLogPath().c_str(), L"rb");
+    std::string requestBytes, suffix;
+    long long currentSize = 0;
+    bool canInsert = false;
+    if (rf) {
+        if (_fseeki64(rf, 0, SEEK_END) == 0) {
+            __int64 sz = _ftelli64(rf);
+            if (sz >= 0) {
+                currentSize = static_cast<long long>(sz);
+                if (currentSize >= m_requestExpectedSize &&
+                    m_requestInsertOffset >= 0 &&
+                    m_requestInsertOffset <= m_requestExpectedSize &&
+                    m_requestExpectedSize < (64LL << 20)) {
+                    if (_fseeki64(rf, 0, SEEK_SET) == 0) {
+                        std::string original(static_cast<size_t>(m_requestExpectedSize), '\0');
+                        const size_t originalGot = original.empty() ? 0
+                            : fread(&original[0], 1, original.size(), rf);
+                        bool ok = originalGot == original.size() && ferror(rf) == 0;
+                        if (ok) ok = logChangeHash(original) == m_requestPrefixHash;
+                        if (ok) {
+                            requestBytes = original.substr(
+                                static_cast<size_t>(m_requestInsertOffset));
+                            suffix.resize(static_cast<size_t>(
+                                currentSize - m_requestExpectedSize));
+                            if (!suffix.empty())
+                                ok = fread(&suffix[0], 1, suffix.size(), rf) == suffix.size();
+                            canInsert = ok && ferror(rf) == 0;
+                        }
+                    }
+                }
+            }
+        }
+        fclose(rf);
+    }
+
+    if (canInsert) {
+        // Keep the exact original prefix (including earlier turns) and put
+        // this reply immediately after the request's user block, before any
+        // turns appended while the network request was in flight.
+        std::string rebuilt;
+        rebuilt.reserve(static_cast<size_t>(m_requestInsertOffset) +
+                        requestBytes.size() + block.size() + suffix.size());
+        {
+            FILE *pf = _wfopen(chatLogPath().c_str(), L"rb");
+            if (!pf) { canInsert = false; }
+            else {
+                rebuilt.resize(static_cast<size_t>(m_requestInsertOffset));
+                const size_t got = rebuilt.empty() ? 0
+                    : fread(&rebuilt[0], 1, rebuilt.size(), pf);
+                fclose(pf);
+                if (got != rebuilt.size()) { canInsert = false; rebuilt.clear(); }
+            }
+        }
+        if (canInsert) rebuilt += requestBytes;
+        if (canInsert) rebuilt += block;
+        if (canInsert) rebuilt += suffix;
+
+        if (canInsert) {
+            // Write a complete replacement first so a failed rewrite never
+            // truncates the only history. All log handles are short-lived;
+            // if an uncooperative instance prevents replacement, report
+            // failure and preserve the original path.
+            const std::wstring tmp = chatLogPath() + L".reply." +
+                std::to_wstring(GetCurrentProcessId()) + L"." +
+                std::to_wstring(GetCurrentThreadId()) + L".tmp";
+            bool ok = false;
+            FILE *wf = _wfopen(tmp.c_str(), L"wb");
+            if (wf) {
+                const size_t n = fwrite(rebuilt.data(), 1, rebuilt.size(), wf);
+                ok = n == rebuilt.size() && ferror(wf) == 0;
+                if (fflush(wf) != 0) ok = false;
+                if (fclose(wf) != 0) ok = false;
+            }
+            if (ok && !MoveFileExW(tmp.c_str(), chatLogPath().c_str(),
+                                   MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+                ok = false;
+            if (!ok) DeleteFileW(tmp.c_str());
+            if (ok) {
+                m_logSize = static_cast<long long>(rebuilt.size());
+                return true;
+            }
+            m_logSize = -1;
+            canInsert = false; // fall through without touching the original
+        }
+    }
+
+    // The prefix changed or its identity could not be proved. Do NOT append
+    // the late reply to a possibly cleared/different conversation: that could
+    // resurrect history or pair it with the wrong user turn. The network reply
+    // remains only in this result and the UI reports that persistence failed.
+    opLog("AIChatPane: reply not committed; log prefix changed or unsafe");
+    m_logSize = -1;
+    return false;
 }

@@ -5,8 +5,8 @@
 
 ---
 
-**⬇️ تنزيل 1.3.0: [Gitee](https://gitee.com/qiuzongman/pecia/releases/download/1.3.0/Pecia_x64_1.3.0.zip)**
- ｜ **[GitHub](https://github.com/zongmanqiu/Pecia/releases/download/1.3.0/Pecia_x64_1.3.0.zip)**
+**⬇️ تنزيل 1.3.1: [Gitee](https://gitee.com/qiuzongman/pecia/releases/download/1.3.1/Pecia_x64_1.3.1.zip)**
+ ｜ **[GitHub](https://github.com/zongmanqiu/Pecia/releases/download/1.3.1/Pecia_x64_1.3.1.zip)**
 
 > مستودع: [Gitee](https://gitee.com/qiuzongman/pecia) | [GitHub](https://github.com/zongmanqiu/Pecia)
 
@@ -50,7 +50,7 @@
 REM بعد تنزيل الكود المصدري، فقط انقر نقرة مزدوجة على هذا السكريبت.
 REM يعمل بالترتيب: 1 فحص سلسلة الأدوات ← 2 تنزيل 6 مكتبات خارجية ← 3 تطبيق الرقع ←
 REM 4 cargo fetch + ترجمة مكتبتين Rust FFI ← 5 ترجمة FLTK + CMake ترجمة حزمة Pecia ←
-REM الافتراضي: 33 فحصًا بلا نوافذ؛ PECIA_GUI_TESTS=1 يشغّل الـ37 (GUI + MCP حقيقي).
+REM الافتراضي: فحوص بدون نوافذ؛ PECIA_GUI_TESTS=1 يشغّل المجموعة الكاملة مع GUI و MCP حقيقي.
 REM يعتمد وقت البناء الأول على سرعة الإنترنت والجهاز؛ بعدها يُعاد استخدام الكاش، والترجمة التدريجية + الاختبارات تستغرق حوالي 1-2 دقيقة.
 build\full.bat
 ```
@@ -64,13 +64,14 @@ main/
 ├── CMakeLists.txt      قواعد البناء (مدخل CMake)
 ├── main.cpp            نقطة دخول البرنامج
 ├── README.md           هذه الوثيقة (تقديم المشروع/التنزيل/الواجهة/بداية البناء)
-├── docs/               إصدارات README بلغات أخرى (README.<lang>.md) + لقطات شاشة الواجهة + intro.pptx
+├── docs/               إصدارات README بلغات أخرى (README.<lang>.md) + لقطات شاشة الواجهة
 ├── 目录结构说明.md      مواصفات المجلدات والوحدات (ضرورية للوارث)
 ├── 开发指南.md         سير التطوير/الإصدار، نظرة عامة على الهندسة وقائمة فحص ما قبل الالتزام
 ├── AGENTS.md           اصطلاحات هندسية (المساهمون/قواعد الذكاء الاصطناعي)
 ├── HISTORY.md          سجل الإصدارات (أضف قسم إصدار جديد في الأعلى عند الإصدار؛ أبِق المحتوى القديم دون تغيير)
 ├── LICENSE             نص AGPL-3.0 الرسمي الحرفي (UTF-8، بدون BOM؛ لا يجوز تعديل الشروط)
 ├── THIRD-PARTY-NOTICES.md  إشعارات المكتبات الخارجية (الاسم/الإصدار/الترخيص/عدد التصحيحات)
+├── licenses/           إشعارات تراخيص الطرف الثالث (بما فيها Rust)
 ├── .gitignore          قواعد تجاهل نظام إدارة الإصدارات
 ├── .gitattributes      قواعد نهايات الأسطر وسمات النص
 ├── core/               المنطق الأساسي النقي (بدون واجهة مستخدم)
@@ -97,12 +98,12 @@ main/
 | C++ | C++17 | — |
 | FLTK | 1.4.5 | https://github.com/fltk/fltk |
 | Lua | 5.5.1 | https://github.com/lua/lua |
-| PCRE2 | 10.47 | https://github.com/PCRE2Project/pcre2 |
-| md4c | 2026-09-11 (10fa4f44) | https://github.com/mity/md4c |
+| PCRE2 | 10.49 | https://github.com/PCRE2Project/pcre2 |
+| md4c | 2026-10-19 (f9e5eb23) | https://github.com/mity/md4c |
 | litehtml | 0.10 | https://github.com/litehtml/litehtml |
-| stb | 2026-08-02 (2c980bb5) | https://github.com/nothings/stb |
+| stb | 2026-12-11 (21866938) | https://github.com/nothings/stb |
 | mmdr (mermaid-rs-renderer) | 0.3.1 | crates.io (cargo) |
-| RaTeX (تنسيق الصيغ، مدمج) | 0.1.14 | crates.io (cargo) |
+| RaTeX (تنسيق الصيغ، مدمج) | 0.1.16 | crates.io (cargo) |
 | Rust | ≥ 1.85 | https://rustup.rs |
 | البناء | CMake + NMake Makefiles + MSVC | — |
 

@@ -3,23 +3,33 @@
 
 #include "ui/ThemeWidgets.h"
 #include "ui/Layout.h"
+#include "mdview/preprocess.h"   // md_to_html: Markdown -> HTML (md4c)
+#include "mdview/container.h"    // MyContainer + ViewWidget (litehtml render)
 #include "core/Config.h"
 #include "core/I18n.h"
 #include "core/Theme.h"
 #include "core/Updater.h"
+#include "core/OpLog.h"
 
 #include <FL/Fl_Box.H>
 #include <FL/Fl_Group.H>
 #include <FL/Fl_Progress.H>
-#include <FL/Fl_Text_Buffer.H>
-#include <FL/Fl_Text_Display.H>
 
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <cstdlib>
 #include <ctime>
 #include <thread>
 #include <utility>
+
+#if defined(_WIN32)
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  include <windows.h>
+#  include <shellapi.h>
+#endif
 
 namespace {
 
@@ -154,12 +164,15 @@ UpdateDialog::UpdateDialog(const Theme *theme, int uiFontSize, Config *cfg,
     notesLbl->labelcolor(tc.text1);
     y += uiFontSize + 4 + 4;
 
-    m_notesBuf = new Fl_Text_Buffer();
-    m_notes = new ThemedTextDisplay(MARGIN, y, W - 2 * MARGIN, NOTES_H, tc);
+    // Changelog: reuse the editor's Markdown renderer (md4c -> HTML ->
+    // litehtml). Notes are plain text with no images, so we drive the
+    // synchronous ViewWidget directly instead of spinning up a PreviewPanel
+    // worker thread. Scrollbar colours follow the live theme.
+    m_notesContainer = std::make_shared<MyContainer>();
+    m_notesContainer->set_viewport_size(W - 2 * MARGIN, NOTES_H);
+    m_notes = new ViewWidget(MARGIN, y, W - 2 * MARGIN, NOTES_H, m_notesContainer.get());
     m_notes->box(FL_BORDER_BOX);   // the themed 1px outline, like every input
-    m_notes->buffer(m_notesBuf);   // takes its own reference on the buffer
-    m_notes->textsize(uiFontSize);
-    m_notes->wrap_mode(Fl_Text_Display::WRAP_AT_BOUNDS, 0);
+    m_notes->setScrollbarColors(tc.background3, tc.background2);
     y += NOTES_H + 8;
 
     // --- footer: [更新][关闭]. The dismissive button stays rightmost, the
@@ -185,13 +198,18 @@ UpdateDialog::UpdateDialog(const Theme *theme, int uiFontSize, Config *cfg,
 UpdateDialog::~UpdateDialog() {
     // Any worker still running sees this and drops its payload.
     *m_alive = false;
-    if (m_notesBuf) {
-        // Fl_Text_Display does NOT own the buffer but its destructor reaches
-        // into whatever mBuffer still points at - so detach first, then delete.
-        if (m_notes) m_notes->buffer(nullptr);
-        delete m_notesBuf;
-        m_notesBuf = nullptr;
+    if (m_downloadCancel) m_downloadCancel->store(true);
+    // ViewWidget holds a raw MyContainer*, so it must die before the
+    // shared_ptr container releases. Detach it from the group first (else the
+    // group destructor would double-delete it), then destroy it here while
+    // the container is still alive - same ordering rule as PreviewPanel::~.
+    if (m_notes) {
+        m_notes->clear();            // drop the litehtml doc + pending timers
+        remove(m_notes);             // detach from Fl_Group
+        delete m_notes;              // view dies while its container lives
+        m_notes = nullptr;
     }
+    // m_notesContainer releases here, after the view is gone.
 }
 
 void UpdateDialog::run() {
@@ -210,6 +228,7 @@ void UpdateDialog::cbClose(Fl_Widget *, void *data) {
 
 void UpdateDialog::requestClose() {
     *m_alive = false;      // drop any in-flight worker result
+    if (m_downloadCancel) m_downloadCancel->store(true);
     hide();
 }
 
@@ -238,10 +257,15 @@ void UpdateDialog::setBusy(bool busy) {
 }
 
 void UpdateDialog::showNotes(const std::string &text) {
-    if (!m_notesBuf) return;
-    m_notesBuf->text(text.empty() ? " " : text.c_str());
-    m_notes->scroll(0, 0);
-    m_notes->redraw();
+    if (!m_notes) return;
+
+    // Full Markdown rendering through the same chain as the editor preview:
+    // md_to_html (md4c) -> HTML -> litehtml layout in ViewWidget. Empty
+    // build_dir + write_index=false mean no formula/image files and no
+    // index.html write - the notes are pure text and stay fully in memory.
+    const std::string html = md_to_html(text, "", "", nullptr, "", false,
+                                        nullptr, false);
+    m_notes->load_and_render(html);
 }
 
 // Show/hide the gauge and give the text back its full width. The text always
@@ -397,7 +421,12 @@ void UpdateDialog::startCheck() {
                 auto *job = new Job<UpdateCheckResult>{ alive, this, r };
                 Fl::awake([](void *d) {
                     auto *j = static_cast<Job<UpdateCheckResult> *>(d);
-                    if (*j->alive) j->self->applyCheckResult(j->payload);
+                    try {
+                        if (*j->alive) j->self->applyCheckResult(j->payload);
+                    } catch (...) {
+                        if (*j->alive) j->self->finishFailure(
+                            I18n::get("update.page.exception"));
+                    }
                     delete j;
                 }, job);
             } catch (...) {
@@ -405,7 +434,11 @@ void UpdateDialog::startCheck() {
                                                   I18n::get("update.page.failed") };
                 Fl::awake([](void *d) {
                     auto *j = static_cast<Job<std::string> *>(d);
-                    if (*j->alive) j->self->finishFailure(j->payload);
+                    try {
+                        if (*j->alive) j->self->finishFailure(j->payload);
+                    } catch (...) {
+                        opLog("UpdateDialog: failure callback exception");
+                    }
                     delete j;
                 }, job);
             }
@@ -416,6 +449,9 @@ void UpdateDialog::startCheck() {
 }
 
 void UpdateDialog::applyCheckResult(const UpdateCheckResult &r) {
+    // A new manifest invalidates any BAT/ZIP prepared for the previous one.
+    m_lastBatPath.clear();
+    m_lastZipPath.clear();
     setBusy(false);
     setTransferMode(false);     // a re-check ends any leftover transfer display
     m_manifest = r.manifest;
@@ -448,7 +484,12 @@ void UpdateDialog::applyCheckResult(const UpdateCheckResult &r) {
 // ---------------------------------------------------------------------------
 
 void UpdateDialog::startDownload() {
-    if (m_busy || !m_cfg || !m_canInstall) return;
+    if (m_busy || !m_cfg) return;
+    if (!m_lastBatPath.empty()) {
+        retryLastLaunch();
+        return;
+    }
+    if (!m_canInstall) return;
     const std::string url = downloadUrl();
     if (url.empty()) return;                            // belt and braces
 
@@ -471,14 +512,29 @@ void UpdateDialog::startDownload() {
     setProgress(0.0, I18n::get("update.downloading"));
 
     std::shared_ptr<bool> alive = m_alive;
-    auto work = [this, alive, url, zipPath, exeDir]() {
+    auto cancel = std::make_shared<std::atomic<bool>>(false);
+    m_downloadCancel = cancel;
+    auto work = [this, alive, cancel, url, zipPath, exeDir]() {
         auto fail = [this, alive](const std::string &msg) {
             auto *job = new Job<std::string>{ alive, this, msg };
             Fl::awake([](void *d) {
                 auto *j = static_cast<Job<std::string> *>(d);
-                if (*j->alive) j->self->finishFailure(j->payload);
+                try {
+                    if (*j->alive) j->self->finishFailure(j->payload);
+                } catch (...) {
+                    opLog("UpdateDialog: download failure callback exception");
+                }
                 delete j;
             }, job);
+        };
+        auto removePartial = [zipPath]() {
+            try {
+                std::error_code ec;
+                std::filesystem::remove(
+                    std::filesystem::u8path(zipPath), ec);
+            } catch (...) {
+                // Best-effort cleanup only; the transfer result is unchanged.
+            }
         };
 
         try {
@@ -487,23 +543,37 @@ void UpdateDialog::startDownload() {
                     alive, this, { received, total } };
                 Fl::awake([](void *d) {
                     auto *j = static_cast<Job<std::pair<long long, long long>> *>(d);
-                    if (*j->alive) {
-                        const long long got = j->payload.first, all = j->payload.second;
-                        char buf[96];
-                        if (all > 0)
-                            snprintf(buf, sizeof(buf), "%s  %.0f%%",
-                                     I18n::get("update.downloading"), 100.0 * got / all);
-                        else
-                            snprintf(buf, sizeof(buf), "%s  %lld KB",
-                                     I18n::get("update.downloading"), got / 1024);
-                        j->self->setProgress(all > 0 ? (double)got / (double)all : -1.0, buf);
+                    try {
+                        if (*j->alive) {
+                            const long long got = j->payload.first, all = j->payload.second;
+                            char buf[96];
+                            if (all > 0)
+                                snprintf(buf, sizeof(buf), "%s  %.0f%%",
+                                         I18n::get("update.downloading"), 100.0 * got / all);
+                            else
+                                snprintf(buf, sizeof(buf), "%s  %lld KB",
+                                         I18n::get("update.downloading"), got / 1024);
+                            // Translation is only a %s argument; fixed format.
+                            j->self->setProgress(all > 0 ? (double)got / (double)all : -1.0, buf);
+                        }
+                    } catch (...) {
+                        opLog("UpdateDialog: progress callback exception");
                     }
                     delete j;
                 }, job);
             };
 
-            if (!downloadFile(url, zipPath, progress)) {
+            if (cancel->load()) {
+                removePartial();
+                return;
+            }
+            if (!downloadFile(url, zipPath, progress, cancel.get())) {
+                if (cancel->load() || !*alive) removePartial();
                 fail(I18n::get("update.page.updatefailed"));
+                return;
+            }
+            if (cancel->load() || !*alive) {
+                removePartial();
                 return;
             }
 
@@ -512,24 +582,31 @@ void UpdateDialog::startDownload() {
                 fail(I18n::get("update.page.updatefailed"));
                 return;
             }
+            if (cancel->load() || !*alive) {
+                std::error_code ec;
+                std::filesystem::remove(std::filesystem::u8path(batPath), ec);
+                std::filesystem::remove(std::filesystem::u8path(zipPath), ec);
+                return;
+            }
 
-            auto *job = new Job<std::string>{ alive, this, batPath };
+            struct LaunchPayload {
+                std::string bat;
+                std::string zip;
+            };
+            auto *job = new Job<LaunchPayload>{
+                alive, this, LaunchPayload{batPath, zipPath} };
             Fl::awake([](void *d) {
-                auto *j = static_cast<Job<std::string> *>(d);
+                auto *j = static_cast<Job<LaunchPayload> *>(d);
                 UpdateDialog *self = j->self;
-                std::string bat = j->payload;
+                const LaunchPayload paths = j->payload;
                 const bool stillThere = *j->alive;
                 delete j;
                 if (!stillThere) return;   // user closed the window mid-download
-                // Handing off kills this process, so never lose work silently.
-                if (self->m_confirmUnsaved && !self->m_confirmUnsaved()) {
-                    self->setBusy(false);
-                    self->applyInstallability(true);
-                    return;
+                try {
+                    self->launchDownloadedUpdate(paths.bat, paths.zip);
+                } catch (...) {
+                    self->finishFailure(I18n::get("update.page.exception"));
                 }
-                self->requestClose();      // stop every further worker callback
-                launchUpdater(bat);
-                std::exit(0);
             }, job);
         } catch (...) {
             fail(I18n::get("update.page.exception"));
@@ -542,6 +619,75 @@ void UpdateDialog::startDownload() {
     } catch (...) {
         finishFailure(I18n::get("update.page.exception"));
     }
+}
+
+namespace {
+
+bool nonEmptyRegularFile(const std::string &utf8Path) {
+    if (utf8Path.empty()) return false;
+    std::error_code ec;
+    const std::filesystem::path path = std::filesystem::u8path(utf8Path);
+    if (!std::filesystem::is_regular_file(path, ec) || ec) return false;
+    const auto size = std::filesystem::file_size(path, ec);
+    return !ec && size > 0;
+}
+
+} // namespace
+
+void UpdateDialog::retryLastLaunch() {
+    if (m_busy || m_lastBatPath.empty()) return;
+    if (!nonEmptyRegularFile(m_lastBatPath) ||
+        !nonEmptyRegularFile(m_lastZipPath)) {
+        m_lastBatPath.clear();
+        m_lastZipPath.clear();
+        finishFailure(I18n::get("update.page.updatefailed"));
+        return;
+    }
+    launchDownloadedUpdate(m_lastBatPath, m_lastZipPath);
+}
+
+void UpdateDialog::launchDownloadedUpdate(const std::string &batPath,
+                                          const std::string &zipPath) {
+    if (!nonEmptyRegularFile(batPath) || !nonEmptyRegularFile(zipPath)) {
+        m_lastBatPath.clear();
+        m_lastZipPath.clear();
+        finishFailure(I18n::get("update.page.updatefailed"));
+        return;
+    }
+    m_lastBatPath = batPath;
+    m_lastZipPath = zipPath;
+    // Every launch/retry must re-check unsaved work; a first confirmation that
+    // was cancelled must not make a later retry exit without saving.
+    if (m_confirmUnsaved && !m_confirmUnsaved()) {
+        setBusy(false);
+        setTransferMode(false);
+        applyInstallability(true);
+        return;
+    }
+    // Updater's void launchUpdater() cannot report failure. Perform the same
+    // ShellExecuteW here with an explicit result; on failure keep Pecia alive
+    // and retain both BAT and ZIP so the user can retry without downloading.
+    std::wstring wbat;
+    int n = MultiByteToWideChar(CP_UTF8, 0, batPath.c_str(),
+                                static_cast<int>(batPath.size()), nullptr, 0);
+    if (n > 0) {
+        wbat.resize(static_cast<size_t>(n));
+        MultiByteToWideChar(CP_UTF8, 0, batPath.c_str(),
+                            static_cast<int>(batPath.size()), &wbat[0], n);
+    }
+    HINSTANCE rc = wbat.empty() ? nullptr
+        : ShellExecuteW(nullptr, L"open", wbat.c_str(), nullptr, nullptr, SW_HIDE);
+    if (reinterpret_cast<INT_PTR>(rc) > 32) {
+        requestClose();
+        std::exit(0);
+    }
+
+    setBusy(false);
+    setTransferMode(false);
+    setStatus(I18n::getOr("update.page.launchfailed",
+        "Could not start the updater. Pecia was not closed; try Update again."));
+    applyInstallability(true);
+    (void)zipPath; // retained deliberately for retry/troubleshooting
 }
 
 void UpdateDialog::cbRefresh(Fl_Widget *, void *data) {

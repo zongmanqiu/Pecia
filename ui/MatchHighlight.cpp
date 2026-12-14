@@ -8,10 +8,28 @@
 
 #include <FL/Fl_Text_Buffer.H>
 
+#include <cstdlib>
 #include <cstring>
 
+namespace {
+// Same ASCII word definition as FindReplace/SearchCore. This tiny predicate
+// stays local because the match-highlight test target intentionally does not
+// link SearchCore.cpp; do not widen it independently of search semantics.
+bool highlightWordChar(char c) {
+    return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') ||
+           (c >= 'a' && c <= 'z') || c == '_';
+}
+
+bool highlightWholeWordOk(const char *text, int len, int found, int needleLen) {
+    return text && found >= 0 && needleLen > 0 && found + needleLen <= len &&
+           (found == 0 || !highlightWordChar(text[found - 1])) &&
+           (found + needleLen == len ||
+            !highlightWordChar(text[found + needleLen]));
+}
+} // namespace
+
 bool MatchHighlight::highlightAll(Editor *editor, const char *needle,
-                                  int needleLen, bool matchCase) {
+                                  int needleLen, bool matchCase, bool wholeWord) {
     if (!editor) return false;
     Fl_Text_Buffer *buf = editor->buffer();
     if (!buf) return false;
@@ -36,13 +54,17 @@ bool MatchHighlight::highlightAll(Editor *editor, const char *needle,
     // the empty-needle case the tests rely on).
     if (needle && *needle && needleLen > 0 &&
         needleLen == (int)std::strlen(needle)) {
+        char *fullText = wholeWord ? buf->text() : nullptr;
+        const int searchLen = wholeWord ? buf->length() : 0;
         int pos = 0;
         int found = 0;
         while (buf->search_forward(pos, needle, &found, matchCase ? 1 : 0) != 0) {
-            m_ranges.emplace_back(found, found + needleLen);
+            if (!wholeWord || highlightWholeWordOk(fullText, searchLen, found, needleLen))
+                m_ranges.emplace_back(found, found + needleLen);
             pos = found + needleLen;
             if (pos >= len) break;
         }
+        if (fullText) std::free(fullText);
     }
 
     // The Editor owns the style buffer and repaints matches (style 'D')

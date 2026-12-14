@@ -15,7 +15,7 @@ if(CMAKE_GENERATOR MATCHES "Makefiles")
     set(CMAKE_DEPENDS_USE_COMPILER FALSE)
 endif()
 
-project(Pecia VERSION 1.3.0 LANGUAGES C CXX)
+project(Pecia VERSION 1.3.1 LANGUAGES C CXX)
 
 # ── Supported target is strictly Windows x64 (64-bit) only. ────────────────
 # The project is deliberately single-platform / single-arch: it uses Windows
@@ -40,8 +40,9 @@ set(CMAKE_RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_SOURCE_DIR}/../build")
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_SOURCE_DIR}/../build")
 
 # MSVC: UTF-8 source, strict conformance, preprocessor conformance mode.
-# /MD uses the dynamic CRT (matches FLTK build) so the exe doesn't depend on
-# the VC++ redistributable.
+# /MD uses the dynamic CRT (matches FLTK build). The matching release CRT
+# DLLs are copied next to Pecia below, so the portable package does not
+# require a separately installed VC++ Redistributable.
 #
 # NOTE: /W4 is deliberately NOT global. Every target of ours opts into it
 # explicitly (see target_compile_options below). If it were global, the
@@ -113,11 +114,11 @@ endif()
 # ----------------------------------------------------------------------------
 # PCRE2 (embedded, stripped) - regex engine for Lua rex.* API
 # ----------------------------------------------------------------------------
-# Sources live under ../.thirdparty/pcre2-10.47/. We build only the 8-bit
+# Sources live under ../.thirdparty/pcre2-10.49/. We build only the 8-bit
 # static core: no JIT, no 16/32-bit, no pcre2grep/pcre2test, no tests.
 # PCRE2 is linked statically into the main exe and Lua tool exe; the rex.*
 # Lua API (registered in LuaEngine.cpp) uses it directly with no DLL.
-set(PCRE2_DIR "${CMAKE_SOURCE_DIR}/../.thirdparty/pcre2-10.47")
+set(PCRE2_DIR "${CMAKE_SOURCE_DIR}/../.thirdparty/pcre2-10.49")
 set(BUILD_STATIC_LIBS ON CACHE BOOL "" FORCE)
 set(PCRE2_BUILD_PCRE2_8 ON CACHE BOOL "" FORCE)
 set(PCRE2_BUILD_PCRE2_16 OFF CACHE BOOL "" FORCE)
@@ -139,9 +140,15 @@ endif()
 # Markdown preview deps: md4c (CRT /MT forced by its CMake - override to /MD
 # to match the project-wide MSVCRT, appending wins with cl.exe) + litehtml.
 # ----------------------------------------------------------------------------
-set(MD4C_DIR "${CMAKE_SOURCE_DIR}/../.thirdparty/md4c-2026-09-11")
+set(MD4C_DIR "${CMAKE_SOURCE_DIR}/../.thirdparty/md4c-2026-10-19")
 set(BUILD_MD2HTML_EXECUTABLE OFF CACHE BOOL "" FORCE)
 add_subdirectory("${MD4C_DIR}" "${CMAKE_BINARY_DIR}/md4c")
+# md4c 0.6.0 stores 64-bit offsets into its 32-bit MD_OFFSET (C4244). Upstream
+# builds at /W4 there, so silence just that conversion instead of lowering the
+# level, which would print D9025 for every file.
+if(MSVC)
+    target_compile_options(md4c PRIVATE /wd4244)
+endif()
 # md4c's CMakeLists rewrites the C flags to /MT; append /MD so the LAST
 # runtime option wins and the whole project links against the same MSVCRT.
 set(CMAKE_C_FLAGS_DEBUG "${CMAKE_C_FLAGS_DEBUG} /MDd")
@@ -194,10 +201,10 @@ add_executable(Pecia WIN32
     core/CrashReport.cpp
     core/I18n.cpp
     core/Theme.cpp
-    core/FileManager.cpp
     core/UiBridge.cpp
 core/SearchCore.cpp
 core/EncodingCore.cpp
+core/TextStatistics.cpp
 core/OpLog.cpp
 core/ShortcutCore.cpp
     editor/Document.cpp
@@ -293,7 +300,7 @@ target_include_directories(Pecia PRIVATE
     # 落在 <body> 顶层元素之间）。litehtml 自带的 gumbo 是内部依赖，这里显式
     # 暴露它的头目录 —— 换 litehtml 版本时要确认这个路径仍然存在。
     ${CMAKE_SOURCE_DIR}/../.thirdparty/litehtml-0.10/src/gumbo/include
-    ${CMAKE_SOURCE_DIR}/../.thirdparty/stb-2026-08-02
+    ${CMAKE_SOURCE_DIR}/../.thirdparty/stb-2026-12-11
     ${PCRE2_DIR}/src
     ${FLTK_INCLUDE_DIRS}
 )
@@ -316,7 +323,16 @@ if(MSVC)
     # /FORCE:MULTIPLE: 两个 Rust staticlib（mermaid_ffi/ratex_ffi）在 LTO 后
     # 各含一份完全相同的 std 运行时符号（同版本，Cargo.lock 锁定），LTO 使
     # COMDAT 去重失效导致 LNK2005。符号内容逐字节相同，忽略第二个定义无害。
-    set_target_properties(Pecia PROPERTIES LINK_FLAGS "/MANIFEST:NO /MAP:Pecia.map /DYNAMICBASE:NO /FORCE:MULTIPLE")
+    # Keep ASLR (/DYNAMICBASE is the x64 default) and generate a full PDB plus
+    # MAP for release-symbol archival. Crash dumps contain the loaded module
+    # bases, so fixed image bases are no longer needed for offline resolution.
+    # /FORCE:MULTIPLE remains narrowly scoped to this target for the two Rust
+    # staticlibs' duplicate std symbols; inspect LNK4006 in every release log.
+    set_target_properties(Pecia PROPERTIES LINK_FLAGS
+        "/MANIFEST:NO /DEBUG:FULL /FORCE:MULTIPLE")
+    target_link_options(Pecia PRIVATE
+        "SHELL:/MAP:\"${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/Pecia.map\""
+        "SHELL:/PDB:\"${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/Pecia.pdb\"")
 endif()
 
 target_link_libraries(Pecia PRIVATE
@@ -327,7 +343,7 @@ target_link_libraries(Pecia PRIVATE
     md4c-html
     litehtml
     ${CMAKE_SOURCE_DIR}/../.thirdparty/mermaid-rs-renderer-0.3.1/mmdr-ffi/target/release/mermaid_ffi.lib
-    ${CMAKE_SOURCE_DIR}/../.thirdparty/RaTeX-0.1.14/ratex-ffi/target/release/ratex_ffi.lib
+    ${CMAKE_SOURCE_DIR}/../.thirdparty/RaTeX-0.1.16/ratex-ffi/target/release/ratex_ffi.lib
     comctl32
     shell32
     user32
@@ -370,33 +386,71 @@ endif()
 # Copy runtime data (language files) next to the executable so the
 # I18n loader finds them when the app is launched from build/.
 add_custom_target(pecia_copy_lang ALL
-    COMMAND ${CMAKE_COMMAND} -E copy_directory
-        "${CMAKE_SOURCE_DIR}/lang"
-        "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/lang"
-    COMMENT "Copying language files to output directory"
+    COMMAND ${CMAKE_COMMAND}
+        "-DSOURCE_DIR=${CMAKE_SOURCE_DIR}/lang"
+        "-DDEST_DIR=${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/lang"
+        "-DMANIFEST_NAME=.pecia_tracked_files.txt"
+        -P "${CMAKE_SOURCE_DIR}/build/copy_tracked_resources.cmake"
+    COMMENT "Syncing language files to output directory"
+    VERBATIM
 )
 add_dependencies(Pecia pecia_copy_lang)
 
 # Copy the theme palette files (like lang/ ) so Theme reads them from the
 # exe-adjacent theme/ folder at runtime (settings.ini only records theme.name).
 add_custom_target(pecia_copy_theme ALL
-    COMMAND ${CMAKE_COMMAND} -E copy_directory
-        "${CMAKE_SOURCE_DIR}/theme"
-        "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/theme"
-    COMMENT "Copying theme files to output directory"
+    COMMAND ${CMAKE_COMMAND}
+        "-DSOURCE_DIR=${CMAKE_SOURCE_DIR}/theme"
+        "-DDEST_DIR=${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/theme"
+        "-DMANIFEST_NAME=.pecia_tracked_files.txt"
+        -P "${CMAKE_SOURCE_DIR}/build/copy_tracked_resources.cmake"
+    COMMENT "Syncing theme files to output directory"
+    VERBATIM
 )
 add_dependencies(Pecia pecia_copy_theme)
 
 # Copy the default Lua scripts (built-in script/ folder shipped in main/)
-# next to the executable. The copy merges into build/script - user-added
-# files are kept; files with the same name as a built-in script get
-# refreshed to the shipped version on every build.
-add_custom_command(TARGET Pecia POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E copy_directory
-        "${CMAKE_SOURCE_DIR}/script/scripts"
-        "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/script"
-    COMMENT "Copying default Lua scripts"
+# next to the executable. This is an always-run target rather than a Pecia
+# POST_BUILD command: editing only a .lua file must refresh the output even
+# when Pecia.exe itself does not relink. The helper tracks previously copied
+# built-ins in a manifest, so upstream deletions are removed while unrelated
+# user files in build/script are preserved.
+add_custom_target(pecia_copy_scripts ALL
+    COMMAND ${CMAKE_COMMAND}
+        "-DSOURCE_DIR=${CMAKE_SOURCE_DIR}/script/scripts"
+        "-DDEST_DIR=${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/script"
+        -P "${CMAKE_SOURCE_DIR}/build/copy_builtin_scripts.cmake"
+    COMMENT "Syncing default Lua scripts"
+    VERBATIM
 )
+add_dependencies(Pecia pecia_copy_scripts)
+
+# ----------------------------------------------------------------------------
+# MSVC release runtime: copy the redistributable x64 CRT next to Pecia.
+# ----------------------------------------------------------------------------
+if(MSVC)
+    get_filename_component(_pecia_msvc_bin_dir "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    # <VC>/Tools/MSVC/<version>/bin/Hostx64/x64 -> six levels up to <VC>.
+    get_filename_component(_pecia_vc_root "${_pecia_msvc_bin_dir}/../../../../../.." ABSOLUTE)
+    file(GLOB _pecia_crt_dirs
+        "${_pecia_vc_root}/Redist/MSVC/*/x64/Microsoft.VC${MSVC_TOOLSET_VERSION}.CRT")
+    if(_pecia_crt_dirs)
+        list(SORT _pecia_crt_dirs)
+        list(GET _pecia_crt_dirs -1 _pecia_crt_dir)
+        file(GLOB _pecia_crt_dlls "${_pecia_crt_dir}/*.dll")
+        add_custom_target(pecia_copy_crt ALL
+            COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}"
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                ${_pecia_crt_dlls} "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}"
+            COMMENT "Copying MSVC release CRT DLLs"
+            VERBATIM
+        )
+        add_dependencies(Pecia pecia_copy_crt)
+    else()
+        message(WARNING "MSVC release CRT directory not found under ${_pecia_vc_root}/Redist/MSVC; "
+                        "the release package must document/install the VC++ Redistributable.")
+    endif()
+endif()
 
 # Copy the license / third-party notices next to the executable so build/ is
 # directly distributable (AGENTS.md: build/ must match the release/ package
@@ -419,6 +473,9 @@ add_custom_target(pecia_copy_licenses ALL
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
         "${CMAKE_SOURCE_DIR}/THIRD-PARTY-NOTICES.md"
         "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/THIRD-PARTY-NOTICES.md"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${CMAKE_SOURCE_DIR}/licenses/RUST-THIRD-PARTY-NOTICES.txt"
+        "${PECIA_LICENSE_DIR}/RUST-THIRD-PARTY-NOTICES.txt"
     # Verbatim license texts of the directly linked C/C++ libraries.
     # Note the upstream filenames differ per project (FLTK ships COPYING, Lua
     # keeps its MIT text inside doc/readme.html), so each is named explicitly.
@@ -432,16 +489,16 @@ add_custom_target(pecia_copy_licenses ALL
         "${PECIA_THIRDPARTY}/lua-5.5.1/doc/readme.html"
         "${PECIA_LICENSE_DIR}/lua-LICENSE.html"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
-        "${PECIA_THIRDPARTY}/md4c-2026-09-11/LICENSE.md"
+        "${PECIA_THIRDPARTY}/md4c-2026-10-19/LICENSE.md"
         "${PECIA_LICENSE_DIR}/md4c-LICENSE.md"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
-        "${PECIA_THIRDPARTY}/pcre2-10.47/LICENCE.md"
+        "${PECIA_THIRDPARTY}/pcre2-10.49/LICENCE.md"
         "${PECIA_LICENSE_DIR}/pcre2-LICENCE.md"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
-        "${PECIA_THIRDPARTY}/pcre2-10.47/COPYING"
+        "${PECIA_THIRDPARTY}/pcre2-10.49/COPYING"
         "${PECIA_LICENSE_DIR}/pcre2-COPYING.txt"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
-        "${PECIA_THIRDPARTY}/stb-2026-08-02/LICENSE"
+        "${PECIA_THIRDPARTY}/stb-2026-12-11/LICENSE"
         "${PECIA_LICENSE_DIR}/stb-LICENSE.txt"
     COMMENT "Copying LICENSE, THIRD-PARTY-NOTICES.md and licenses/ to output directory"
 )
@@ -497,6 +554,7 @@ add_test(NAME host_ops COMMAND test_host_ops)
 add_test(NAME mcp_selftest COMMAND Pecia --mcp-selftest)
 add_test(NAME mcp_stdio COMMAND powershell -NoProfile -ExecutionPolicy Bypass
     -File "${CMAKE_SOURCE_DIR}/test/mcp_gate/stdio_handshake.ps1" $<TARGET_FILE:Pecia>)
+add_dependencies(Pecia pecia_copy_scripts)
 set_tests_properties(mcp_stdio PROPERTIES LABELS "gui")
 # A gate that skipped itself must not masquerade as a passing release check.
 # 标记必须是专用词：SKIP_REGULAR_EXPRESSION 命中即判 Skipped，连真失败也
@@ -518,6 +576,7 @@ add_test(NAME search_core COMMAND test_search_core)
 add_executable(test_encoding_core
     test/test_encoding_core.cpp
     core/EncodingCore.cpp
+    core/TextStatistics.cpp
 )
 target_include_directories(test_encoding_core PRIVATE ${CMAKE_SOURCE_DIR})
 if(MSVC)
@@ -623,7 +682,7 @@ add_executable(test_preview_mem
 target_include_directories(test_preview_mem PRIVATE
     ${CMAKE_SOURCE_DIR}
     ${CMAKE_SOURCE_DIR}/mdview
-    ${PECIA_THIRDPARTY}/stb-2026-08-02
+    ${PECIA_THIRDPARTY}/stb-2026-12-11
     ${FLTK_INCLUDE_DIRS}
 )
 if(MSVC)
@@ -640,7 +699,7 @@ target_link_libraries(test_preview_mem PRIVATE
     md4c-html
     litehtml
     ${CMAKE_SOURCE_DIR}/../.thirdparty/mermaid-rs-renderer-0.3.1/mmdr-ffi/target/release/mermaid_ffi.lib
-    ${CMAKE_SOURCE_DIR}/../.thirdparty/RaTeX-0.1.14/ratex-ffi/target/release/ratex_ffi.lib
+    ${CMAKE_SOURCE_DIR}/../.thirdparty/RaTeX-0.1.16/ratex-ffi/target/release/ratex_ffi.lib
     comctl32 shell32 user32 imm32 gdi32 kernel32 winspool ole32 oleaut32
     uuid comdlg32 advapi32 winhttp
     ws2_32 userenv ntdll bcrypt gdiplus psapi
@@ -898,7 +957,7 @@ target_include_directories(test_export_e2e PRIVATE
     ${CMAKE_SOURCE_DIR}/mdview
     # preprocess.cpp 要 stb_image_write.h（公式/图表落盘），路径复用主目标的
     # 变量，不写死版本化目录名。
-    ${PECIA_THIRDPARTY}/stb-2026-08-02
+    ${PECIA_THIRDPARTY}/stb-2026-12-11
 )
 if(MSVC)
     target_compile_options(test_export_e2e PRIVATE /utf-8 /permissive- /Zc:preprocessor /W4 /WX /MD)
@@ -914,7 +973,7 @@ target_link_libraries(test_export_e2e PRIVATE
     md4c-html
     litehtml
     ${CMAKE_SOURCE_DIR}/../.thirdparty/mermaid-rs-renderer-0.3.1/mmdr-ffi/target/release/mermaid_ffi.lib
-    ${CMAKE_SOURCE_DIR}/../.thirdparty/RaTeX-0.1.14/ratex-ffi/target/release/ratex_ffi.lib
+    ${CMAKE_SOURCE_DIR}/../.thirdparty/RaTeX-0.1.16/ratex-ffi/target/release/ratex_ffi.lib
     comctl32 shell32 user32 imm32 gdi32 kernel32 winspool ole32 oleaut32
     uuid comdlg32 advapi32 winhttp
     # Rust FFI（mermaid/ratex 的 std）在 Windows 上要 ntdll 的 NtReadFile /
@@ -925,6 +984,9 @@ target_link_libraries(test_export_e2e PRIVATE
 # 它要读 example/ex1.markdown/ex1.md 并往 temp/exp_out 落产物，属于会写盘的
 # 集成测试：串在 md_export 之后跑，避免与其它用例争 temp/。
 add_test(NAME export_e2e COMMAND test_export_e2e)
+set_tests_properties(export_e2e PROPERTIES
+    SKIP_RETURN_CODE 77
+    SKIP_REGULAR_EXPRESSION "PECIA-(EXPORT|GATE)-SKIP")
 # 该用例在 localize_remote_images() 里走真实网络下载（默认 WinHTTP GET，
 # 内置 3 次重试），离线/弱网下可能长时间挂起。ctest 超时是兜底：到点直接
 # 杀进程判失败，而不是让整轮测试卡死。
@@ -1022,6 +1084,7 @@ add_executable(test_config
     test/test_config.cpp
     test/test_stubs.cpp
     core/Config.cpp
+    core/OpLog.cpp
 )
 target_include_directories(test_config PRIVATE
     ${CMAKE_SOURCE_DIR}
@@ -1050,6 +1113,44 @@ target_link_libraries(test_config PRIVATE
     dbghelp
 )
 add_test(NAME config COMMAND test_config)
+
+add_executable(test_i18n
+    test/test_i18n.cpp
+    test/test_stubs.cpp
+    core/I18n.cpp
+)
+target_include_directories(test_i18n PRIVATE ${CMAKE_SOURCE_DIR} ${FLTK_INCLUDE_DIRS})
+if(MSVC)
+    target_compile_options(test_i18n PRIVATE /utf-8 /permissive- /W4 /WX /MD)
+    target_compile_definitions(test_i18n PRIVATE _CRT_SECURE_NO_WARNINGS UNICODE _UNICODE)
+endif()
+target_link_libraries(test_i18n PRIVATE ${FLTK_LIBRARIES} shell32 user32 gdi32 advapi32)
+add_test(NAME i18n COMMAND test_i18n)
+add_dependencies(test_i18n pecia_copy_lang)
+
+add_executable(test_ai_api_client
+    test/test_ai_api_client.cpp
+    core/AiApiClient.cpp
+)
+target_include_directories(test_ai_api_client PRIVATE ${CMAKE_SOURCE_DIR})
+if(MSVC)
+    target_compile_options(test_ai_api_client PRIVATE /utf-8 /permissive- /W4 /WX /MD)
+    target_compile_definitions(test_ai_api_client PRIVATE _CRT_SECURE_NO_WARNINGS)
+endif()
+target_link_libraries(test_ai_api_client PRIVATE winhttp ws2_32)
+add_test(NAME ai_api_client COMMAND test_ai_api_client)
+
+add_executable(test_update_url test/test_update_url.cpp)
+target_include_directories(test_update_url PRIVATE ${CMAKE_SOURCE_DIR})
+if(MSVC)
+    target_compile_options(test_update_url PRIVATE /utf-8 /permissive- /W4 /WX /MD)
+    target_compile_definitions(test_update_url PRIVATE _CRT_SECURE_NO_WARNINGS)
+endif()
+add_test(NAME update_url COMMAND test_update_url)
+
+# Update-page changelog now uses the full md4c -> litehtml chain (same as the
+# editor preview). The former Markdown-subset renderer and its test were
+# removed 2026-12-15; a backup lives in ../temp/removed_dead_modules/.
 
 add_executable(test_draft_store
     test/test_draft_store.cpp
@@ -1132,6 +1233,7 @@ target_link_libraries(test_lua_engine PRIVATE
     gdiplus
 )
 add_test(NAME lua_engine COMMAND test_lua_engine)
+add_dependencies(test_lua_engine pecia_copy_scripts)
 
 add_executable(test_undo_guard
     test/test_undo_guard.cpp
@@ -1403,6 +1505,24 @@ endif()
 add_test(NAME ai_chat_log COMMAND test_ai_chat_log)
 set_tests_properties(ai_chat_log PROPERTIES TIMEOUT 60)
 
+# Cross-process stress of the AI chat log lock/claim primitives. Single-process
+# unit tests cannot exercise LockFileEx/RequestClaim contention, so this exe
+# spawns several copies of itself against one shared log (see the .cpp). Kept
+# small (4 rounds x 6 procs x 120 turns) so it stays a few seconds in CI.
+add_executable(test_ai_log_concurrency
+    test/test_ai_log_concurrency.cpp
+)
+target_include_directories(test_ai_log_concurrency PRIVATE
+    ${CMAKE_SOURCE_DIR}
+)
+if(MSVC)
+    target_compile_options(test_ai_log_concurrency PRIVATE /utf-8 /permissive- /W4 /WX /MD)
+    target_compile_definitions(test_ai_log_concurrency PRIVATE _CRT_SECURE_NO_WARNINGS UNICODE _UNICODE)
+endif()
+target_link_libraries(test_ai_log_concurrency PRIVATE shell32)
+add_test(NAME ai_log_concurrency COMMAND test_ai_log_concurrency)
+set_tests_properties(ai_log_concurrency PROPERTIES TIMEOUT 60)
+
 # ---------------------------------------------------------------------------
 # 粘贴图片/文件 → 素材落盘 + Markdown 链接（editor/ImageAttach.h）。
 # 守的是纯逻辑：目录名消毒（空格/括号会截断 Markdown 链接）、默认目录名跟
@@ -1522,10 +1642,10 @@ add_executable(test_mainwindow_smoke
     core/DraftStore.cpp
     core/I18n.cpp
     core/Theme.cpp
-    core/FileManager.cpp
     core/UiBridge.cpp
     core/SearchCore.cpp
     core/EncodingCore.cpp
+    core/TextStatistics.cpp
     core/OpLog.cpp
     core/ShortcutCore.cpp
     core/AiApiClient.cpp
@@ -1593,7 +1713,7 @@ target_include_directories(test_mainwindow_smoke PRIVATE
     ${CMAKE_SOURCE_DIR}/mdview
     ${CMAKE_SOURCE_DIR}/../.thirdparty/litehtml-0.10/include
     ${CMAKE_SOURCE_DIR}/../.thirdparty/litehtml-0.10/src/gumbo/include
-    ${CMAKE_SOURCE_DIR}/../.thirdparty/stb-2026-08-02
+    ${CMAKE_SOURCE_DIR}/../.thirdparty/stb-2026-12-11
     ${PCRE2_DIR}/src
     ${FLTK_INCLUDE_DIRS}
 )
@@ -1611,7 +1731,7 @@ target_link_libraries(test_mainwindow_smoke PRIVATE
     md4c-html
     litehtml
     ${CMAKE_SOURCE_DIR}/../.thirdparty/mermaid-rs-renderer-0.3.1/mmdr-ffi/target/release/mermaid_ffi.lib
-    ${CMAKE_SOURCE_DIR}/../.thirdparty/RaTeX-0.1.14/ratex-ffi/target/release/ratex_ffi.lib
+    ${CMAKE_SOURCE_DIR}/../.thirdparty/RaTeX-0.1.16/ratex-ffi/target/release/ratex_ffi.lib
     comctl32
     shell32
     user32
@@ -1644,6 +1764,7 @@ set_tests_properties(mainwindow_smoke PROPERTIES LABELS "gui")
 set_tests_properties(mainwindow_smoke PROPERTIES TIMEOUT 150)
 add_dependencies(test_mainwindow_smoke pecia_copy_lang)
 add_dependencies(test_mainwindow_smoke pecia_copy_theme)
+add_dependencies(test_mainwindow_smoke pecia_copy_scripts)
 
 # Shortcut core: locks the canonical combo text format (parse/serialize),
 # validation rules and the conflict-checking registry used by the
@@ -1665,3 +1786,33 @@ endif()
 target_link_libraries(test_shortcut_core PRIVATE ${FLTK_LIBRARIES} kernel32)
 add_test(NAME shortcut_core COMMAND test_shortcut_core)
 set_tests_properties(shortcut_core PROPERTIES TIMEOUT 30)
+
+# ---------------------------------------------------------------------------
+# Default timeout for every test that has no explicit TIMEOUT above.
+# Without this, a hung test blocks the whole gate forever (ctest's built-in
+# default is 1500 s, far too long to notice a deadlock). The value is
+# deliberately generous so a slow disk or an aggressive antivirus cannot
+# cause a false red; the precise per-test TIMEOUTs set above win over it.
+# Keep this list in sync with add_test(NAME ...) - a missing name simply keeps
+# the old no-timeout behaviour, a stale name is a harmless no-op.
+# ---------------------------------------------------------------------------
+set(PECIA_ALL_TESTS
+    host_ops mcp_selftest mcp_stdio search_core encoding_core
+    encoding_core_no_gb18030 document preview_gate preview_mem block_layout
+    preview_selection litehtml_css_pool text_width_cache nest_depth md_export
+    vscroll_geom vscroll_reach export_e2e match_highlight paste_media config
+    i18n ai_api_client update_url draft_store param_parser docs lua_engine
+    undo_guard script_manager builtin_scripts ui_smoke rounded_corners
+    outline_collapse preview_mode ai_chat_log ai_log_concurrency image_attach
+    ui_tool_smoke mainwindow_smoke shortcut_core)
+set(PECIA_TESTS_WITH_TIMEOUT
+    preview_mem block_layout preview_selection litehtml_css_pool
+    text_width_cache nest_depth md_export export_e2e undo_guard ui_smoke
+    rounded_corners outline_collapse preview_mode ai_chat_log ai_log_concurrency
+    image_attach ui_tool_smoke mainwindow_smoke shortcut_core)
+foreach(t IN LISTS PECIA_ALL_TESTS)
+    if(NOT t IN_LIST PECIA_TESTS_WITH_TIMEOUT)
+        set_tests_properties(${t} PROPERTIES TIMEOUT 180)
+    endif()
+endforeach()
+

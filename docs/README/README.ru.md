@@ -5,8 +5,8 @@
 
 ---
 
-**⬇️ Скачать 1.3.0: [Gitee](https://gitee.com/qiuzongman/pecia/releases/download/1.3.0/Pecia_x64_1.3.0.zip)**
- ｜ **[GitHub](https://github.com/zongmanqiu/Pecia/releases/download/1.3.0/Pecia_x64_1.3.0.zip)**
+**⬇️ Скачать 1.3.1: [Gitee](https://gitee.com/qiuzongman/pecia/releases/download/1.3.1/Pecia_x64_1.3.1.zip)**
+ ｜ **[GitHub](https://github.com/zongmanqiu/Pecia/releases/download/1.3.1/Pecia_x64_1.3.1.zip)**
 
 > Репозиторий: [Gitee](https://gitee.com/qiuzongman/pecia) | [GitHub](https://github.com/zongmanqiu/Pecia)
 
@@ -46,7 +46,7 @@
 REM После скачивания исходного кода просто дважды щёлкните по этому скрипту.
 REM Он последовательно выполняет: 1 проверка цепочки инструментов → 2 загрузка 6 сторонних библиотек → 3 применение патчей →
 REM 4 cargo fetch + сборка двух Rust FFI → 5 сборка FLTK + CMake сборка Pecia →
-REM по умолчанию: 33 тестов без окон; PECIA_GUI_TESTS=1 запускает все 37 (GUI + реальный MCP).
+REM по умолчанию: тесты без окон; PECIA_GUI_TESTS=1 запускает полный набор (GUI + реальный MCP).
 REM Время первой сборки зависит от сети и мощности ПК; повторные сборки используют кэш, инкрементальная сборка + тесты занимают ~1-2 минуты.
 build\full.bat
 ```
@@ -60,13 +60,14 @@ main/
 ├── CMakeLists.txt      Правила сборки (точка входа CMake)
 ├── main.cpp            Точка входа программы
 ├── README.md           Данная документация (описание проекта/загрузка/интерфейс/вход в сборку)
-├── docs/               Версии README на других языках (README.<lang>.md) + скриншоты интерфейса + intro.pptx
+├── docs/               Версии README на других языках (README.<lang>.md) + скриншоты интерфейса
 ├── 目录结构说明.md      Описание каталогов и модулей (обязательно к прочтению при работе над проектом)
 ├── 开发指南.md         Процесс разработки/релиза, обзор архитектуры и чек-лист перед коммитом
 ├── AGENTS.md           Инженерные соглашения (участники/правила ИИ)
 ├── HISTORY.md          История версий (при релизе добавлять новый раздел версии вверху; старое содержимое не изменять)
 ├── LICENSE             Дословный официальный текст AGPL-3.0 (UTF-8, без BOM; условия нельзя изменять)
 ├── THIRD-PARTY-NOTICES.md  Уведомления о сторонних библиотеках (название/версия/лицензия/число патчей)
+├── licenses/           Тексты лицензий третьих сторон (включая Rust-crates)
 ├── .gitignore          Правила игнорирования системы контроля версий
 ├── .gitattributes      Правила окончаний строк и текстовых атрибутов
 ├── core/               Чистая бизнес-логика (без UI)
@@ -93,12 +94,12 @@ main/
 | C++ | C++17 | — |
 | FLTK | 1.4.5 | https://github.com/fltk/fltk |
 | Lua | 5.5.1 | https://github.com/lua/lua |
-| PCRE2 | 10.47 | https://github.com/PCRE2Project/pcre2 |
-| md4c | 2026-09-11 (10fa4f44) | https://github.com/mity/md4c |
+| PCRE2 | 10.49 | https://github.com/PCRE2Project/pcre2 |
+| md4c | 2026-10-19 (f9e5eb23) | https://github.com/mity/md4c |
 | litehtml | 0.10 | https://github.com/litehtml/litehtml |
-| stb | 2026-08-02 (2c980bb5) | https://github.com/nothings/stb |
+| stb | 2026-12-11 (21866938) | https://github.com/nothings/stb |
 | mmdr (mermaid-rs-renderer) | 0.3.1 | crates.io (cargo) |
-| RaTeX (рендеринг формул, встроенный) | 0.1.14 | crates.io (cargo) |
+| RaTeX (рендеринг формул, встроенный) | 0.1.16 | crates.io (cargo) |
 | Rust | ≥ 1.85 | https://rustup.rs |
 | Сборка | CMake + NMake Makefiles + MSVC | — |
 

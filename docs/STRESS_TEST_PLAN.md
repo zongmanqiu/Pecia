@@ -1,7 +1,7 @@
 # Pecia 压力测试计划（STRESS_TEST_PLAN.md）
 
 > 目的：**发版前确认"不会被真实数据打穿"**。功能测试证明"点得通"，压力测试证明"量大也不塌"。
-> 本计划只管非功能面（性能、资源、稳定性、边界），功能正确性由 `ctest` 分层门禁负责（默认 33 项无窗口，完整 37 项）。
+> 本计划只管非功能面（性能、资源、稳定性、边界），功能正确性由 `ctest` 分层门禁负责（默认无窗口门禁，完整用例数见 `ctest -N`）。
 > 执行人按节顺序做完，把结果填进最后一节的记录表；**任何一项判据不满足，先定性归因再决定是否阻塞发版**。
 
 ---
@@ -13,11 +13,11 @@
 | 被测程序 | `build/Pecia.exe`（构建产物目录，不是 `main/`） |
 | 系统 | Windows 10/11 x64，**记录显示器分辨率与缩放比例**（100%/150% 结果不同） |
 | 记录工具 | 任务管理器（内存/CPU/句柄/GDI 对象）、`PECIA_PROFILE=1` 性能日志 |
-| 性能日志位置 | 预览打点写在 **exe 同级的 `preview_profile.log`**（每次渲染覆盖）；`%TEMP%\pecia_pp_profile.log` 记 parse 阶段 |
+| 性能日志位置 | 预览打点写在 **exe 同级的 `preview_profile.log`**（以追加方式打开，不会每次渲染清空；每轮测试前如需干净数据请手动删除/改名）；`%TEMP%\pecia_pp_profile.log` 记 parse 阶段 |
 | 样本 | `example/ex2.LargeFile/`（大纯文本）、`example/ex3.LargeMarkdown/`（大 Markdown）、自己的真实文档各 1 篇 |
 | 判定纪律 | **同一台机器、同一版本、同一缩放比**下比较；跨机器数字只作参考，不作结论 |
 
-启动性能日志的方式：设环境变量 `PECIA_PROFILE=1` 再启动 exe，或在已开启的会话里从菜单打开预览均可（每次渲染会追加/覆盖打点）。
+启动性能日志的方式：设环境变量 `PECIA_PROFILE=1` 再启动 exe，或在已开启的会话里从菜单打开预览均可（打点追加到现有日志；跨轮次比较前先归档或清空旧文件）。
 
 ---
 
@@ -127,7 +127,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\gen_large_md.ps1 `
 | F2 | 目标目录无写权限 / 磁盘剩余 0 | 保存失败有提示；`settings.ini` 不被写成 0 字节 |
 | F3 | 打开 >260 字符路径的文件 | 能打开（或明确提示，不得静默失败） |
 | F4 | 断网状态下打开含远程图片的 md、点「检查更新」 | 超时后给出提示，不卡住 UI、不崩溃 |
-| F5 | 编辑中强杀进程，再启动 | 已有文件路径的文档能从自动保存恢复；未命名文档丢失（**已知缺口**，记录但不作为阻塞项） |
+| F5 | 编辑中强杀进程，再启动 | 已有文件路径的文档能从自动保存恢复；未命名脏文档由 DraftStore 草稿恢复流程处理（定期/防抖保存，启动时选择恢复或丢弃）。两者都要核对最新编辑内容；尚未写入草稿的最后若干秒仍可能丢失，不得承诺零丢失 |
 | F6 | 保存过程中断电/强杀（可模拟：写盘瞬间杀进程） | 重启后 `settings.ini` 可读、不损坏（原子写生效） |
 
 ### G. 脚本与工具窗
@@ -143,7 +143,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\gen_large_md.ps1 `
 | # | 步骤 | 判据 |
 |---|---|---|
 | H1 | 按 `docs/RELEASE_CHECKLIST.md` 第三节手动打包 | zip 内**不含** `test_*.exe`；`lang/ theme/ script/ docs/ licenses/` 齐全（`docs/` 内含两份使用说明与 `MCP接入.md`，帮助菜单要用） |
-| H2 | zip 名 `Pecia_x64_<版本>.zip` 与 tag 一致 | 与 `Updater.cpp` 拼出的地址完全匹配 |
+| H2 | zip 名 `Pecia_x64_<版本>.zip` 与 tag 一致 | `docs/update.json` 的 `url_gitee` / `url_github` 指向该 Release 资产；地址由 `build/gen_update_json.py` 按 `releases/download/<tag>/Pecia_x64_<tag>.zip` 生成，`Updater.cpp` 只读取清单，不再自行拼接文件名。同时核对版本、tag 与实际上传资产 |
 | H3 | 用上一个版本 exe 点「检查更新」 | 检测到新版本 → 下载 → 覆盖 → 重启后关于页版本号正确 |
 
 ---
@@ -224,7 +224,7 @@ $exe=Join-Path $repo 'build\Pecia.exe'
 $log=Join-Path $repo 'build\preview_profile.log'
 $dir=Join-Path $repo 'main\example\ex3.LargeMarkdown'
 foreach($n in @('100kb','1mb','5mb')){
-  if(Test-Path $log){Remove-Item $log -Force}
+  if(Test-Path $log){Remove-Item $log -Force}  # 日志为追加模式；每轮开始前清空
   $p=Start-Process $exe -ArgumentList (Join-Path $dir "$n.md") -PassThru
   Start-Sleep -Seconds 6; $p.Refresh()
   "$n peakWS=$([math]::Round($p.PeakWorkingSet64/1MB,0))MB cpu=$([math]::Round($p.TotalProcessorTime.TotalMilliseconds,0))ms"
@@ -241,7 +241,7 @@ foreach($n in @('100kb','1mb','5mb')){
 |---|---|---|
 | 100~165 KB md 走全量渲染，比更大文件更慢 | 已知，阈值判 HTML 字节数导致 | 否（记录，属产品决策） |
 | 分块模式总高度为估算值，滚动条先估后修正 | 已知，分块设计固有限制 | 否 |
-| 预览**只读**：正文链接点击、hover、复选框均无响应 | 2026-10-23 明确取舍 | 否 |
+| 预览**只读**：不提供正文编辑、复选框交互、复制按钮或跨块选区 | 2026-10-23 起的明确取舍；当前支持链接点击/悬停、双击允许类型的图片、拖选复制已渲染文字。这些现有能力不属于“无响应”，应按实际约定验证；预览到源文档定位仍未实现 | 否 |
 | `ui/ImeInPlace.cpp` 的 `release()` 两段循环冗余，`nativeSubclass::uninstall()` 实际不执行 | **已修**：`release()` 改为无条件 `nativeSubclass::uninstall`，IME 子类在释放时真正摘除 | 否 |
 | 未命名文档崩溃草稿 | **已实现**：编辑后定期保存，启动时恢复；删除失败会阻止关闭，避免静默丢稿 | 否 |
 | 更新包只有 HTTPS 校验，无签名/哈希；无回滚 | 已知缺口 | 否（但**发版时必须人工核对 zip 与 tag**，见 H2） |

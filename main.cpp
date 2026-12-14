@@ -29,10 +29,14 @@
 // Load `path` when FLTK's open-document mechanism fires (macOS open,
 // Windows DDE open, or Fl::add_handler-based drops).
 static void pecia_open_cb(const char *path) {
-    Fl_Window *win = Fl::first_window();
-    if (win) {
-        MainWindow *mw = static_cast<MainWindow *>(win);
-        mw->openFile(path);
+    // first_window() may be a modal dialog or a tool window sitting above the
+    // editor. Walk the window chain and open only in a real MainWindow; a
+    // blind static_cast would call openFile() on an unrelated window layout.
+    for (Fl_Window *w = Fl::first_window(); w; w = Fl::next_window(w)) {
+        if (MainWindow *mw = dynamic_cast<MainWindow *>(w)) {
+            mw->openFile(path);
+            return;
+        }
     }
 }
 

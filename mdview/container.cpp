@@ -3,6 +3,7 @@
 #include "core/I18n.h"        // localized render-failure messages
 #include "editor/Editor.h"   // FontUtils::findFontByName（CSS 字体名 → 已安装字体）
 #include "core/PathUtils.h"  // pathutil::exeDir()（便携：缓存写 exe 同级 temp/）
+#include "core/OpLog.h"      // rejected local-image boundary diagnostics
 #include "image_export.h"    // remote_image_file_name（远程图命名，与导出一致）
 
 #include <FL/Fl.H>
@@ -18,6 +19,8 @@
 #include <cstdlib>    // getenv：PECIA_PROFILE
 #include <atomic>
 #include <cstring>
+#include <filesystem>
+namespace fs = std::filesystem;
 #include <fstream>
 #include <limits>
 #include <mutex>
@@ -114,8 +117,7 @@ static inline bool rects_intersect(const litehtml::position& a, const litehtml::
 
 #ifdef _WIN32
 #include <shellapi.h>
-#include <urlmon.h>  // URLDownloadToFileW
-#pragma comment(lib, "urlmon.lib")
+
 // UTF-8 → UTF-16 转换
 static std::wstring widen(const std::string& s)
 {
@@ -247,6 +249,7 @@ void MyContainer::clear_images()
         m_remoteState.reset();
     }
     m_remoteNames->clear();
+    m_remoteDirReserved = false;
     // 清除图片缓存：GIF 帧指针与 m_gifs 的 gif->image 是同一指针，
     // 必须跳过（否则双删崩溃），由下方 m_gifs 循环统一删除。
     // 注意：此循环必须在 m_gifs 删除/clear 之前执行——若先清 m_gifs，
@@ -260,17 +263,10 @@ void MyContainer::clear_images()
     }
     m_images.clear();
 
-    // 清除 GIF 动画和定时器（在 m_images 循环之后执行）
-    for (auto& [k, gif] : m_gifs) {
-        if (gif) {
-            Fl::remove_timeout(gif_timer_cb, gif);
-            delete gif->image;
-            if (gif->pixels) stbi_image_free(gif->pixels);
-            if (gif->delays) stbi_image_free(gif->delays);
-            delete gif;
-        }
-    }
-    m_gifs.clear();
+    // 清除 GIF 动画和定时器（在 m_images 循环之后执行）。逐项释放，不能
+    // 只取消 map 中最终 key 对应的定时器：重复 URL 曾覆盖旧实例。
+    while (!m_gifs.empty()) dispose_gif(m_gifs.begin());
+    m_remoteInFlight.clear();
 
     // 清除缩放缓存（走 clear_scaled 保持 LRU 链与字节计数一致）
     clear_scaled();
@@ -561,7 +557,20 @@ MyContainer::~MyContainer()
 
 static bool is_remote_url(const std::string& url)
 {
-    return url.find("http://") == 0 || url.find("https://") == 0 || url.find("ftp://") == 0;
+    // URL scheme is ASCII case-insensitive. Only HTTP(S) has a working
+    // preview fetcher; recognizing FTP here would route it into WinHTTP's
+    // HTTP request path and then treat the failure as a transient image.
+    auto schemeIs = [&](const char* scheme) {
+        size_t i = 0;
+        for (; scheme[i]; ++i) {
+            if (i >= url.size() ||
+                std::tolower(static_cast<unsigned char>(url[i])) !=
+                    std::tolower(static_cast<unsigned char>(scheme[i])))
+                return false;
+        }
+        return true;
+    };
+    return schemeIs("http://") || schemeIs("https://");
 }
 
 static bool is_svg_path(const std::string& path)
@@ -614,7 +623,7 @@ struct MyContainer::RemoteDone {
     std::string cache_file; // 下载到的本地文件
 };
 
-// 远程下载失败（URLDownloadToFile 失败）→ 主线程显示占位
+// 远程下载失败（网络/状态码/超限）→ 主线程显示占位
 struct MyContainer::RemoteFail {
     std::weak_ptr<MyContainer> wc;
     std::shared_ptr<RemoteGenerationState> state;
@@ -630,6 +639,9 @@ void MyContainer::remote_download_fail_cb(void* data)
         const bool current = task->state->valid.load() &&
                              task->state == self->m_remoteState;
         if (task->state->pending > 0) --task->state->pending;
+        auto flight = self->m_remoteInFlight.find(task->url);
+        if (flight != self->m_remoteInFlight.end() && flight->second == task->state)
+            self->m_remoteInFlight.erase(flight);
         if (!current) {
             delete task;
             return;
@@ -652,6 +664,9 @@ void MyContainer::remote_download_done_cb(void* data)
         const bool current = task->state->valid.load() &&
                              task->state == self->m_remoteState;
         if (task->state->pending > 0) --task->state->pending;
+        auto flight = self->m_remoteInFlight.find(task->url);
+        if (flight != self->m_remoteInFlight.end() && flight->second == task->state)
+            self->m_remoteInFlight.erase(flight);
         if (!current) {
             delete task;
             return;
@@ -741,6 +756,24 @@ Fl_Image* MyContainer::load_bitmap_file(const std::string& file)
 // 同时注册到 m_gifs 以支持动画。本地文件路径与远程下载缓存文件都走这里。
 // file：磁盘上的 GIF 文件；key：缓存键（本地为路径，远程为 URL），须与
 // draw_image / get_image_size 中 resolve_image_path 的结果一致，动画才能被找到。
+void MyContainer::dispose_gif(const std::map<std::string, GifAnim*>::iterator& it)
+{
+    if (it == m_gifs.end()) return;
+    GifAnim* gif = it->second;
+    m_images.erase(it->first);
+    if (gif) {
+        // Cancel both the currently scheduled callback and any stale matching
+        // registration. The callback only re-registers after this returns on
+        // the UI thread, so remove_timeout is sufficient to make `gif` dead.
+        Fl::remove_timeout(gif_timer_cb, gif);
+        delete gif->image;
+        if (gif->pixels) stbi_image_free(gif->pixels);
+        if (gif->delays) stbi_image_free(gif->delays);
+        delete gif;
+    }
+    m_gifs.erase(it);
+}
+
 Fl_Image* MyContainer::load_gif_file(const std::string& file, const std::string& key)
 {
     FILE* f = _wfopen(widen(file).c_str(), L"rb");
@@ -771,6 +804,11 @@ Fl_Image* MyContainer::load_gif_file(const std::string& file, const std::string&
         gif->container = this;
         // 第一帧作为初始 Fl_RGB_Image（像素数据已包含在 pixels 中）
         gif->image = new Fl_RGB_Image(pixels, w, h, ch);
+        // The same key can be loaded again after a forced refresh or a late
+        // download. Dispose the previous instance before replacing it; merely
+        // assigning m_gifs[key] orphaned its timer and pixel buffers.
+        auto old = m_gifs.find(key);
+        if (old != m_gifs.end()) dispose_gif(old);
         m_gifs[key] = gif;
         return gif->image;     // 第一帧
     }
@@ -812,29 +850,135 @@ std::string MyContainer::resolve_image_path(const std::string& url, const std::s
     // 远程 URL 直接返回（浏览器语义：URL 保持编码形态，下载后按原名落盘）
     if (is_remote_url(url)) return url;
 
-    // 本地路径：先做 URL 百分号解码（md4c-html 对 src 里的中文/空格等
-    // 非 ASCII 字节输出 %XX，磁盘文件名是解码后的原文，见上方 url_decode）。
+    auto deny = [&](const char* reason) -> std::string {
+        // Never log the full document or URL; one line per source/reason is
+        // enough to diagnose a rejected image without copying file contents.
+        std::string key = std::string(reason) + ":" + url;
+        if (!m_loggedImageDenials[key]) {
+            m_loggedImageDenials[key] = true;
+            opLog("preview image denied: %s (source length %zu)", reason, url.size());
+        }
+        return {};
+    };
+
+    // This container has no data-URL decoder; never fall through and treat
+    // the entire payload as a local filename either.
     std::string u = url_decode(url);
+    for (unsigned char c : u)
+        if (c < 0x20 || c == 0x7f) return deny("control character in path");
+    if (u.compare(0, 5, "data:") == 0) return deny("data URL not supported");
 
-    // 绝对路径直接返回
-    if (!u.empty() && u[0] == '/') return u;
-    if (u.size() > 2 && u[1] == ':') return u; // e.g. C:\...
+    // Trusted resources generated by Pecia itself (formulas/mermaid) live in
+    // the preview build directory and use absolute paths in generated HTML.
+    // Authorizing the whole build dir would also authorize downloaded remote
+    // assets under an attacker-chosen name, so only these two subdirectories
+    // are exempted from the document-folder rule.
+    auto inGeneratedDir = [&](const std::string& path, const std::string& leaf) {
+        if (m_asset_dir.empty() || path.empty()) return false;
+        std::error_code ec;
+        fs::path root = fs::weakly_canonical(pathutil::fromUtf8(m_asset_dir), ec);
+        if (ec) return false;
+        fs::path generated = fs::weakly_canonical(root / leaf, ec);
+        if (ec) return false;
+        fs::path candidate = fs::weakly_canonical(pathutil::fromUtf8(path), ec);
+        if (ec) return false;
+        auto within = [](const fs::path& child, const fs::path& parent) {
+            auto ci = child.begin(), pi = parent.begin();
+            for (; pi != parent.end(); ++pi, ++ci) {
+                if (ci == child.end()) return false;
+                std::string a = ci->u8string(), b = pi->u8string();
+                for (char& c : a) c = (char)tolower((unsigned char)c);
+                for (char& c : b) c = (char)tolower((unsigned char)c);
+                if (a != b) return false;
+            }
+            return ci != child.end();   // regular file below the directory
+        };
+        return within(candidate, generated);
+    };
+    if (inGeneratedDir(u, "formulas") || inGeneratedDir(u, "mermaid"))
+        return pathutil::fromUtf8(u).lexically_normal().u8string();
 
-    // 相对路径：base_url + url
-    if (!base_url.empty()) {
-        // base_url 可能是目录（以 / 结尾）或文件
-        std::string base = base_url;
-        if (base.back() != '/' && base.back() != '\\')
-            base = base.substr(0, base.find_last_of("/\\") + 1);
-        return base + u;
+    // No document directory (unsaved scratch document): do not fall back to
+    // the process CWD or an absolute path from untrusted Markdown.
+    if (base_url.empty()) return deny("no document directory");
+
+    std::string base = base_url;
+    {
+        std::error_code baseEc;
+        const fs::path basePath = pathutil::fromUtf8(base);
+        if (std::filesystem::is_regular_file(basePath, baseEc)) {
+            // Tolerate the same file-or-directory dual form accepted by
+            // md_to_html: callers may pass tab->doc->filePath() directly.
+            base = basePath.parent_path().u8string();
+            if (base.empty()) return deny("invalid document base");
+            base += '\\';
+        } else if (!std::filesystem::is_directory(basePath, baseEc)) {
+            return deny("document directory unavailable");
+        }
     }
-    return u;
+    if (base.back() != '/' && base.back() != '\\') {
+        const size_t slash = base.find_last_of("/\\");
+        if (slash == std::string::npos) return deny("invalid document base");
+        base.resize(slash + 1);
+    }
+    if (base.compare(0, 2, "\\\\") == 0 || base.compare(0, 2, "//") == 0)
+        return deny("UNC document base");
+
+    // Reject UNC/device/rooted and drive-qualified input before joining. The
+    // product decision is intentionally deny-only: opting into every absolute
+    // local image would need explicit per-document authorization UI/policy.
+    if (u.empty()) return deny("empty path");
+    if (u.compare(0, 2, "\\\\") == 0 || u.compare(0, 2, "//") == 0)
+        return deny("UNC path");
+    if (u[0] == '/' || u[0] == '\\') return deny("absolute path");
+    if (u.size() >= 2 && u[1] == ':') return deny("drive-qualified path");
+    if (u.compare(0, 4, "\\\\?\\") == 0 || u.compare(0, 4, "\\\\.\\") == 0)
+        return deny("device path");
+
+    std::error_code ec;
+    fs::path docRoot = fs::weakly_canonical(pathutil::fromUtf8(base), ec);
+    if (ec) return deny("cannot canonicalize document directory");
+    fs::path candidate = fs::weakly_canonical(pathutil::fromUtf8(base + u), ec);
+    if (ec) return deny("cannot canonicalize image path");
+
+    // Path-component comparison also prevents prefix tricks such as
+    // "notes2\secret.png" escaping a document folder named "notes".
+    auto rootIt = docRoot.begin();
+    auto candIt = candidate.begin();
+    for (; rootIt != docRoot.end(); ++rootIt, ++candIt) {
+        if (candIt == candidate.end()) return deny("outside document directory");
+        std::string a = rootIt->u8string();
+        std::string b = candIt->u8string();
+        for (char& c : a) c = (char)tolower((unsigned char)c);
+        for (char& c : b) c = (char)tolower((unsigned char)c);
+        if (a != b) return deny("outside document directory");
+    }
+    if (candIt == candidate.end()) {
+        // The path names the directory itself, not an image file.
+        return deny("not a file");
+    }
+
+    // Reject hidden components BELOW the document root, including .ssh and
+    // .env-style names. Do not reject an already dot-prefixed ancestor such
+    // as C:\Users\.notes\docs merely because the root itself is hidden.
+    auto rootEnd = docRoot.end();
+    auto itRoot = docRoot.begin();
+    auto itCand = candidate.begin();
+    for (; itRoot != rootEnd; ++itRoot, ++itCand) {}
+    for (; itCand != candidate.end(); ++itCand) {
+        const std::string part = itCand->u8string();
+        if (!part.empty() && part[0] == '.') return deny("hidden path component");
+    }
+    const DWORD attrs = GetFileAttributesW(candidate.wstring().c_str());
+    if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_HIDDEN))
+        return deny("hidden file");
+    return candidate.u8string();
 }
 
 std::string MyContainer::image_open_target(const std::string& src)
 {
     // 白名单先行：文档里的 ![](x.exe) 连路径解析都不做，直接当"没有可打开的图片"。
-    if (src.empty() || !is_openable_image_name(src)) return std::string();
+    if (src.empty() || !is_external_openable_image_name(src)) return std::string();
 
     std::string full = resolve_image_path(src, m_base_url);
     if (!is_remote_url(full))
@@ -881,7 +1025,7 @@ Fl_Image* MyContainer::load_image_file(const std::string& path)
     if (is_remote_url(path))
     {
         // 远程图片：异步下载（后台线程），下载完成回主线程加载并重绘。
-        // 同步 URLDownloadToFileW 会阻塞 UI（慢网下可卡死十几秒）。
+        // 同步 WinHTTP 只在后台线程执行（慢网不会阻塞 UI），并有超时与大小上限。
         //
         // 下载目标仍然是【预览产物目录本身】（temp/<文档名>-<PID>/），文件名
         // 用 URL 原始名字与真实扩展名。这个目录同时是浏览器/导出的资源目录，
@@ -900,6 +1044,10 @@ Fl_Image* MyContainer::load_image_file(const std::string& path)
                (cache_dir.back() == '\\' || cache_dir.back() == '/'))
             cache_dir.pop_back();
 
+        if (!m_remoteDirReserved) {
+            m_remoteNames->reserveDirectory(cache_dir);
+            m_remoteDirReserved = true;
+        }
         const std::string local_name = m_remoteNames->assign(path);
         if (!cache_dir.empty() && !local_name.empty()) {
             CreateDirectoryW(widen(cache_dir).c_str(), NULL);
@@ -925,8 +1073,19 @@ Fl_Image* MyContainer::load_image_file(const std::string& path)
                 // 时才发布到共享缓存/资产目录，过期结果只清理临时文件。
                 if (!m_remoteState) m_remoteState = std::make_shared<RemoteGenerationState>();
                 auto state = m_remoteState;
+                // Multiple IMG elements referencing one URL can call this
+                // before the first response arrives. Share that one request;
+                // a repeated download could overwrite the same asset and load
+                // competing GIF instances under the same key.
+                if (m_remoteInFlight.find(path) != m_remoteInFlight.end()) {
+                    img = unsupportedImage();
+                    m_images[path] = img;
+                    return img;
+                }
+                m_remoteInFlight[path] = state;
                 ++state->pending;
                 auto wp = shared_from_this();
+                try {
                 std::thread([wp, state, path, cache_file]() {
                     std::string staging = remote_image_cache_file(path);
                     if (!staging.empty()) ensure_remote_image_cache_dir();
@@ -935,9 +1094,10 @@ Fl_Image* MyContainer::load_image_file(const std::string& path)
                                "-" + std::to_string(GetCurrentThreadId()) + ".tmp";
                     DeleteFileW(widen(staging).c_str());
 
-                    HRESULT hr = URLDownloadToFileW(nullptr, widen(path).c_str(),
-                                                    widen(staging).c_str(), 0, nullptr);
-                    if (SUCCEEDED(hr)) {
+                    // Use the same bounded WinHTTP fetch as export: it caps
+                    // bytes while streaming and removes truncated staging.
+                    const bool fetched = default_remote_fetch()(path, staging);
+                    if (fetched) {
                         bool publish = false;
                         {
                             std::lock_guard<std::mutex> lock(remotePublishMutex());
@@ -960,6 +1120,15 @@ Fl_Image* MyContainer::load_image_file(const std::string& path)
                         Fl::awake(remote_download_fail_cb, task);
                     }
                 }).detach();
+                } catch (...) {
+                    if (state->pending > 0) --state->pending;
+                    auto flight = m_remoteInFlight.find(path);
+                    if (flight != m_remoteInFlight.end() && flight->second == state)
+                        m_remoteInFlight.erase(flight);
+                    img = unsupportedImage();
+                    m_images[path] = img;
+                    return img;
+                }
             }
         }
     }
@@ -2101,7 +2270,7 @@ void ViewWidget::update_hover(int mx, int my)
                     if (href && *href) { anchor = el; break; }
                     if (!image) {
                         const char* src = el->get_attr("src");
-                        if (src && *src && is_openable_image_name(src)) image = el;
+                        if (src && *src && is_preview_image_name(src)) image = el;
                     }
                 }
             }

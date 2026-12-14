@@ -42,7 +42,7 @@ public:
 
     // Write the current control values back to Config. Returns true if
     // anything changed (so the caller can refresh open editors).
-    bool saveTo(Config &cfg) const;
+    bool saveTo(Config &cfg);
 
     // Run the dialog modally. Returns true if the user clicked OK,
     // false if they cancelled.
@@ -93,6 +93,9 @@ private:
     Fl_Input        *m_aiEndpoint = nullptr;
     Fl_Input        *m_aiModel = nullptr;
     Fl_Input        *m_aiKey = nullptr;
+    Fl_Button       *m_aiKeyShow = nullptr;
+    std::string      m_aiHttpAcceptedEndpoint;
+    bool             m_shellNewAccepted = false;
     Fl_Int_Input    *m_aiContext = nullptr;   // context turns (int, clamped)
     // m040 S3: vertical page switcher. The controls are built ONCE and live
     // in their page group; switching a page only shows/hides, so loadFrom /
@@ -118,6 +121,9 @@ private:
     static void cbOk(Fl_Widget *w, void *data);
     static void cbCancel(Fl_Widget *w, void *data);
     static void cbChooseExts(Fl_Widget *w, void *data);
+    static void cbToggleAiKeyVisible(Fl_Widget *w, void *data);
+    bool confirmAiHttpIfNeeded();
+    bool confirmShellNewIfNeeded();
 
     // Show one page and hide the rest (also syncs the switcher's active cell).
     void showPage(int i);

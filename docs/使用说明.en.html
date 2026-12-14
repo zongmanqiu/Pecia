@@ -127,8 +127,9 @@
   <ul>
     <li>Multi-tab, draggable editor/preview layout; ratios and window state persist.</li>
     <li>Line numbers, current-line highlight, long-line ruler, smart CJK-Latin word wrap (never breaks inside a word).</li>
-    <li>Find/replace (regex), go-to-line, undo grouped per operation - one script run = one undo step.</li>
-    <li>Encoding auto-detection (UTF-8/GBK and more) with round-trip saving; Save As can switch encoding and line endings.</li>
+    <li>Find/replace is literal text (optional case matching, whole words and wrap-around), not regex; use Lua <code>rex.*</code> or the regex-replace script for regular expressions. Go-to-line and undo are grouped per operation - one script run = one undo step.</li>
+    <li>View &gt; Statistics counts Unicode code points and shows both the selection and the whole document when text is selected.</li>
+    <li>Encoding auto-detection (UTF-8/GBK and more) with round-trip saving; Save As can switch encoding but does not convert line endings (the document's current EOL is preserved).</li>
   </ul>
   <h3>Preview</h3>
   <ul>
@@ -139,7 +140,7 @@
   <h3>Automation</h3>
   <ul>
     <li>Bottom script bar: every <code>.lua</code> in the install folder <span class="path">script\</span> appears grouped (subfolder = submenu).</li>
-    <li>View &gt; AI Chat: its own column in the main window, alongside the Markdown preview - both can be open at once with a draggable divider; selected text goes to it via the right-click "Send to AI"; the panel has just <code>Clear</code> and <code>Send</code>.</li>
+    <li>View &gt; AI Chat: its own column in the main window, alongside the Markdown preview - both can be open at once with a draggable divider; the right-click "Quote to AI" puts selected text into its input box (no auto-send, selection kept) so you can type an instruction first; the panel has just <code>Clear</code> and <code>Send</code>.</li>
     <li>MCP stdio endpoint: external AI clients read/write the current document, run Lua and query the outline (see the &#9733; section below).</li>
   </ul>
 </section>
@@ -148,10 +149,10 @@
   <h2>Quick start</h2>
   <ol>
     <li>Start <span class="path">Pecia.exe</span>, drag a <code>.md</code> file into the window (or <kbd>Ctrl+O</kbd>).</li>
-    <li><kbd>Ctrl+Shift+P</kbd> opens the preview; drag the divider to rebalance.</li>
+    <li><kbd>Ctrl+P</kbd> toggles the preview; <kbd>Ctrl+Alt+P</kbd> toggles Preview Only. Drag the divider to rebalance.</li>
     <li><kbd>Ctrl+S</kbd> saves. Edited unnamed documents also save lightweight crash drafts; after an abnormal exit, the next launch lets you restore or discard them. Save As or choosing "Don't Save" removes the draft, but undo history is not restored. Want a scratch pad at boot? Enable "Fixed startup document" in Settings - Pecia then opens <span class="path">Test.txt</span> on launch.</li>
     <li>Side panel: a file tree on the left, outline on the right; width is draggable and the panel can hide entirely.</li>
-    <li>Not your colors? Settings &gt; Theme (5 built-in palettes, custom theme .ini files also supported).</li>
+    <li>Not your colors? View &gt; Theme Colors (5 built-in palettes, custom theme .ini files also supported).</li>
     <li>Settings &gt; Options has four pages: <strong>Editing</strong> (tabs/long-line ruler/search engine/auto-indent/URL detection/paste media - with it on, Ctrl+V turns clipboard images/files into Markdown links; save the document first, and a clipboard that carries text still pastes as text), <strong>Exit &amp; Save</strong> (autosave/temp cleanup/whitespace trimming/tab expansion), <strong>Interface &amp; System</strong> (multi-tab/fixed startup document/open .md behavior/new-text documents/associations), <strong>AI</strong> (API URL, model, API key, context turns - the built-in chat uses exactly this; turns are how much conversation history rides along with each message, default 25, oldest dropped beyond that; the endpoint and model ship pre-filled, and if you clear them the chat says so plainly instead of reporting a network failure). The vertical page rail hugs the left edge, full height, tinted like the menu bar.</li>
   </ol>
 </section>
@@ -187,15 +188,19 @@ return out                                  -- the return value replaces the sel
 
 <section id="docs">
   <h2>Where the docs live</h2>
-  <p>All in the install folder, plain text, readable in any editor; this page is one of them (<span class="path">docs\使用说明.en.html</span>):</p>
+  <p>User documentation shipped with a binary package lives in the install folder; this page is
+  <span class="path">docs\使用说明.en.html</span>. Release packages copy only the runtime docs below,
+  so source-repository development files may not be present:</p>
   <table>
-    <tr><th>File</th><th>Read it for</th></tr>
-    <tr><td><code>docs/MCP接入.md</code></td><td>Connecting Pecia to an AI client: config examples, tool list, behavior boundaries, troubleshooting</td></tr>
-    <tr><td><code>script/lua_api.txt</code></td><td>The complete Lua scripting API (editor / win / rex / pecia + examples)</td></tr>
-    <tr><td><code>docs/history/*.md</code> &middot; <code>HISTORY.md</code></td><td>Release history (Chinese source at the root, translations under docs/history)</td></tr>
-    <tr><td><code>README.*.md</code> &middot; <code>docs/README/</code></td><td>Project overview in 16 languages, with UI screenshots</td></tr>
+    <tr><th>File</th><th>Location and purpose</th></tr>
+    <tr><td><code>docs/使用说明.zh-CN.html</code> / <code>docs/使用说明.en.html</code></td><td><strong>Shipped</strong>: Chinese and English offline handbooks; the Help menu opens the matching language</td></tr>
+    <tr><td><code>docs/MCP接入.md</code></td><td><strong>Shipped</strong>: connecting an AI client, with config examples, tool list, boundaries and troubleshooting</td></tr>
+    <tr><td><code>script/lua_api.txt</code></td><td><strong>Shipped</strong>: complete Lua API (editor / win / rex / pecia + examples)</td></tr>
+    <tr><td><code>HISTORY.md</code> &middot; <code>docs/history/*.md</code></td><td><strong>Source repository / development only</strong>: release history (Chinese source at the root, translations under docs/history); may be absent from a binary install</td></tr>
+    <tr><td><code>README.md</code> &middot; <code>docs/README/README.*.md</code></td><td><strong>Source repository / development only</strong>: project overview in 16 languages and UI screenshots; not required in the release zip</td></tr>
+    <tr><td><code>docs/RELEASE_CHECKLIST.md</code> &middot; <code>开发指南.md</code> &middot; <code>目录结构说明.md</code></td><td><strong>Source repository / development only</strong>: build, release and module-maintenance documentation</td></tr>
   </table>
-  <p>Source and feedback: <a href="https://gitee.com/qiuzongman/pecia">Gitee</a> &middot;
+  <p>Read these additional files in the source repository. Source and feedback: <a href="https://gitee.com/qiuzongman/pecia">Gitee</a> &middot;
   <a href="https://github.com/zongmanqiu/Pecia">GitHub</a> (GitHub is an automatic mirror; both stay in sync).</p>
 </section>
 
@@ -208,7 +213,7 @@ return out                                  -- the return value replaces the sel
     <strong>Text to copy and send to the AI</strong>
     <button id="copyAiPrompt" type="button">Copy this</button>
   </div>
-  <pre id="aiPrompt">I have a Pecia editor installed at <span class="ph">&lt;folder containing Pecia.exe&gt;</span>. It is a lightweight Markdown editor for Windows and exposes MCP tools that let you read and write the current document, run built-in Lua scripts, query the outline and more.
+  <pre id="aiPrompt">I have a Pecia editor installed at <span class="ph">&lt;folder containing Pecia.exe&gt;</span>. It is a lightweight Markdown editor for Windows and exposes MCP tools that let you read and write the current document, run built-in Lua scripts and query the outline.
 
 First open the install folder and read these documents carefully; follow their rules exactly:
 - docs\使用说明.en.html (overall features)
@@ -219,7 +224,7 @@ Once connected, tell me which tools you can see and what you plan to do, and wai
 
 The task I want done: <span class="ph">&lt;describe in plain words, as concretely as you can - e.g. "renumber the citation list in the current document and check for orphaned references"&gt;</span>.
 
-Also follow these rules: prefer doc.apply_edit for edits (it refuses non-unique anchors - do not work around it); write complex transforms as Lua scripts and run lua.validate first (compile-only; it returns the line number and Lua's own error), then lua.run on the snapshot; run installed scripts with script.run plus params instead of relying on dialogs; after each step verify with doc.get_text before continuing; when a script needs input, pass parameters in script.run's params (modal dialogs stall the single-request MCP endpoint); if the document is read-only or preview-locked you will get perm_denied - that means protection, not failure; do not retry, ask me. A failed tool call is guaranteed to have changed nothing - fix the arguments and call again.</pre>
+Also follow these rules: prefer doc.apply_edit for edits (it refuses non-unique anchors - do not work around it); write complex transforms as Lua scripts and run lua.validate first (compile-only; it returns the line number and Lua's own error), then lua.run on the snapshot; run installed scripts with script.run plus params instead of relying on dialogs; after each step verify with doc.get_text before continuing; when a script needs input, pass parameters in script.run's params (modal dialogs stall the single-request MCP endpoint); if the document is read-only or preview-locked you will get perm_denied - that means protection, not failure; do not retry, ask me. An ordinary tool result marked isError means the operation did not complete. A JSON-RPC -32603 (for example a host UI-thread timeout) is different: it does not guarantee that nothing changed, and the request may take effect later. After -32603 or a connection timeout, call doc.get_text to inspect the current document before deciding whether to retry, so you do not apply an edit twice. For a clear argument or permission error, fix it and call again.</pre>
   <div class="note"><strong>The red &lt;...&gt; placeholders are yours to fill in</strong>: the install folder is filled once and reused; the task is whatever you actually want done. Send the rest verbatim. If the AI asks questions first, that is normal - it is confirming the scope.</div>
   <h3>Why the prompt is shaped this way</h3>
   <ul>
@@ -244,9 +249,9 @@ Also follow these rules: prefer doc.apply_edit for edits (it refuses non-unique 
     <li><strong>Drafts land as files</strong>: Lua has no console window anymore (m037) - a draft is just text: <code>console.set</code> writes it, <code>console.get</code> reads it back; <code>console.show</code> opens it as an ordinary editor tab, and <code>script.save</code> turns it into a script that appears in the bottom bar.</li>
     <li>The tool list, <code>lua_api.txt</code> and <code>pecia.ops()</code> all come from one source - what the AI sees is exactly what runs.</li>
   </ul>
-  <div class="note">Failed tool results guarantee "nothing changed" (isError) - fix the arguments and retry; when the client disconnects, the Pecia window keeps working as usual.</div>
+  <div class="note">An ordinary tool result marked <code>isError</code> means the operation did not complete; fix the arguments and retry. <strong>JSON-RPC <code>-32603</code> timeouts are the exception</strong>: the request may take effect later, so call <code>doc.get_text</code> before retrying. When the client disconnects, the Pecia window keeps working as usual.</div>
   <p>No MCP? Use the <strong>built-in View &gt; AI Chat</strong> panel (its own column, open alongside the preview): select text and use the right-click
-  <strong>Send to AI</strong>; the panel has just <strong>Clear</strong> and <strong>Send</strong>;
+  <strong>Quote to AI</strong> - it fills the input box without sending and keeps the selection, so you can add an instruction like "translate/polish" before pressing Send; the panel has just <strong>Clear</strong> and <strong>Send</strong>;
   API URL / model / key live in <strong>Settings &gt; Options</strong>. To move a reply into the document, select and copy it - automatic write-back is the MCP side's job.</p>
 </section>
 
@@ -259,9 +264,17 @@ Also follow these rules: prefer doc.apply_edit for edits (it refuses non-unique 
   <h3>Remote images missing?</h3>
   <p>The preview fetches and caches them; offline you get placeholders. Exporting HTML localizes images into the output folder.</p>
   <h3>Where are settings stored? How do I move machines?</h3>
-  <p>Everything lives in <span class="path">settings.ini</span> beside the exe (recent files, column ratios, shortcuts) - copy that one file and you have migrated.</p>
+  <p>Settings live in <span class="path">settings.ini</span> beside the exe; recent files are in
+     <span class="path">recent file.ini</span>. Copying only <code>settings.ini</code> is not a complete migration:
+     also copy <code>ai_chat.txt</code> (AI conversations), <code>script.last.txt</code> (Lua draft) and
+     <code>temp\pecia-drafts\</code> (crash drafts of unsaved documents) as needed. Quit all Pecia instances first.</p>
   <h3>Do multiple Pecia instances fight over settings?</h3>
-  <p>No. Settings are shared across instances and sync live; the AI chat is a column of the main window - there are no per-instance subprocesses. The Lua console has no window at all anymore (m037): scripts run from the bottom bar, the draft is a text file <span class="path">script.last.txt</span>, and results appear on the status bar.</p>
+  <p>Settings writes use a cross-process transaction lock plus a read-latest/merge-changes/atomic-replace sequence,
+     so an old snapshot cannot overwrite keys another instance just wrote; recent-file changes have their own
+     cross-process merge. This <strong>does not make multi-instance use unrestricted</strong>: do not edit the same
+     file in several instances or drive the same AI conversation from multiple windows; use one instance for
+     important edits. The AI chat is a column of the main window, not a separate process. Lua scripts run from
+     the bottom bar, the draft is stored in <span class="path">script.last.txt</span>, and results appear on the status bar.</p>
   <h3>Does it work offline?</h3>
   <p>Yes. Editing, preview, scripts and MCP are all offline; only update checks and remote images touch the network.</p>
 </section>

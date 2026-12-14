@@ -17,6 +17,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <string>
 
 #if defined(_WIN32)
@@ -28,9 +29,18 @@ namespace fs = std::filesystem;
 static fs::path g_scratch;
 
 static void makeScratch() {
-    g_scratch = fs::temp_directory_path() / "pecia_doc_test";
-    fs::remove_all(g_scratch);
-    fs::create_directories(g_scratch);
+    // PID-qualified so concurrent CTest/build trees cannot delete each
+    // other's fixtures. No remove_all of a shared predictable directory.
+    unsigned long pid = 0;
+#if defined(_WIN32)
+    pid = GetCurrentProcessId();
+#endif
+    g_scratch = fs::temp_directory_path() /
+        ("pecia_doc_test_" + std::to_string(pid));
+    std::error_code ec;
+    fs::remove_all(g_scratch, ec);
+    fs::create_directories(g_scratch, ec);
+    CHECK(!ec);
 }
 
 static fs::path writeFile(const char *name, const void *bytes, size_t len) {
@@ -204,6 +214,216 @@ static void test_gb18030_roundtrip_file() {
 // ---------------------------------------------------------------------------
 // Error paths
 // ---------------------------------------------------------------------------
+
+static void test_nul_file_rejected_without_touching_source() {
+    const std::string bytes = std::string("before\0AFTER_NUL_MUST_SURVIVE", 29);
+    fs::path p = writeFile("nul.txt", bytes.data(), bytes.size());
+    Document doc;
+    CHECK(!doc.loadFile(p.string().c_str()));
+    CHECK(doc.buffer()->length() == 0);
+    CHECK(readAll(p) == bytes);
+
+    // Explicit-length buffer text containing NUL must also be unsaveable.
+    Document synthetic;
+    synthetic.buffer()->insert(0, "a\0b", 3);
+    const fs::path out = g_scratch / "nul_save.txt";
+    CHECK(!synthetic.saveFile(out.string().c_str()));
+    CHECK(!fs::exists(out));
+
+#if defined(_WIN32)
+    // UTF-16 ASCII always contains zero high bytes; it must not be rejected
+    // as binary merely by the byte-oriented NUL probe.
+    const std::wstring utf16 = L"AB";
+    std::string le;
+    le.push_back('\xFF'); le.push_back('\xFE');
+    for (wchar_t ch : utf16) {
+        le.push_back(static_cast<char>(ch & 0xFF));
+        le.push_back(static_cast<char>((ch >> 8) & 0xFF));
+    }
+    const fs::path wide = writeFile("utf16_ok.txt", le.data(), le.size());
+    Document wideDoc;
+    CHECK(wideDoc.loadFile(wide.string().c_str()));
+    char *wideText = wideDoc.buffer()->text();
+    CHECK(wideText != nullptr && std::strcmp(wideText, "AB") == 0);
+    free(wideText);
+
+    // A decoded U+0000 must still be rejected before the buffer truncates it.
+    std::string withNul = le;
+    withNul.push_back('\0');
+    withNul.push_back('\0');
+    const fs::path badWide = writeFile("utf16_nul.txt", withNul.data(), withNul.size());
+    Document badDoc;
+    CHECK(!badDoc.loadFile(badWide.string().c_str()));
+    CHECK(readAll(badWide) == withNul);
+#endif
+}
+
+static void test_utf16_odd_tail_is_rejected() {
+#if defined(_WIN32)
+    const std::string bytes("\xFF\xFE\x41\x00\x42", 5);
+    const fs::path p = writeFile("utf16_odd_tail.txt", bytes.data(), bytes.size());
+    Document doc;
+    CHECK(!doc.loadFile(p.string().c_str()));
+    CHECK(doc.buffer()->length() == 0);
+    CHECK(readAll(p) == bytes);
+#endif
+}
+
+static void test_external_disk_change_blocks_stale_save() {
+    const char original[] = "original";
+    const fs::path p = writeFile("external_change.txt", original,
+                                 sizeof(original) - 1);
+    Document doc;
+    CHECK(doc.loadFile(p.string().c_str()));
+    doc.buffer()->insert(doc.buffer()->length(), "-unsaved");
+    CHECK(doc.isDirty());
+
+    {
+        std::ofstream out(p, std::ios::binary | std::ios::trunc);
+        out << "OTHER-PROCESS-NEWER";
+    }
+    CHECK(!doc.saveFile());
+    CHECK(readAll(p) == "OTHER-PROCESS-NEWER");
+    CHECK(doc.isDirty());
+
+    // A failed reload of a subsequently corrupted file must not rebaseline
+    // the old in-memory document. The stale-save guard still compares the
+    // failed file's bytes and refuses to overwrite them.
+    {
+        const std::string bad = std::string("bad\0NUL", 7);
+        FILE *bf = nullptr;
+        fopen_s(&bf, p.string().c_str(), "wb");
+        CHECK(bf != nullptr);
+        if (bf) { fwrite(bad.data(), 1, bad.size(), bf); fclose(bf); }
+    }
+    CHECK(!doc.loadFile(p.string().c_str()));
+    CHECK(!doc.saveFile());
+    CHECK(readAll(p).size() == 7);
+
+    // Restore the newer disk content explicitly, then prove a successful
+    // reload establishes a fresh save baseline.
+    {
+        std::ofstream restore(p, std::ios::binary | std::ios::trunc);
+        restore << "OTHER-PROCESS-NEWER";
+    }
+    CHECK(doc.loadFile(p.string().c_str()));
+    CHECK(!doc.isDirty());
+    doc.buffer()->insert(doc.buffer()->length(), "-reloaded-edit");
+    CHECK(doc.saveFile());
+    CHECK(readAll(p) == "OTHER-PROCESS-NEWER-reloaded-edit");
+}
+
+static void test_path_alias_and_missing_tracked_file_fail_closed() {
+#if defined(_WIN32)
+    const std::string original = "alias-original";
+    const fs::path p = writeFile("alias_path.txt", original.data(), original.size());
+    Document doc;
+    CHECK(doc.loadFile(p.string().c_str()));
+    doc.buffer()->append("-edit");
+
+    auto replaceDisk = [&](const std::string& bytes) {
+        std::ofstream out(p, std::ios::binary | std::ios::trunc);
+        out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    };
+    replaceDisk("ALIAS-EXTERNAL");
+
+    // A relative spelling of the already-open file is still the same tracked
+    // file and must not bypass the external-content guard.
+    const fs::path oldCwd = fs::current_path();
+    std::error_code ec;
+    fs::current_path(g_scratch, ec);
+    CHECK(!ec);
+    CHECK(!doc.saveFile("alias_path.txt"));
+    fs::current_path(oldCwd, ec);
+    CHECK(!ec);
+    CHECK(readAll(p) == "ALIAS-EXTERNAL");
+
+    // Upper-case the ASCII components while leaving non-ASCII path characters
+    // untouched. File ID / path comparison must treat this as the same file.
+    std::wstring upper = p.wstring();
+    for (wchar_t& ch : upper)
+        if (ch >= L'a' && ch <= L'z') ch = static_cast<wchar_t>(ch - L'a' + L'A');
+    const fs::path alias(upper);
+    CHECK(!doc.saveFile(alias.string().c_str()));
+    CHECK(readAll(p) == "ALIAS-EXTERNAL");
+    CHECK(doc.isDirty());
+
+    // Once the disk version matches again, saving through the alias succeeds
+    // and the freshly computed write baseline protects the following save.
+    replaceDisk(original);
+    CHECK(doc.saveFile(alias.string().c_str()));
+    CHECK(readAll(p) == "alias-original-edit");
+    replaceDisk("ALIAS-AFTER-SAVE");
+    doc.buffer()->append("-second");
+    CHECK(!doc.saveFile());
+    CHECK(readAll(p) == "ALIAS-AFTER-SAVE");
+
+    // A delete+replace may give the same name a new File ID. It is still the
+    // tracked directory entry and its changed content must block the save.
+    const std::string replaced = "REPLACED-FILE-ID";
+    fs::remove(p, ec);
+    CHECK(!ec);
+    {
+        std::ofstream out(p, std::ios::binary | std::ios::trunc);
+        out.write(replaced.data(), static_cast<std::streamsize>(replaced.size()));
+    }
+    CHECK(!doc.saveFile());
+    CHECK(readAll(p) == replaced);
+
+    // A missing/unreadable tracked file is not "unchanged" and must not be
+    // recreated by a stale buffer save.
+    fs::remove(p, ec);
+    CHECK(!ec);
+    CHECK(!doc.saveFile());
+    CHECK(!fs::exists(p));
+#endif
+}
+
+static void test_equal_length_replace_after_nul_marks_dirty_and_revision() {
+    Document doc;
+    const std::string before = std::string("a\0BEFORE", 8);
+    const std::string after  = std::string("a\0AFTER!", 8);
+    doc.buffer()->insert(0, before.data(), static_cast<int>(before.size()));
+    doc.markClean();
+    const unsigned long long rev = doc.contentRev();
+
+    doc.buffer()->replace(0, static_cast<int>(before.size()),
+                          after.data(), static_cast<int>(after.size()));
+    CHECK(doc.isDirty());
+    CHECK(doc.contentRev() == rev + 1);
+
+    // Replacing with identical bytes must remain a no-op for revision and
+    // dirty state (the latter was explicitly clean before the replace).
+    doc.markClean();
+    const unsigned long long unchangedRev = doc.contentRev();
+    doc.buffer()->replace(0, static_cast<int>(after.size()),
+                          after.data(), static_cast<int>(after.size()));
+    CHECK(!doc.isDirty());
+    CHECK(doc.contentRev() == unchangedRev);
+}
+
+static void test_late_ansi_after_8k_prefix() {
+#if defined(_WIN32)
+    const std::string chinese = codepageBytes((int)GetACP(), L"\u4E2D\u6587");
+    if (chinese.empty() || isValidUtf8((const unsigned char *)chinese.data(),
+                                       (int)chinese.size())) return;
+    std::string bytes(9000, 'a');
+    bytes += "\r\n";
+    bytes += chinese;
+    fs::path p = writeFile("late_ansi.txt", bytes.data(), bytes.size());
+    Document doc;
+    CHECK(doc.loadFile(p.string().c_str()));
+    CHECK(doc.encoding() == Encoding::ANSI ||
+          doc.encoding() == Encoding::GB18030);
+    char *text = doc.buffer()->text();
+    CHECK(text != nullptr);
+    if (text) {
+        const std::string expected = "\xE4\xB8\xAD\xE6\x96\x87";
+        CHECK(std::string(text).find(expected) != std::string::npos);
+        free(text);
+    }
+#endif
+}
 
 static void test_missing_file() {
     Document doc;
@@ -427,6 +647,12 @@ static void run_all() {
     test_utf16le_roundtrip_file();
     test_utf16be_roundtrip_file();
     test_gb18030_roundtrip_file();
+    test_nul_file_rejected_without_touching_source();
+    test_utf16_odd_tail_is_rejected();
+    test_external_disk_change_blocks_stale_save();
+    test_path_alias_and_missing_tracked_file_fail_closed();
+    test_equal_length_replace_after_nul_marks_dirty_and_revision();
+    test_late_ansi_after_8k_prefix();
     test_missing_file();
     test_encoding_change_resaves();
     test_can_encode();

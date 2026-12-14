@@ -4,6 +4,8 @@
 
 #include <stdlib.h>   // getenv (test-only switch)
 #include <string.h>   // memcpy, memmove
+#include <limits>
+#include <new>
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -179,21 +181,48 @@ int encodingToCodePage(Encoding e) {
     }
 }
 
-void normalizeLineEndings(const char *src, int srcLen, EOL target,
-                          char **out, int *outLen) {
+namespace {
+
+// Every legacy caller stores lengths in int. Refuse an unrepresentable
+// result instead of wrapping it to a small positive size.
+bool lengthFitsInt(size_t n) {
+    return n <= static_cast<size_t>((std::numeric_limits<int>::max)());
+}
+
+bool checkedAdd(size_t &value, size_t amount, size_t limit) {
+    if (amount > limit - value) return false;
+    value += amount;
+    return true;
+}
+
+bool allocateTextBuffer(size_t size, char **out) {
+    if (size == (std::numeric_limits<size_t>::max)()) return false;
+    try {
+        *out = new char[size + 1];
+        return true;
+    } catch (const std::bad_alloc &) {
+        *out = nullptr;
+        return false;
+    }
+}
+
+} // namespace
+
+bool normalizeLineEndingsSize(const char *src, size_t srcLen, EOL target,
+                              char **out, size_t *outLen) {
+    if (!out || !outLen) return false;
     *out = nullptr;
     *outLen = 0;
+    if (srcLen > 0 && !src) return false;
 
-    // Quick scan: does this text even need normalization?
     bool hasCR = false;
-    for (int i = 0; i < srcLen; i++) {
+    for (size_t i = 0; i < srcLen; ++i) {
         if (src[i] == '\r') { hasCR = true; break; }
     }
-    // If target is LF and there's no \r, the text is already normalized.
-    if (!hasCR && target == EOL::LF) return;
+    if (!hasCR && target == EOL::LF) return true;
 
     const char *eolStr;
-    int eolLen;
+    size_t eolLen;
     switch (target) {
         case EOL::CRLF: eolStr = "\r\n"; eolLen = 2; break;
         case EOL::LF:   eolStr = "\n";   eolLen = 1; break;
@@ -201,35 +230,60 @@ void normalizeLineEndings(const char *src, int srcLen, EOL target,
         default:        eolStr = "\r\n"; eolLen = 2; break;
     }
 
-    // Count output size
-    int outSize = 0;
-    for (int i = 0; i < srcLen; i++) {
+    // CRLF -> CRLF and LF -> LF preserve length. All other substitutions
+    // either preserve length or increase it by at most one per EOL. Use the
+    // exact count anyway so the allocation never relies on wrapped ints.
+    size_t outSize = 0;
+    for (size_t i = 0; i < srcLen; ++i) {
+        size_t piece = 1;
         if (src[i] == '\r') {
-            outSize += eolLen;
-            if (i + 1 < srcLen && src[i + 1] == '\n') i++; // skip the \n
+            piece = eolLen;
+            if (i + 1 < srcLen && src[i + 1] == '\n') ++i;
         } else if (src[i] == '\n') {
-            outSize += eolLen;
-        } else {
-            outSize++;
+            piece = eolLen;
         }
+        if (!checkedAdd(outSize, piece, (std::numeric_limits<size_t>::max)()))
+            return false;
     }
 
-    *out = new char[outSize + 1];
-    int pos = 0;
-    for (int i = 0; i < srcLen; i++) {
+    char *buf = nullptr;
+    if (!allocateTextBuffer(outSize, &buf)) return false;
+    size_t pos = 0;
+    for (size_t i = 0; i < srcLen; ++i) {
         if (src[i] == '\r') {
-            memcpy(*out + pos, eolStr, eolLen);
+            memcpy(buf + pos, eolStr, eolLen);
             pos += eolLen;
-            if (i + 1 < srcLen && src[i + 1] == '\n') i++;
+            if (i + 1 < srcLen && src[i + 1] == '\n') ++i;
         } else if (src[i] == '\n') {
-            memcpy(*out + pos, eolStr, eolLen);
+            memcpy(buf + pos, eolStr, eolLen);
             pos += eolLen;
         } else {
-            (*out)[pos++] = src[i];
+            buf[pos++] = src[i];
         }
     }
-    (*out)[pos] = '\0';
+    buf[pos] = '\0';
+    *out = buf;
     *outLen = pos;
+    return true;
+}
+
+bool normalizeLineEndings(const char *src, int srcLen, EOL target,
+                          char **out, int *outLen) {
+    if (!out || !outLen) return false;
+    *out = nullptr;
+    *outLen = 0;
+    if (srcLen < 0) return false;
+    size_t wideLen = 0;
+    if (!normalizeLineEndingsSize(src, static_cast<size_t>(srcLen), target,
+                                  out, &wideLen))
+        return false;
+    if (!lengthFitsInt(wideLen)) {
+        delete[] *out;
+        *out = nullptr;
+        return false;
+    }
+    *outLen = static_cast<int>(wideLen);
+    return true;
 }
 
 int trimTrailingWhitespace(char *text, int len) {
@@ -238,11 +292,22 @@ int trimTrailingWhitespace(char *text, int len) {
     int lineStart = 0;
     for (int i = 0; i <= len; ++i) {
         if (i == len || text[i] == '\n') {
-            // Scan backward from end of line to find last non-space/tab.
-            int last = i;
+            // Scan backward from the content end. A CR belonging to CRLF
+            // is not part of the trailing spaces: step over it first, then
+            // trim spaces/tabs immediately before it, and preserve the CR.
+            int contentEnd = i;
+            const bool hasCR = contentEnd > lineStart &&
+                               text[contentEnd - 1] == '\r';
+            if (hasCR) --contentEnd;
+            int last = contentEnd;
             while (last > lineStart &&
                    (text[last - 1] == ' ' || text[last - 1] == '\t'))
                 --last;
+            if (hasCR) {
+                // Preserve the CR, moving it left over trimmed spaces when
+                // necessary. With no spaces this writes the same byte back.
+                text[last++] = '\r';
+            }
             int copyLen = last - lineStart;
             memmove(text + writePos, text + lineStart, copyLen);
             writePos += copyLen;
@@ -288,21 +353,33 @@ int trimEndingBlank(char *text, int len) {
 // Expand every tab into `tabWidth` spaces (fixed width, not tab stops).
 // Returns a newly allocated buffer (caller delete[]); *outLen holds the
 // result size.
-void expandTabsToSpaces(const char *src, int srcLen, int tabWidth,
-                        char **out, int *outLen) {
+bool expandTabsToSpacesSize(const char *src, size_t srcLen, int tabWidth,
+                            char **out, size_t *outLen) {
+    if (!out || !outLen) return false;
     *out = nullptr;
     *outLen = 0;
-    if (!src || srcLen <= 0) return;
+    if (srcLen == 0) return true;
+    if (!src) return false;
     if (tabWidth < 1) tabWidth = 1;
-    int tabs = 0;
-    for (int i = 0; i < srcLen; ++i)
-        if (src[i] == '\t') ++tabs;
-    int outSize = srcLen + tabs * (tabWidth - 1);
-    char *buf = new char[outSize + 1];
-    int pos = 0;
-    for (int i = 0; i < srcLen; ++i) {
+    const size_t width = static_cast<size_t>(tabWidth);
+
+    size_t outSize = srcLen;
+    for (size_t i = 0; i < srcLen; ++i) {
+        if (src[i] != '\t') continue;
+        // Each tab replaces one source byte with `width` spaces. Check the
+        // exact increment before addition; never compute in signed int.
+        if (width > 1 &&
+            !checkedAdd(outSize, width - 1,
+                        (std::numeric_limits<size_t>::max)()))
+            return false;
+    }
+
+    char *buf = nullptr;
+    if (!allocateTextBuffer(outSize, &buf)) return false;
+    size_t pos = 0;
+    for (size_t i = 0; i < srcLen; ++i) {
         if (src[i] == '\t') {
-            for (int k = 0; k < tabWidth; ++k) buf[pos++] = ' ';
+            for (size_t k = 0; k < width; ++k) buf[pos++] = ' ';
         } else {
             buf[pos++] = src[i];
         }
@@ -310,6 +387,26 @@ void expandTabsToSpaces(const char *src, int srcLen, int tabWidth,
     buf[pos] = '\0';
     *out = buf;
     *outLen = pos;
+    return true;
+}
+
+bool expandTabsToSpaces(const char *src, int srcLen, int tabWidth,
+                        char **out, int *outLen) {
+    if (!out || !outLen) return false;
+    *out = nullptr;
+    *outLen = 0;
+    if (srcLen < 0) return false;
+    size_t wideLen = 0;
+    if (!expandTabsToSpacesSize(src, static_cast<size_t>(srcLen), tabWidth,
+                                out, &wideLen))
+        return false;
+    if (!lengthFitsInt(wideLen)) {
+        delete[] *out;
+        *out = nullptr;
+        return false;
+    }
+    *outLen = static_cast<int>(wideLen);
+    return true;
 }
 
 // ---------------------------------------------------------------------------

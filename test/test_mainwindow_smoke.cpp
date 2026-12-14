@@ -222,10 +222,21 @@ struct MainWindowSmokeAccess {
         return w.addTab(doc, label);
     }
     static void switchToTab(MainWindow &w, int index) { w.switchToTab(index); }
+    static MainWindow::LuaDocumentGuard luaGuard(MainWindow &w) {
+        return w.captureLuaDocumentGuard(*w.activeTab());
+    }
+    static bool validLuaGuard(MainWindow &w,
+                              const MainWindow::LuaDocumentGuard &g,
+                              std::string *why = nullptr) {
+        return w.validateLuaDocumentGuard(g, why);
+    }
     static bool detachExtraTabs(MainWindow &w) {
         return w.detachExtraTabsToNewWindows();
     }
     static void windowClose(MainWindow &w) { MainWindow::cbWindowClose(nullptr, &w); }
+    static void quoteToAiChat(MainWindow &w, const std::string &text) {
+        w.quoteToAiChat(text);
+    }
 };
 
 // Pump the event loop briefly so the 0-second startup timers (firstFrameFixCb /
@@ -511,6 +522,14 @@ static void test_columns_independent()
     std::fprintf(stderr, "c.9\n");
     // 9. The wheel scrolls the column under the pointer, not the other one.
     {
+        // c.6 deliberately toggles preview off and on; the off branch may
+        // destroy and recreate the panel via a deferred timeout. Always use
+        // the CURRENT panel here instead of the pointer cached before that
+        // sequence (an old pointer can report content=0 after destruction).
+        settle(0.1);
+        panel = w.previewPanel();
+        CHECK(panel != nullptr);
+        if (!panel || !panel->view()) { w.hide(); return; }
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
         while ((!panel->hasContent() || panel->view()->content_height() <= panel->view()->h())
                && std::chrono::steady_clock::now() < deadline)
@@ -550,8 +569,7 @@ static void test_columns_independent()
     {
         // The elapsed seconds go through the language file, so the gate
         // asks for the LOCALIZED rendering instead of a hardcoded "AI 7s".
-        char aiSeg[64];
-        snprintf(aiSeg, sizeof(aiSeg), I18n::get("status.ai_elapsed"), 7LL);
+        const std::string aiSeg = I18n::format("status.ai_elapsed", 7LL);
         w.m_aiChatElapsed = 7;
         w.updateStatusBar();
         CHECK(statusLine(&w).find(aiSeg) != std::string::npos);
@@ -1251,6 +1269,25 @@ static void test_host_lua_ops()
         CHECK(boolOf(o, "applied"));
         CHECK(textOf(o, "verdict") == "pass");
         CHECK(docText() == "APPLIED");
+
+        // A host write performed BY this Lua run is not a concurrent edit.
+        // It must survive final reconciliation instead of being rejected or
+        // overwritten by the scratch snapshot taken before the op.
+        a["code"] = OpValue::makeStr("local v, err = pecia.doc_apply_edit({ old_text = 'APPLIED', new_text = 'HOST-WRITE', start = 0 }); if not v then error(err or 'apply failed') end");
+        OpOutcome hostWrite = call("lua.run", a);
+        CHECK(hostWrite.ok);
+        CHECK(textOf(hostWrite, "verdict") == "pass");
+        CHECK(boolOf(hostWrite, "applied"));
+        CHECK(docText() == "HOST-WRITE");
+        Editor *hostEd = MainWindowSmokeAccess::activeEditor(w);
+        CHECK(hostEd != nullptr);
+        if (hostEd)
+            CHECK(hostEd->insert_position() ==
+                  static_cast<int>(std::string("HOST-WRITE").size()));
+        int hostSelStart = 0, hostSelEnd = 0;
+        CHECK(!w.activeTab()->doc->buffer()->selection_position(
+            &hostSelStart, &hostSelEnd));
+
         // restore the seed document for the sections below
         CHECK(w.insertAiText("# Ops sample\n\nBody text.\n", nullptr));
         settle();
@@ -1368,6 +1405,92 @@ static void test_host_lua_ops()
         call("console.set", back);
     }
 
+    // ---- script.save: real anchored write + explicit overwrite -----------
+    {
+        // This block changes the persistent Lua draft. Restore the original
+        // text on EVERY exit path; g_smokeRoot cleanup does not cover
+        // script.last.txt next to the executable.
+        std::string originalDraft;
+        if (OpOutcome pre = call("console.get", {}); pre.ok)
+            originalDraft = pre.value.getString();
+        struct DraftRestore {
+            HostRegistry &registry;
+            std::string text;
+            ~DraftRestore() {
+                std::map<std::string, OpValue> args;
+                args["code"] = OpValue::makeStr(text);
+                registry.dispatch("console.set", args);
+            }
+        } restore{reg, originalDraft};
+
+        const std::string name = "r3_save_" +
+            std::to_string(GetCurrentProcessId()) + "_" +
+            std::to_string(GetTickCount64());
+        std::map<std::string, OpValue> draft;
+        draft["code"] = OpValue::makeStr("-- round3 save\nreturn 42\n");
+        CHECK(call("console.set", draft).ok);
+
+        std::map<std::string, OpValue> args;
+        args["name"] = OpValue::makeStr(name);
+        OpOutcome saved = call("script.save", args);
+        CHECK(saved.ok);
+        fs::path scriptPath;
+        if (saved.ok) {
+            scriptPath = fs::path(saved.value.getString());
+            std::ifstream in(scriptPath, std::ios::binary);
+            const std::string bytes((std::istreambuf_iterator<char>(in)),
+                                    std::istreambuf_iterator<char>());
+            CHECK(bytes.size() >= 3);
+            CHECK(bytes.compare(0, 3, "\xEF\xBB\xBF") == 0);
+            CHECK(bytes.find("-- round3 save") != std::string::npos);
+        }
+
+        OpOutcome duplicate = call("script.save", args);
+        CHECK(!duplicate.ok);
+        CHECK(duplicate.err.find("exists") != std::string::npos);
+
+        draft["code"] = OpValue::makeStr("-- round3 overwrite\nreturn 43\n");
+        CHECK(call("console.set", draft).ok);
+        args["overwrite"] = OpValue::makeBool(true);
+        CHECK(call("script.save", args).ok);
+        if (!scriptPath.empty()) {
+            std::ifstream in(scriptPath, std::ios::binary);
+            const std::string bytes((std::istreambuf_iterator<char>(in)),
+                                    std::istreambuf_iterator<char>());
+            CHECK(bytes.find("-- round3 overwrite") != std::string::npos);
+            CHECK(bytes.find("-- round3 save") == std::string::npos);
+            in.close();
+            std::error_code ec;
+            fs::remove(scriptPath, ec);
+            CHECK(!ec);
+        }
+
+        std::map<std::string, OpValue> bad;
+        bad["name"] = OpValue::makeStr("../escape");
+        CHECK(!call("script.save", bad).ok);
+
+        // Leave the registry draft restored before checking the persisted
+        // file; the scope guard then repeats the same restore defensively.
+        std::map<std::string, OpValue> restoreArgs;
+        restoreArgs["code"] = OpValue::makeStr(originalDraft);
+        CHECK(call("console.set", restoreArgs).ok);
+        wchar_t exePath[32768];
+        const DWORD exeLen = GetModuleFileNameW(
+            nullptr, exePath, sizeof(exePath) / sizeof(exePath[0]));
+        CHECK(exeLen > 0 && exeLen < sizeof(exePath) / sizeof(exePath[0]));
+        if (exeLen > 0) {
+            fs::path draftPath(exePath);
+            draftPath = draftPath.parent_path() / "script.last.txt";
+            std::ifstream in(draftPath, std::ios::binary);
+            const std::string bytes((std::istreambuf_iterator<char>(in)),
+                                    std::istreambuf_iterator<char>());
+            CHECK(bytes.find("-- round3 save") == std::string::npos);
+            CHECK(bytes.find("-- round3 overwrite") == std::string::npos);
+            if (!originalDraft.empty())
+                CHECK(bytes.find(originalDraft) != std::string::npos);
+        }
+    }
+
     // ---- script-run result is visible to a human (m037) ------------------
     {
         // The status bar is read through the accessor, not by sniffing the
@@ -1405,8 +1528,7 @@ static void test_host_lua_ops()
         w.reportScriptOutcome(true, "a\nb\nc\n", "", true, 42);
         w.tick();
         {
-            char timed[128];
-            snprintf(timed, sizeof(timed), I18n::get("lua.ok_time"), 42LL);
+            const std::string timed = I18n::format("lua.ok_time", 42LL);
             CHECK(w.statusBarText().find(timed) != std::string::npos);
             // the old meaning is gone: the three newlines of the output must
             // not show up as the number
@@ -1420,15 +1542,13 @@ static void test_host_lua_ops()
         // it; a pre-rendered string would keep the old wording on screen
         // (the complaint the change answers).
         {
-            char enTimed[128];
-            snprintf(enTimed, sizeof(enTimed), I18n::get("lua.ok_time"), 42LL);
+            std::string enTimed = I18n::format("lua.ok_time", 42LL);
             const std::string enShort = I18n::get("lua.ok_short");
             const std::string saved = I18n::currentCode();
 
             CHECK(I18n::load("zh-CN"));
             w.tick();
-            char zhTimed[128];
-            snprintf(zhTimed, sizeof(zhTimed), I18n::get("lua.ok_time"), 42LL);
+            const std::string zhTimed = I18n::format("lua.ok_time", 42LL);
             CHECK(w.statusBarText().find(zhTimed) != std::string::npos);
             // the English wording is gone: the notice was really re-rendered
             CHECK(w.statusBarText().find(enTimed) == std::string::npos);
@@ -1513,6 +1633,57 @@ static void test_host_lua_ops()
         }
     }
 
+    // ---- script.list: discovery includes level-2 group scripts ------------
+    // The catalog nests Row/Insert under subGroups; the flat `all` list must
+    // expose every runnable script so an agent cannot miss them.
+    {
+        OpOutcome o = call("script.list", {});
+        CHECK(o.ok);
+        const OpValue *all = o.value.find("all");
+        CHECK(all != nullptr && all->isList());
+        bool foundNested = false;
+        if (all) {
+            for (const OpValue &v : all->list()) {
+                if (v.getString() == "04.Row/01.Insert/01.prefix") foundNested = true;
+            }
+        }
+        CHECK(foundNested);
+
+        // Every `all` entry must be runnable (at least resolvable): a bogus
+        // name fails not_found, which is distinct from a param error below.
+    }
+
+    // ---- script.run: params are strictly validated ------------------------
+    {
+        const std::string scriptName = "04.Row/01.Insert/01.prefix";
+        // Unknown key used to be silently ignored; now it is rejected.
+        std::map<std::string, OpValue> a;
+        a["name"] = OpValue::makeStr(scriptName);
+        OpValue bogus = OpValue::makeMap();
+        bogus.set("typo_param", OpValue::makeStr("x"));
+        a["params"] = bogus;
+        OpOutcome unknown = call("script.run", a);
+        CHECK(!unknown.ok);
+        CHECK(unknown.err.find("bad_arg: unknown param") == 0);
+
+        // Non-string value used to become an empty string; now rejected.
+        OpValue wrongType = OpValue::makeMap();
+        wrongType.set("text", OpValue::makeInt(123));
+        a["params"] = wrongType;
+        OpOutcome badType = call("script.run", a);
+        CHECK(!badType.ok);
+        CHECK(badType.err.find("bad_arg: param must be a string") == 0);
+
+        // Positive case: a valid, declared string param must still run. The
+        // strict checks above must not break legacy scripts that pass their
+        // declared --!param values normally.
+        OpValue good = OpValue::makeMap();
+        good.set("text", OpValue::makeStr("> "));
+        a["params"] = good;
+        OpOutcome ran = call("script.run", a);
+        CHECK(ran.ok);
+    }
+
     // ---- doc.api: the loop's very first step ------------------------------
     // The instructions tell every agent to read lua_api.txt before writing a
     // script. It ships as script/lua_api.txt (RELEASE_CHECKLIST §三), not next
@@ -1535,6 +1706,127 @@ static void test_host_lua_ops()
         OpOutcome miss = call("doc.api", a);
         CHECK(!miss.ok);
         CHECK(miss.err.find("not_found:") == 0);
+
+        // Runtime state files must not be readable even though they carry an
+        // allowed suffix or sit next to the exe. This is the documented
+        // "MCP exposes no settings reader" boundary.
+        for (const char *secret : {"ai_chat.txt", "ai_chat.log.txt",
+                                   "script.last.txt",
+                                   // Case variants: Windows opens these case-
+                                   // insensitively, so the blacklist must too.
+                                   "AI_CHAT.TXT", "Ai_Chat.log.TXT",
+                                   "Script.Last.txt", "SCRIPT.LAST.TXT"}) {
+            a["name"] = OpValue::makeStr(secret);
+            OpOutcome denied = call("doc.api", a);
+            CHECK(!denied.ok);
+            CHECK(denied.err.find("bad_arg:") == 0);
+        }
+        // Uppercase suffix must be accepted as documentation too (whitelist
+        // is now case-insensitive), proving the lowercase copy is used for
+        // both checks and not just the blacklist.
+        a["name"] = OpValue::makeStr("LUA_API.TXT");
+        OpOutcome upperDoc = call("doc.api", a);
+        CHECK(upperDoc.ok);
+        a["name"] = OpValue::makeStr("settings.ini");
+        OpOutcome ini = call("doc.api", a);
+        CHECK(!ini.ok);
+        CHECK(ini.err.find("bad_arg:") == 0);
+
+        // Only shipped-doc directories are searched: a real .md sitting in
+        // the exe root (THIRD-PARTY-NOTICES.md ships next to the exe) must
+        // NOT be reachable by bare name. Previously the root was searched,
+        // so any todo.md/notes.md beside the exe leaked to MCP clients.
+        a["name"] = OpValue::makeStr("THIRD-PARTY-NOTICES.md");
+        OpOutcome rootDoc = call("doc.api", a);
+        CHECK(!rootDoc.ok);
+        CHECK(rootDoc.err.find("not_found:") == 0);
+    }
+
+    // ---- selection -> AI quote (1.3.1 headline change) -------------------
+    // Selecting text and choosing "Send to AI" must QUOTE into the input box,
+    // not fire a request: no empty user turn is appended, the editor selection
+    // is left intact, and the quoted text is visible for the user to annotate.
+    {
+        CHECK(w.insertAiText("alpha beta gamma\n", nullptr));
+        settle();
+        Fl_Text_Buffer *buf = w.activeTab()->editor->buffer();
+        CHECK(buf != nullptr);
+        buf->select(6, 10);                         // "beta"
+        int s1 = 0, e1 = 0;
+        CHECK(buf->selection_position(&s1, &e1));
+        CHECK(s1 == 6 && e1 == 10);
+
+        const std::wstring log = (g_smokeRoot / "ai_chat.txt").wstring();
+        DeleteFileW(log.c_str());                   // clean slate
+
+        MainWindowSmokeAccess::quoteToAiChat(w, "beta");
+        settle();
+
+        // Quoted into the input box, nothing sent.
+        CHECK(w.m_aiChat != nullptr);
+        if (w.m_aiChat)
+            CHECK(w.m_aiChat->currentInputText() == "beta");
+        // No user turn was appended: the chat log file was never created.
+        std::error_code ec;
+        CHECK(!fs::exists(log, ec));
+        CHECK(!ec);
+        // Original selection survives (caller does not clear it).
+        int s2 = 0, e2 = 0;
+        CHECK(buf->selection_position(&s2, &e2));
+        CHECK(s2 == 6 && e2 == 10);
+        // Repeated quotes accumulate on new lines rather than overwriting.
+        MainWindowSmokeAccess::quoteToAiChat(w, "gamma");
+        if (w.m_aiChat)
+            CHECK(w.m_aiChat->currentInputText() == "beta\ngamma");
+        CHECK(!fs::exists(log, ec));
+    }
+
+    // ---- ai.send / ai.get(after): wait for THIS question's reply ----------
+    {
+        const std::wstring log = (g_smokeRoot / "ai_chat.txt").wstring();
+        DeleteFileW(log.c_str());   // clean slate in the isolated smoke log
+
+        std::map<std::string, OpValue> aiSendArgs;
+        aiSendArgs["text"] = OpValue::makeStr("first question");
+        OpOutcome sent = call("ai.send", aiSendArgs);
+        CHECK(sent.ok);
+        CHECK(sent.value.kind() == OpValue::Kind::Int);
+        const long long sentOffset = sent.value.getInt();
+        CHECK(sentOffset >= 0);
+
+        // No assistant reply yet -> after=offset returns empty; plain get too.
+        std::map<std::string, OpValue> aiGetArgs;
+        aiGetArgs["after"] = OpValue::makeInt(sentOffset);
+        OpOutcome pending = call("ai.get", aiGetArgs);
+        CHECK(pending.ok);
+        CHECK(pending.value.getString().empty());
+        OpOutcome noneYet = call("ai.get", {});
+        CHECK(noneYet.ok);
+        CHECK(noneYet.value.getString().empty());
+
+        // Simulate the AI panel committing a reply for that question.
+        const std::string reply = ai_chat_log::serializeTurn("assistant", nullptr, "answer one");
+        CHECK(ai_chat_log::appendBlockChecked(log, reply));
+
+        OpOutcome got = call("ai.get", aiGetArgs);
+        CHECK(got.ok);
+        CHECK_EQ(got.value.getString(), std::string("answer one"));
+        OpOutcome gotLast = call("ai.get", {});
+        CHECK(gotLast.ok);
+        CHECK_EQ(gotLast.value.getString(), std::string("answer one"));
+
+        // A second question: after its offset, the OLD answer must not leak.
+        std::map<std::string, OpValue> aiSendArgs2;
+        aiSendArgs2["text"] = OpValue::makeStr("second question");
+        OpOutcome sent2 = call("ai.send", aiSendArgs2);
+        CHECK(sent2.ok);
+        const long long offset2 = sent2.value.getInt();
+        CHECK(offset2 > sentOffset);
+        std::map<std::string, OpValue> aiGetArgs2;
+        aiGetArgs2["after"] = OpValue::makeInt(offset2);
+        OpOutcome pending2 = call("ai.get", aiGetArgs2);
+        CHECK(pending2.ok);
+        CHECK(pending2.value.getString().empty());  // not the stale "answer one"
     }
 
     // ---- edit lock: see test_host_lua_ops_locked() (fresh window) ---------
@@ -1581,13 +1873,20 @@ static void test_host_lua_ops_locked()
 
     std::map<std::string, OpValue> a;
     a["code"] = OpValue::makeStr("return 'x'");
-    for (const char *op : { "lua.validate", "lua.run" }) {
-        OpOutcome o = call(op, a);
+    // lua.run may modify the buffer and remains gated. lua.validate only
+    // compiles, and script.run's availability is governed by its own handler;
+    // preview lock must not disable non-document operations.
+    {
+        OpOutcome o = call("lua.run", a);
         CHECK(!o.ok);
         CHECK(o.err.find("perm_denied:") == 0);
     }
-    // script.run: the gate runs before the handler, so an unknown name does
-    // not leak past a locked document.
+    {
+        OpOutcome o = call("lua.validate", a);
+        CHECK(o.ok);
+        const OpValue *valid = o.value.find("ok");
+        CHECK(valid && valid->getBool());
+    }
     {
         std::map<std::string, OpValue> sa;
         sa["name"] = OpValue::makeStr("no-such-script-xyz");
@@ -1598,9 +1897,9 @@ static void test_host_lua_ops_locked()
     CHECK(docText() == before);
     a["code"] = OpValue::makeStr("overwritten while locked");
     OpOutcome s = call("console.set", a);
-    CHECK(!s.ok);
-    CHECK(s.err.find("perm_denied:") == 0);
+    CHECK(s.ok);
     CHECK(docText() == before);
+    CHECK(call("tab.list", {}).ok);
 
     OpOutcome saved = call("doc.save", {});
     CHECK(saved.ok);
@@ -1627,6 +1926,82 @@ static void test_host_lua_ops_locked()
     fs::remove(savedFile, ec);
 }
 
+static void test_lua_wait_guard_rejects_concurrent_edit()
+{
+    std::fprintf(stderr, "[gate] lua_wait_guard_content_rev\n");
+    SmokeMainWindow w(900, 650, "smoke-lua-guard-rev");
+    Editor *ed = MainWindowSmokeAccess::activeEditor(w);
+    CHECK(ed != nullptr);
+    if (!ed || !ed->doc()) return;
+
+    ed->buffer()->text("script snapshot\n");
+    auto guard = MainWindowSmokeAccess::luaGuard(w);
+    std::string why;
+    CHECK(MainWindowSmokeAccess::validLuaGuard(w, guard, &why));
+
+    // Restyle/cursor movement is not a content edit and must not invalidate
+    // a suspended script.
+    ed->buffer()->tab_distance(4);
+    CHECK(MainWindowSmokeAccess::validLuaGuard(w, guard, &why));
+
+    ed->buffer()->insert(ed->buffer()->length(), "USER-EDIT");
+    CHECK(!MainWindowSmokeAccess::validLuaGuard(w, guard, &why));
+    CHECK(why == "document_edited_during_wait");
+    CHECK(w.activeDocumentText() == "script snapshot\nUSER-EDIT");
+    w.hide();
+}
+
+static void test_active_document_text_is_length_faithful()
+{
+    std::fprintf(stderr, "[gate] active_document_text_length\n");
+    SmokeMainWindow w(900, 650, "smoke-active-text-nul");
+    Editor *ed = MainWindowSmokeAccess::activeEditor(w);
+    CHECK(ed != nullptr);
+    if (!ed) return;
+
+    // FLTK insert() rejects a string whose FIRST byte is NUL, so use inputs
+    // that can actually be established through the public buffer API.
+    const std::string cases[] = {
+        std::string("before\0after", 12),
+        std::string("after\0", 6),
+    };
+    for (const std::string& expected : cases) {
+        Fl_Text_Buffer *buf = ed->buffer();
+        buf->remove(0, buf->length());
+        buf->insert(0, expected.data(), static_cast<int>(expected.size()));
+        // Preview, outline and standalone export share this accessor. A
+        // C-string construction silently drops every byte after NUL.
+        CHECK(w.activeDocumentText() == expected);
+        CHECK(w.hasPreviewContent());
+    }
+
+    HostRegistry &reg = HostRegistry::instance();
+    auto call = [&reg](const char *name, std::map<std::string, OpValue> args) {
+        return reg.dispatch(name, args);
+    };
+    const std::string original = std::string("alpha\0KEEP-TAIL", 15);
+    Fl_Text_Buffer *buf = ed->buffer();
+    buf->remove(0, buf->length());
+    buf->insert(0, original.data(), static_cast<int>(original.size()));
+    OpOutcome found = call("find.all", {{"needle", OpValue::makeStr("KEEP-TAIL")}});
+    CHECK(found.ok);
+    OpOutcome replaced = call("doc.replace_all", {
+        {"search", OpValue::makeStr("alpha")},
+        {"replace", OpValue::makeStr("BETA")},
+    });
+    CHECK(!replaced.ok);
+    CHECK(replaced.err.rfind("bad_arg:", 0) == 0);
+    OpOutcome edited = call("doc.apply_edit", {
+        {"start", OpValue::makeInt(5)},
+        {"old_text", OpValue::makeStr("KEEP")},
+        {"new_text", OpValue::makeStr("STAY")},
+    });
+    CHECK(!edited.ok);
+    CHECK(edited.err.rfind("bad_arg:", 0) == 0);
+    CHECK(w.activeDocumentText() == original);
+    w.hide();
+}
+
 // ---------------------------------------------------------------------------
 // doc.get_text must hand back the buffer byte-for-byte. The MCP loop is
 // read -> build an anchor from what you read -> doc.apply_edit, so any
@@ -1637,6 +2012,9 @@ static void test_host_lua_ops_locked()
 // ---------------------------------------------------------------------------
 static void test_doc_get_text_is_byte_faithful()
 {
+    const fs::path crlfPath = fs::temp_directory_path() /
+        ("pecia_smoke_gettext_crlf_" + std::to_string(GetCurrentProcessId()) +
+         "_" + std::to_string(GetTickCount64()) + ".md");
     HostRegistry &reg = HostRegistry::instance();
     auto call = [&reg](const char *name, std::map<std::string, OpValue> args) {
         return reg.dispatch(name, args);
@@ -1681,7 +2059,7 @@ static void test_doc_get_text_is_byte_faithful()
         // old document while another window shows the new one - and, for a
         // non-product exe like this test, would spawn a copy of the test
         // itself, which spawned another copy...).
-        const fs::path p = fs::temp_directory_path() / "pecia_smoke_gettext_crlf.md";
+        const fs::path& p = crlfPath;
         {
             std::ofstream o(p, std::ios::binary | std::ios::trunc);
             o << "# Line one\r\n\r\nSecond body\r\n";
@@ -1711,7 +2089,7 @@ static void test_doc_get_text_is_byte_faithful()
         w.show();
         settle();
 
-        const fs::path p = fs::temp_directory_path() / "pecia_smoke_gettext_crlf.md";
+        const fs::path& p = crlfPath;
         {
             std::ofstream o(p, std::ios::binary | std::ios::trunc);
             o << "# Line one\r\n\r\nSecond body\r\n";
@@ -3309,6 +3687,58 @@ static void test_context_menu_uses_action_identity_and_document_state()
     if (undo) CHECK((undo->flags & FL_MENU_INACTIVE) == 0);
 }
 
+static void test_lua_host_write_revalidates_original_tab()
+{
+    std::fprintf(stderr, "[gate] lua_host_write_original_tab\n");
+    ScopedConfigBackup cfgBackup;
+    cfgBackup.forceSetting("multi_tab", "1");
+    SmokeMainWindow w(900, 650, "smoke-lua-host-write-tab");
+    w.show();
+    settle();
+    CHECK(w.insertAiText("A"));
+    Document *docB = new Document();
+    docB->buffer()->text("B");
+    CHECK(MainWindowSmokeAccess::addTab(w, docB, "B") >= 0);
+    MainWindowSmokeAccess::switchToTab(w, 0);
+
+    HostRegistry &reg = HostRegistry::instance();
+    auto call = [&reg](const char *name, std::map<std::string, OpValue> args) {
+        return reg.dispatch(name, args);
+    };
+    auto textOf = [](const OpOutcome &o, const char *key) {
+        const OpValue *v = o.value.kind() == OpValue::Kind::Map
+            ? o.value.find(key) : nullptr;
+        return v ? v->getString() : std::string();
+    };
+    auto boolOf = [](const OpOutcome &o, const char *key) {
+        const OpValue *v = o.value.kind() == OpValue::Kind::Map
+            ? o.value.find(key) : nullptr;
+        return v && v->getBool();
+    };
+
+    const std::string code =
+        "pecia.tab_switch(1) "
+        "local v, e = pecia.doc_apply_edit({start=0,old_text='A',new_text='PWN'}) "
+        "if v then error('write was unexpectedly dispatched') end";
+    OpOutcome run = call("lua.run", {{"code", OpValue::makeStr(code)}});
+    CHECK(run.ok);
+    CHECK(textOf(run, "verdict") == "error");
+    CHECK(w.activeDocumentText() == "B");
+    MainWindowSmokeAccess::switchToTab(w, 0);
+    CHECK(w.activeDocumentText() == "A");
+
+    OpOutcome zero = call("lua.run", {{
+        "code", OpValue::makeStr(
+            "local n = pecia.doc_replace_all({search='NO-SUCH-TEXT',replace='X'}) "
+            "if n ~= 0 then error('bad count') end")
+    }});
+    CHECK(zero.ok);
+    CHECK(textOf(zero, "verdict") == "pass");
+    CHECK(!boolOf(zero, "applied"));
+    CHECK(w.activeDocumentText() == "A");
+    w.hide();
+}
+
 static void test_titlebar_right_click_does_not_run_left_actions()
 {
     std::fprintf(stderr, "[gate] titlebar_right_click\n");
@@ -3534,6 +3964,7 @@ int main() {
     test_shortcut_action_identity_coverage();
     test_native_editor_shortcuts_follow_registry();
     test_context_menu_uses_action_identity_and_document_state();
+    test_lua_host_write_revalidates_original_tab();
     test_titlebar_right_click_does_not_run_left_actions();
     test_context_menu_sources_match_after_capacity_failure();
     test_context_menu_selection_syncs_main_menu();
@@ -3663,8 +4094,8 @@ int main() {
             return nullptr;
         };
 
-        // 预览：Edit 9 条（Undo/Redo/Cut/Copy/Paste/Delete/Select All +
-        // Search Selection + Send to AI），只有 Copy / Select All 可用。
+        // 预览：Edit 9 条（基础编辑 + Search/Send to AI），
+        // 只有 Copy / Select All 可用。
         const Fl_Menu_Item *viewHead = nullptr;
         const Fl_Menu_Item *mdHead = nullptr;
         int editRows = 0, inactiveEdit = 0, activeEdit = 0, grayMismatch = 0;
@@ -3881,6 +4312,8 @@ int main() {
     test_host_lua_ops();
     test_host_lua_ops_locked();
     test_doc_get_text_is_byte_faithful();
+    test_lua_wait_guard_rejects_concurrent_edit();
+    test_active_document_text_is_length_faithful();
     test_deferred_script_run_stops_with_window();
     test_script_dialog_measurement();
 

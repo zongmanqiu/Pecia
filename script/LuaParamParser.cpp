@@ -156,9 +156,63 @@ LuaParamSet luaParseParams(const std::string &script, const std::string &langCod
 
                     if (p < line.size() && line[p] == '=') {
                         ++p;
-                        size_t dvStart = p;
-                        while (p < line.size() && line[p] != ':') ++p;
-                        std::string dv = line.substr(dvStart, p - dvStart);
+                        const size_t dvStart = p;
+                        // A colon belongs to the default unless it is the
+                        // documented description separator. " : " is the
+                        // unambiguous form; compact ": description" remains
+                        // supported when the suffix looks like prose rather
+                        // than a URL port / Windows drive path. In particular,
+                        // do not stop at the ':' in https:// or C:\.
+                        size_t description = std::string::npos;
+                        // Prefer the unambiguous documented " : " form over
+                        // any earlier colon inside the value (12:30, URL port,
+                        // etc.). A colon surrounded by whitespace on either
+                        // side is an explicit separator even when the other
+                        // side of a compact value contains ordinary colons.
+                        for (size_t i = dvStart; i < line.size(); ++i) {
+                            if (line[i] != ':' || i == dvStart ||
+                                i + 1 >= line.size()) continue;
+                            const bool leftSpace =
+                                line[i - 1] == ' ' || line[i - 1] == '\t';
+                            const bool rightSpace =
+                                line[i + 1] == ' ' || line[i + 1] == '\t';
+                            if (leftSpace && rightSpace) {
+                                description = i;
+                                break;
+                            }
+                        }
+                        bool urlDefault = false;
+                        for (size_t i = dvStart;
+                             description == std::string::npos && i < line.size(); ++i) {
+                            if (line[i] != ':') continue;
+                            const bool spaced =
+                                (i > dvStart &&
+                                 (line[i - 1] == ' ' || line[i - 1] == '\t')) ||
+                                (i + 1 < line.size() &&
+                                 (line[i + 1] == ' ' || line[i + 1] == '\t'));
+                            if (spaced) { description = i; break; }
+                            const bool urlScheme =
+                                i + 2 < line.size() &&
+                                line[i + 1] == '/' && line[i + 2] == '/';
+                            if (urlScheme) { urlDefault = true; continue; }
+                            // Port and path colons belong to a URL default.
+                            if (urlDefault) continue;
+                            const bool drivePath =
+                                i == dvStart + 1 &&
+                                ((line[dvStart] >= 'A' && line[dvStart] <= 'Z') ||
+                                 (line[dvStart] >= 'a' && line[dvStart] <= 'z')) &&
+                                i + 1 < line.size() &&
+                                (line[i + 1] == '\\' || line[i + 1] == '/');
+                            if (!drivePath) {
+                                description = i;
+                                break;
+                            }
+                        }
+                        const size_t dvEnd = description == std::string::npos
+                                                 ? line.size() : description;
+                        std::string dv = line.substr(dvStart, dvEnd - dvStart);
+                        p = description == std::string::npos ? line.size()
+                                                             : description;
                         size_t e = dv.size();
                         while (e > 0 && (dv[e - 1] == ' ' || dv[e - 1] == '\t')) --e;
                         dv.resize(e);

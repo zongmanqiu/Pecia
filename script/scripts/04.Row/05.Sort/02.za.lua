@@ -51,10 +51,11 @@ end
 local idx = {}
 for i = 1, #lines do idx[i] = i end
 table.sort(idx, function(a, b) return lines[a] < lines[b] end)
-local nl2, ne = {}, {}
-for i = #idx, 1, -1 do nl2[#nl2 + 1] = lines[idx[i]]; ne[#ne + 1] = eols[idx[i]] end
-lines, eols = nl2, ne
+local sorted = {}
+for i = #idx, 1, -1 do sorted[#sorted + 1] = lines[idx[i]] end
+lines = sorted
 
+-- Keep each row's original EOL slot fixed; only the text is sorted.
 local out = {}
 for i = 1, #lines do out[#out + 1] = lines[i] .. eols[i] end
 return table.concat(out, "")

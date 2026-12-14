@@ -27,6 +27,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <string>
 
 namespace fs = std::filesystem;
@@ -41,9 +42,10 @@ static int checks = 0;
 // ---- settings stub: only the paste-media switch is on ---------------------
 class PmSettings : public SettingsProvider {
 public:
+    bool autoIndent = false;
     bool getPasteMediaPath() const override { return true; }
     int  getTabWidth() const override { return 4; }
-    bool getAutoIndent() const override { return false; }
+    bool getAutoIndent() const override { return autoIndent; }
     bool getDetectUrls() const override { return false; }
     void getFont(int &font, int &size) const override { font = FL_COURIER; size = 12; }
     bool getHighlightCurrentLine() const override { return false; }
@@ -137,7 +139,9 @@ struct PmFixture {
     explicit PmFixture(bool saved) {
         char tmp[MAX_PATH];
         GetTempPathA(MAX_PATH, tmp);
-        dir = std::string(tmp) + "pm_test";
+        dir = std::string(tmp) + "pm_test_" +
+            std::to_string(GetCurrentProcessId()) + "_" +
+            std::to_string(GetTickCount64());
         std::error_code ec;
         fs::create_directories(fs::path(image_attach::widen(dir)), ec);
         ed = new Editor(0, 0, 400, 200, &settings);
@@ -161,6 +165,21 @@ struct PmFixture {
 
 int main() {
     setvbuf(stdout, nullptr, _IONBF, 0);
+    // This test owns and clears the REAL clipboard. A CTest RUN_SERIAL label
+    // cannot coordinate two independent CTest trees or manual test runs.
+    HANDLE clipboardLock = CreateMutexW(nullptr, FALSE,
+        L"Local\\Pecia.test_paste_media.clipboard");
+    if (!clipboardLock) {
+        std::printf("FAIL: cannot create clipboard mutex (%lu)\n", GetLastError());
+        return 1;
+    }
+    const DWORD wait = WaitForSingleObject(clipboardLock, 30000);
+    if (wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED) {
+        std::printf("FAIL: clipboard mutex wait=%lu error=%lu\n",
+                    wait, GetLastError());
+        CloseHandle(clipboardLock);
+        return 1;
+    }
     Fl::lock();
     PmFixture base(true);
     std::string srcFile = base.dir + "\\src_file.txt";
@@ -210,6 +229,73 @@ int main() {
         CHECK(got == "paste.readonly");
     }
 
+    // ---- 6. read-only Enter / auto-indent must not mutate the buffer ----
+    {
+        PmFixture ro(true);
+        ro.doc.setReadOnly(true);
+        ro.settings.autoIndent = true;
+        ro.doc.buffer()->text("  body");
+        ro.ed->insert_position(ro.doc.buffer()->length());
+        const std::string before = ro.doc.buffer()->text();
+        Fl::e_keysym = FL_Enter;
+        Fl::e_state = 0;
+        Fl::e_text = const_cast<char *>("\r");
+        Fl::e_length = 1;
+        static_cast<Fl_Text_Editor *>(ro.ed)->handle(FL_KEYBOARD);
+        Fl::e_keysym = FL_KP_Enter;
+        static_cast<Fl_Text_Editor *>(ro.ed)->handle(FL_KEYBOARD);
+        Fl::e_keysym = 0;
+        Fl::e_text = nullptr;
+        Fl::e_length = 0;
+        char *afterText = ro.doc.buffer()->text();
+        const std::string after = afterText ? afterText : "";
+        if (afterText) free(afterText);
+        CHECK(after == before);
+        ro.doc.markClean();   // fixture setup loaded text; isolate edit dirtiness
+        CHECK(!ro.doc.isDirty());
+        Fl::e_keysym = FL_Enter;
+        Fl::e_state = 0;
+        static_cast<Fl_Text_Editor *>(ro.ed)->handle(FL_KEYBOARD);
+        CHECK(!ro.doc.isDirty());
+        Fl::e_keysym = 0;
+    }
+
+    // ---- 7. same size, different bytes must not reuse attachment ----
+    {
+        PmFixture attach(true);
+        const fs::path assetDir = fs::path(image_attach::widen(attach.dir + "\\doc"));
+        std::error_code ec;
+        fs::remove_all(assetDir, ec);
+        const fs::path srcA = fs::path(image_attach::widen(attach.dir)) / "a" / "same.txt";
+        const fs::path srcB = fs::path(image_attach::widen(attach.dir)) / "b" / "same.txt";
+        fs::create_directories(srcA.parent_path(), ec);
+        fs::create_directories(srcB.parent_path(), ec);
+        { std::ofstream f(srcA, std::ios::binary | std::ios::trunc); f << "AAAA"; }
+        { std::ofstream f(srcB, std::ios::binary | std::ios::trunc); f << "BBBB"; }
+
+        attach.clearClipboard();
+        CHECK(setHdrop(srcA.wstring()));
+        CHECK(attach.ed->pasteMedia());
+        attach.clearClipboard();
+        CHECK(setHdrop(srcB.wstring()));
+        CHECK(attach.ed->pasteMedia());
+
+        const fs::path first = assetDir / "same.txt";
+        const fs::path second = assetDir / "same-1.txt";
+        CHECK(fs::exists(first, ec));
+        CHECK(fs::exists(second, ec));
+        std::ifstream inA(first, std::ios::binary);
+        std::ifstream inB(second, std::ios::binary);
+        const std::string gotA((std::istreambuf_iterator<char>(inA)),
+                               std::istreambuf_iterator<char>());
+        const std::string gotB((std::istreambuf_iterator<char>(inB)),
+                               std::istreambuf_iterator<char>());
+        CHECK(gotA == "AAAA");
+        CHECK(gotB == "BBBB");
+    }
+
     std::printf("%d checks, %d failures\n", checks, failures);
+    ReleaseMutex(clipboardLock);
+    CloseHandle(clipboardLock);
     return failures ? 1 : 0;
 }

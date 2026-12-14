@@ -5,8 +5,8 @@
 
 ---
 
-**⬇️ Scarica 1.3.0: [Gitee](https://gitee.com/qiuzongman/pecia/releases/download/1.3.0/Pecia_x64_1.3.0.zip)**
- ｜ **[GitHub](https://github.com/zongmanqiu/Pecia/releases/download/1.3.0/Pecia_x64_1.3.0.zip)**
+**⬇️ Scarica 1.3.1: [Gitee](https://gitee.com/qiuzongman/pecia/releases/download/1.3.1/Pecia_x64_1.3.1.zip)**
+ ｜ **[GitHub](https://github.com/zongmanqiu/Pecia/releases/download/1.3.1/Pecia_x64_1.3.1.zip)**
 
 > Repo: [Gitee](https://gitee.com/qiuzongman/pecia) | [GitHub](https://github.com/zongmanqiu/Pecia)
 
@@ -43,11 +43,11 @@
 ### Build (consigliata: doppio clic)
 
 ```bat
-Scarico il sorgente, poi basta un doppio clic su questo script.
-Esegue in sequenza: 1 verifica della toolchain → 2 download di 6 librerie di terze parti → 3 applicazione delle patch →
-4 cargo fetch + compilazione di due FFI Rust → 5 compilazione FLTK + CMake per i tre componenti Pecia →
-predefinito: 33 test senza finestre; PECIA_GUI_TESTS=1 esegue tutti i 37 (GUI + MCP reale).
-La durata della prima build dipende dalla rete e dalla potenza della workstation; le build successive sfruttano la cache, con compilazione incrementale + test in ~1-2 minuti.
+REM Dopo aver scaricato il sorgente, basta un doppio clic su questo script.
+REM Esegue in sequenza: 1 verifica della toolchain → 2 download di 6 librerie di terze parti → 3 applicazione delle patch →
+REM 4 cargo fetch + compilazione di due FFI Rust → 5 compilazione FLTK + CMake compila Pecia →
+REM predefinito: test senza finestre; PECIA_GUI_TESTS=1 esegue la suite completa (GUI + MCP reale).
+REM La durata della prima build dipende dalla rete e dalla potenza della workstation; le build successive sfruttano la cache, con compilazione incrementale + test in ~1-2 minuti.
 build\full.bat
 ```
 
@@ -60,13 +60,14 @@ main/
 ├── CMakeLists.txt      Regole di build (ingresso CMake)
 ├── main.cpp            Ingresso del programma
 ├── README.md           Questa documentazione (presentazione del progetto/download/interfaccia/ingresso build)
-├── docs/               Versioni del README in altre lingue (README.<lang>.md) + screenshot dell'interfaccia + intro.pptx
+├── docs/               Versioni del README in altre lingue (README.<lang>.md) + screenshot dell'interfaccia
 ├── 目录结构说明.md      Descrizione delle directory e dei moduli (da leggere obbligatoriamente prima di lavorare sul progetto)
 ├── 开发指南.md         Flusso di sviluppo/rilascio, panoramica dell'architettura e checklist pre-commit
 ├── AGENTS.md           Convenzioni di ingegneria (collaboratori/regole IA)
 ├── HISTORY.md          Cronologia delle versioni (al rilascio, aggiungere una nuova sezione di versione in alto; lasciare invariato il contenuto precedente)
 ├── LICENSE             Testo ufficiale letterale di AGPL-3.0 (UTF-8, senza BOM; i termini non devono essere modificati)
 ├── THIRD-PARTY-NOTICES.md  Avvisi sulle librerie di terze parti (nome/versione/licenza/numero di patch)
+├── licenses/           Testi delle licenze di terze parti (inclusi crate Rust)
 ├── .gitignore          Regole di esclusione del controllo di versione
 ├── .gitattributes      Regole di fine riga e attributi di testo
 ├── core/               Logica pura del core (senza UI)
@@ -93,12 +94,12 @@ main/
 | C++ | C++17 | — |
 | FLTK | 1.4.5 | https://github.com/fltk/fltk |
 | Lua | 5.5.1 | https://github.com/lua/lua |
-| PCRE2 | 10.47 | https://github.com/PCRE2Project/pcre2 |
-| md4c | 2026-09-11 (10fa4f44) | https://github.com/mity/md4c |
+| PCRE2 | 10.49 | https://github.com/PCRE2Project/pcre2 |
+| md4c | 2026-10-19 (f9e5eb23) | https://github.com/mity/md4c |
 | litehtml | 0.10 | https://github.com/litehtml/litehtml |
-| stb | 2026-08-02 (2c980bb5) | https://github.com/nothings/stb |
+| stb | 2026-12-11 (21866938) | https://github.com/nothings/stb |
 | mmdr (mermaid-rs-renderer) | 0.3.1 | crates.io (cargo) |
-| RaTeX (rendering formule, integrato) | 0.1.14 | crates.io (cargo) |
+| RaTeX (rendering formule, integrato) | 0.1.16 | crates.io (cargo) |
 | Rust | ≥ 1.85 | https://rustup.rs |
 | Build | CMake + NMake Makefiles + MSVC | — |
 

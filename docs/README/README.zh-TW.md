@@ -5,8 +5,8 @@
 
 ---
 
-**⬇️ 下載 1.3.0: [Gitee](https://gitee.com/qiuzongman/pecia/releases/download/1.3.0/Pecia_x64_1.3.0.zip)**
- ｜ **[GitHub](https://github.com/zongmanqiu/Pecia/releases/download/1.3.0/Pecia_x64_1.3.0.zip)**
+**⬇️ 下載 1.3.1: [Gitee](https://gitee.com/qiuzongman/pecia/releases/download/1.3.1/Pecia_x64_1.3.1.zip)**
+ ｜ **[GitHub](https://github.com/zongmanqiu/Pecia/releases/download/1.3.1/Pecia_x64_1.3.1.zip)**
 
 > 主倉: [Gitee](https://gitee.com/qiuzongman/pecia) | [GitHub](https://github.com/zongmanqiu/Pecia)
 
@@ -50,7 +50,7 @@
 REM 下載原始碼後，只需按兩下這一個腳本。
 REM 它按順序跑完：1 體檢工具鏈 → 2 下載 6 個第三方庫 → 3 套用補丁 →
 REM 4 cargo fetch + 編兩個 Rust FFI → 5 編 FLTK + CMake 編 Pecia →
-REM 預設 33 項無視窗檢查；設 PECIA_GUI_TESTS=1 執行全部 37 項（GUI + 真實 MCP）。
+REM 預設執行無視窗檢查；設 PECIA_GUI_TESTS=1 執行完整檢查（GUI + 真實 MCP）。
 REM 首次耗時取決於網路與機器；之後複用快取，增量編譯 + 測試約 1-2 分鐘。
 build\full.bat
 ```
@@ -64,13 +64,14 @@ main/
 ├── CMakeLists.txt      建構規則（CMake 入口）
 ├── main.cpp            程式入口
 ├── README.md           本文檔(專案介紹/下載/界面/建構入口)
-├── docs/               其他語言的 README(README.<語言>.md) + 介面截圖 + intro.pptx
+├── docs/               其他語言的 README(README.<語言>.md) + 介面截圖
 ├── 目录结构说明.md      目錄與模組規範（接手必讀）
 ├── 开发指南.md         開發/發版流程、架構速覽與提交前檢查清單
 ├── AGENTS.md           工程慣例（協作者/AI 規則）
 ├── HISTORY.md          版本歷史（發版時於頂部新增版本區段；舊內容保持不變）
 ├── LICENSE             AGPL-3.0 官方原文逐字版（UTF-8、無 BOM；條款不得修改）
 ├── THIRD-PARTY-NOTICES.md  第三方函式庫聲明（名稱/版本/授權/修補數量）
+├── licenses/           第三方授權全文（含 Rust crate 授權彙總）
 ├── .gitignore          版本控制忽略規則
 ├── .gitattributes      換行與文字屬性規則
 ├── core/               核心純邏輯（無 UI）
@@ -97,12 +98,12 @@ main/
 | C++ | C++17 | — |
 | FLTK | 1.4.5 | https://github.com/fltk/fltk |
 | Lua | 5.5.1 | https://github.com/lua/lua |
-| PCRE2 | 10.47 | https://github.com/PCRE2Project/pcre2 |
-| md4c | 2026-09-11 (10fa4f44) | https://github.com/mity/md4c |
+| PCRE2 | 10.49 | https://github.com/PCRE2Project/pcre2 |
+| md4c | 2026-10-19 (f9e5eb23) | https://github.com/mity/md4c |
 | litehtml | 0.10 | https://github.com/litehtml/litehtml |
-| stb | 2026-08-02 (2c980bb5) | https://github.com/nothings/stb |
+| stb | 2026-12-11 (21866938) | https://github.com/nothings/stb |
 | mmdr (mermaid-rs-renderer) | 0.3.1 | crates.io (cargo) |
-| RaTeX (公式渲染，內建) | 0.1.14 | crates.io (cargo) |
+| RaTeX (公式渲染，內建) | 0.1.16 | crates.io (cargo) |
 | Rust | ≥ 1.85 | https://rustup.rs |
 | 建構 | CMake + NMake Makefiles + MSVC | — |
 

@@ -67,9 +67,27 @@
 --!pui.text.vi = Văn bản
 -- ==/Meta==
 
--- 插入脚注引用 [^label] 与其定义行。md4c 渲染时定义会自动移到文末，
--- 定义写在哪里都行；有选区时选区作为引用处的说明文字保留在原文。
+-- 插入脚注引用 [^label] 与其定义行。md4c 渲染时定义会自动移到文末。
+-- 不使用 return：无选区时 return 会替换整篇文档。选区文字原样保留在
+-- 引用前；定义追加到文末，避免截断引用点之后的正文。
 
 local label = params.label or "1"
 local text = params.text or ""
-return "[^" .. label .. "]\n\n[^" .. label .. "]: " .. text
+local reference = "[^" .. label .. "]"
+
+-- replace_selection 在有选区时替换选区，无选区时插入光标处；两种情况
+-- 都把 input 放回去，确保所选正文不丢失。
+editor:replace_selection(input .. reference)
+local referenceEnd = editor:get_cursor()
+
+-- set_cursor 会把越界位置钳制到缓冲区末尾；INT_MAX 对应当前缓冲区上限。
+editor:set_cursor(2147483647)
+editor:replace_selection("\n\n[^" .. label .. "]: " .. text)
+local definitionEnd = editor:get_cursor()
+
+-- 已填写脚注正文时回到引用处；空正文则留在文末定义的冒号后以便输入。
+if text == "" then
+    editor:set_cursor(definitionEnd)
+else
+    editor:set_cursor(referenceEnd)
+end

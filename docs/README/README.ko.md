@@ -5,8 +5,8 @@
 
 ---
 
-**⬇️ 다운로드 1.3.0: [Gitee](https://gitee.com/qiuzongman/pecia/releases/download/1.3.0/Pecia_x64_1.3.0.zip)**
- ｜ **[GitHub](https://github.com/zongmanqiu/Pecia/releases/download/1.3.0/Pecia_x64_1.3.0.zip)**
+**⬇️ 다운로드 1.3.1: [Gitee](https://gitee.com/qiuzongman/pecia/releases/download/1.3.1/Pecia_x64_1.3.1.zip)**
+ ｜ **[GitHub](https://github.com/zongmanqiu/Pecia/releases/download/1.3.1/Pecia_x64_1.3.1.zip)**
 
 > 저장소: [Gitee](https://gitee.com/qiuzongman/pecia) | [GitHub](https://github.com/zongmanqiu/Pecia)
 
@@ -45,8 +45,8 @@
 ```bat
 REM 소스 코드를 다운로드한 후 이 스크립트 하나만 더블클릭하면 됩니다.
 REM 순서대로 실행됩니다: 1 도구 체인 검사 → 2 서드파티 라이브러리 6개 다운로드 → 3 패치 적용 →
-REM 4 cargo fetch + Rust FFI 2개 컴파일 → 5 FLTK 컴파일 + CMake로 Pecia 3종 세트 컴파일 →
-REM 기본은 창 없는 33개 검사, PECIA_GUI_TESTS=1이면 GUI와 실제 MCP를 포함한 37개를 실행합니다.
+REM 4 cargo fetch + Rust FFI 2개 컴파일 → 5 FLTK 컴파일 + CMake로 Pecia 컴파일 →
+REM 기본은 창 없는 검사, PECIA_GUI_TESTS=1이면 GUI와 실제 MCP를 포함한 전체를 실행합니다.
 REM 최초 소요 시간은 네트워크와 컴퓨터 사양에 따라 다릅니다; 이후 캐시를 재사용하여
 REM 증분 컴파일 + 테스트 시 약 1-2분 소요.
 build\full.bat
@@ -61,13 +61,14 @@ main/
 ├── CMakeLists.txt      빌드 규칙(CMake 진입점)
 ├── main.cpp            프로그램 진입점
 ├── README.md           본 문서(프로젝트 소개/다운로드/인터페이스/빌드 입문)
-├── docs/               다른 언어 README(README.<lang>.md) + 인터페이스 스크린샷 + intro.pptx
+├── docs/               다른 언어 README(README.<lang>.md) + 인터페이스 스크린샷
 ├── 目录结构说明.md      디렉토리 및 모듈 사양(인수 인계 시 필독)
 ├── 开发指南.md         개발/릴리스 절차, 아키텍처 개요 및 커밋 전 체크리스트
 ├── AGENTS.md           엔지니어링 규약(협업자/AI 규칙)
 ├── HISTORY.md          버전 기록(릴리스 시 상단에 새 버전 섹션 추가, 기존 내용은 변경하지 않음)
 ├── LICENSE             AGPL-3.0 공식 원문 그대로(UTF-8, BOM 없음, 조항 수정 금지)
 ├── THIRD-PARTY-NOTICES.md  서드파티 라이브러리 고지(이름/버전/라이선스/패치 수)
+├── licenses/           서드파티 라이선스 텍스트(Rust crate 포함)
 ├── .gitignore          버전 관리 무시 규칙
 ├── .gitattributes      줄 끝과 텍스트 속성 규칙
 ├── core/               핵심 순수 로직(UI 없음)
@@ -94,12 +95,12 @@ main/
 | C++ | C++17 | — |
 | FLTK | 1.4.5 | https://github.com/fltk/fltk |
 | Lua | 5.5.1 | https://github.com/lua/lua |
-| PCRE2 | 10.47 | https://github.com/PCRE2Project/pcre2 |
-| md4c | 2026-09-11 (10fa4f44) | https://github.com/mity/md4c |
+| PCRE2 | 10.49 | https://github.com/PCRE2Project/pcre2 |
+| md4c | 2026-10-19 (f9e5eb23) | https://github.com/mity/md4c |
 | litehtml | 0.10 | https://github.com/litehtml/litehtml |
-| stb | 2026-08-02 (2c980bb5) | https://github.com/nothings/stb |
+| stb | 2026-12-11 (21866938) | https://github.com/nothings/stb |
 | mmdr (mermaid-rs-renderer) | 0.3.1 | crates.io (cargo) |
-| RaTeX (수식 렌더링, 내장) | 0.1.14 | crates.io (cargo) |
+| RaTeX (수식 렌더링, 내장) | 0.1.16 | crates.io (cargo) |
 | Rust | ≥ 1.85 | https://rustup.rs |
 | 빌드 | CMake + NMake Makefiles + MSVC | — |
 

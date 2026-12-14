@@ -208,12 +208,44 @@ static void test_production_keeps_the_clamp() {
     }
 }
 
+// 6. A grouped transaction must redo atomically as well as undo atomically.
+//    Undo pushes one generated redo action per primitive event. Those events
+//    must inherit the original group flag; otherwise redo() stops after the
+//    first event and leaves the transaction half re-applied.
+static void test_grouped_transaction_redo_is_atomic() {
+    Fl_Text_Buffer buf;
+    buf.text("one two three");
+    buf.undo_begin();
+    buf.replace(0, 3, "111");
+    buf.replace(4, 7, "222");
+    buf.replace(8, 13, "333");
+    buf.undo_end();
+
+    CHECK(buf.text() != nullptr && std::strcmp(buf.text(), "111 222 333") == 0);
+    CHECK(buf.undo());
+    char *text = buf.text();
+    CHECK(text != nullptr && std::strcmp(text, "one two three") == 0);
+    free(text);
+
+    CHECK(buf.redo());
+    text = buf.text();
+    CHECK(text != nullptr && std::strcmp(text, "111 222 333") == 0);
+    free(text);
+
+    // The regenerated undo transaction must remain grouped too.
+    CHECK(buf.undo());
+    text = buf.text();
+    CHECK(text != nullptr && std::strcmp(text, "one two three") == 0);
+    free(text);
+}
+
 int main() {
     test_fltk_hang_exists();
     test_clamped_calls_safe_on_empty();
     test_clamped_line_calls_safe_on_empty();
     test_clamp_does_not_affect_normal_buffer();
     test_production_keeps_the_clamp();
+    test_grouped_transaction_redo_is_atomic();
     fprintf(stderr, "%s\n", g_failures == 0 ? "ALL PASS" : "FAILURES");
     return g_failures == 0 ? 0 : 1;
 }

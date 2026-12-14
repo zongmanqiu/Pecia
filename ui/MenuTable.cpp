@@ -74,7 +74,7 @@ Fl_Menu_Item g_menu[] = {
     { "Cut",           FL_COMMAND | 'x',      MainWindow::cbCut,        nullptr },
     { "Copy",          FL_COMMAND | 'c',      MainWindow::cbCopy,       nullptr },
     { "Paste",         FL_COMMAND | 'v',      MainWindow::cbPaste,      nullptr },
-    { "Delete",        FL_Delete,           MainWindow::cbDelete,      nullptr },
+    { "Delete",        FL_Delete,           MainWindow::cbDelete,      nullptr, FL_MENU_DIVIDER },
     { "Select All",    FL_COMMAND | 'a',      MainWindow::cbSelectAll,  nullptr, FL_MENU_DIVIDER },
     { "Find...",       FL_COMMAND | 'f',      MainWindow::cbFind,       nullptr },
     { "Find Next",     FL_F + 3,              MainWindow::cbFindNext,   nullptr },

@@ -16,6 +16,7 @@
 
 #include <FL/Fl.H>
 
+#include <atomic>
 #include <functional>
 #include <memory>
 #include <string>
@@ -28,9 +29,9 @@ class HoverButton;
 class Fl_Box;
 class Fl_Group;
 class Fl_Progress;
-class Fl_Text_Buffer;
-class ThemedTextDisplay;
 class SettingsChoice;
+class MyContainer;    // mdview: litehtml document container
+class ViewWidget;     // mdview: renders HTML through litehtml
 
 class UpdateDialog : public DialogBase {
 public:
@@ -48,6 +49,9 @@ private:
     void startCheck();
     void applyCheckResult(const UpdateCheckResult &r);
     void startDownload();
+    void launchDownloadedUpdate(const std::string &batPath,
+                                const std::string &zipPath);
+    void retryLastLaunch();
 
     void setStatus(const char *text);
     void renderManifest(const UpdateManifest &m);   // version fields + changelog
@@ -79,13 +83,19 @@ private:
     bool                   m_busy = false;  // a worker thread owns the UI
     bool                   m_canInstall = false;
     std::shared_ptr<bool>  m_alive = std::make_shared<bool>(true);
+    std::shared_ptr<std::atomic<bool>> m_downloadCancel;
+    std::string m_lastBatPath;
+    std::string m_lastZipPath;
 
     Fl_Box          *m_status    = nullptr;
     Fl_Box          *m_curVer    = nullptr;
     Fl_Box          *m_mfVer     = nullptr;
     SettingsChoice  *m_source    = nullptr;
-    ThemedTextDisplay *m_notes   = nullptr;
-    Fl_Text_Buffer  *m_notesBuf  = nullptr;
+    // Full Markdown rendering via the same md4c -> HTML -> litehtml chain as
+    // the editor's preview pane. Notes are pure text (no images), so we use
+    // the synchronous ViewWidget directly - no PreviewPanel worker thread.
+    std::shared_ptr<MyContainer> m_notesContainer;
+    ViewWidget      *m_notes     = nullptr;
     Fl_Progress     *m_bar       = nullptr;   // gauge, visible only mid-transfer
     int              m_statusY  = 0;        // status row's y, for the resize
     HoverButton     *m_btnRefresh  = nullptr;

@@ -160,15 +160,28 @@ void MainWindow::cbOpen(Fl_Widget * /*w*/, void *data) {
     PWSTR pszPath = nullptr;
     hr = psiResult->GetDisplayName(SIGDN_FILESYSPATH, &pszPath);
     if (SUCCEEDED(hr) && pszPath) {
-        char chosen[FL_PATH_MAX];
-        WideCharToMultiByte(CP_UTF8, 0, pszPath, -1, chosen, FL_PATH_MAX, nullptr, nullptr);
+        // IFileDialog can return paths longer than FL_PATH_MAX. Convert by
+        // measured length so truncation never opens a different file.
+        const int needed = WideCharToMultiByte(CP_UTF8, 0, pszPath, -1,
+                                                nullptr, 0, nullptr, nullptr);
+        std::string chosen;
+        if (needed > 0) {
+            chosen.assign(static_cast<size_t>(needed), '\0');
+            if (WideCharToMultiByte(CP_UTF8, 0, pszPath, -1, &chosen[0],
+                                    needed, nullptr, nullptr) > 0) {
+                chosen.resize(static_cast<size_t>(needed - 1));
+            } else {
+                chosen.clear();
+            }
+        }
         CoTaskMemFree(pszPath);
 
-        char dirBuf[FL_PATH_MAX];
-        fl_strlcpy(dirBuf, chosen, FL_PATH_MAX);
-        const char *p = fl_filename_name(dirBuf);
-        if (p) { dirBuf[p - dirBuf] = 0; self->m_cfg->setLastDir(dirBuf); }
-        self->openFile(chosen);
+        if (!chosen.empty()) {
+            const size_t slash = chosen.find_last_of("\\/");
+            if (slash != std::string::npos)
+                self->m_cfg->setLastDir(chosen.substr(0, slash).c_str());
+            self->openFile(chosen.c_str());
+        }
     }
     psiResult->Release();
     pfd->Release();
@@ -366,9 +379,11 @@ static std::string selected_trimmed(Fl_Text_Buffer *buf)
     if (!buf) return {};
     // selection_text() 每次调用都会 malloc 一块；只调一次并复用结果，
     // 否则第一次判空拿到的那块永远没人释放。
+    int start = 0, end = 0;
+    if (!buf->selection_position(&start, &end) || end <= start) return {};
     char *raw = buf->selection_text();
     if (!raw) return {};
-    std::string s = raw;
+    std::string s(raw, static_cast<size_t>(end - start));
     ::free((void *)raw);   // selection_text() returns malloc'd memory
     size_t b = s.find_first_not_of(" \t\r\n");
     if (b == std::string::npos) return {};
@@ -413,9 +428,10 @@ void MainWindow::cbSearchSelection(Fl_Widget * /*w*/, void *data) {
     ShellExecuteW(nullptr, L"open", widen(url).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
 }
 
-// 选中内容直接发给 AI：自动确保 AI 窗口运行，通过推送管道把选中文本
-// 原样送达，AI 窗口收到后自动发送（并解除主窗口选中，内容不删除）。
-// 与"搜索选中内容"不同：不加工内容、不选搜索引擎——选中即消息。
+// 选中内容"引用到 AI"：把选区放进 AI 输入框待发送，**不自动发请求、不清空
+// 选区**。用户还没说要翻译、润色还是总结，直接把原文当 user 消息发出是错误的
+// 默认（报告 P0）。 AI 栏按需打开（幂等），输入框追加在已有文字之后；用户写
+// 好指令自己点发送。与"搜索选中内容"的区别：这里不加工内容、不选搜索引擎。
 void MainWindow::cbSendToAi(Fl_Widget * /*w*/, void *data) {
     MainWindow *self = static_cast<MainWindow *>(data);
     if (!self) return;
@@ -423,8 +439,7 @@ void MainWindow::cbSendToAi(Fl_Widget * /*w*/, void *data) {
     if (!tab || !tab->doc) return;
     std::string sel = selected_trimmed(tab->doc->buffer());
     if (sel.empty()) return;
-    if (self->sendToAiChat(sel, nullptr))
-        self->clearSelection(nullptr);   // 消息已入列：选区使命完成，清掉
+    self->quoteToAiChat(sel);            // 保留选区：原文还在，可继续引用或改写
 }
 
 // 把文本交给 AI 窗口。**文件即状态**：直接把文本作为一条 user 记录追加进
@@ -437,6 +452,13 @@ std::wstring MainWindow::aiChatLogPath() const {
 }
 
 bool MainWindow::sendToAiChat(const std::string &text, std::string *errMsg) {
+    return sendToAiChatWithOffset(text, errMsg, nullptr);
+}
+
+bool MainWindow::sendToAiChatWithOffset(const std::string &text,
+                                        std::string *errMsg,
+                                        long long *offsetOut) {
+    if (offsetOut) *offsetOut = -1;
     if (text.empty()) {
         if (errMsg) *errMsg = "empty text";
         return false;
@@ -450,15 +472,14 @@ bool MainWindow::sendToAiChat(const std::string &text, std::string *errMsg) {
              st.wHour, st.wMinute, st.wSecond);
     std::string block = ai_chat_log::serializeTurn("user", ts, text);
     const std::wstring logPath = aiChatLogPath();
-    FILE *f = _wfopen(logPath.c_str(), L"ab");
-    if (!f) {
-        if (errMsg) *errMsg = "cannot open chat log";
+    long long before = 0;
+    if (!ai_chat_log::appendBlockChecked(logPath, block, &before, nullptr)) {
+        if (errMsg) *errMsg = "cannot append chat log (lock, disk full or short write)";
         opLog("sendtoai: log append FAILED");
         return false;
     }
-    fwrite(block.data(), 1, block.size(), f);
-    fclose(f);
-    opLog("sendtoai: appended to chat log");
+    if (offsetOut) *offsetOut = before;
+    opLog("sendtoai: appended to chat log at %lld", before);
 
     // m025: the AI window is in-process; opening it lets its log poller
     // pick the appended turn up immediately.
@@ -703,9 +724,8 @@ void MainWindow::applySettings(Config &cfg) {
         m_baseFontSize = fontSize;
         m_editorFontSize = fontSize;
         m_cfg->setEditorZoomSize(0);
-        // 基准字号变了，预览比例 = 字号/基准字号 也随之改变（新基准下就是
-        // 1.0）；不调用的话预览会停在旧比例，字号与编辑区不一致。
-        syncPreviewFontScale();
+        // Preview scale is synced after all editors receive the new size
+        // below; syncing here would compute from the old editor textsize().
     }
     bool ln = cfg.getLineNumbers();
     bool wrap = cfg.getWrap();
@@ -726,6 +746,10 @@ void MainWindow::applySettings(Config &cfg) {
         t.editor->redraw();
     }
     if (ln) updateLinenumberWidth();
+    // All editor text sizes and the new base are now consistent; only here
+    // may the preview ratio be derived from them. This also keeps the call
+    // when the base did not change but Settings applied another font size.
+    syncPreviewFontScale();
 
     // Apply theme.
     char scheme[32];
@@ -902,8 +926,6 @@ void MainWindow::cbModify(int pos, int nInserted, int nDeleted,
             if (self->m_cfg->getHighlightCurrentLine()) {
                 t2->editor->syncLineHighlightBuffer(pos, nInserted, nDeleted);
             } else {
-                // While line highlighting is off, the style buffer still
-                // exists (created on-demand) — refresh URL highlights.
                 t2->editor->refreshUrlHighlight(pos, nInserted, nDeleted);
             }
         }
@@ -929,6 +951,19 @@ void MainWindow::cbModify(int pos, int nInserted, int nDeleted,
 void MainWindow::cbWindowClose(Fl_Widget * /*w*/, void *data) {
     MainWindow *self = static_cast<MainWindow *>(data);
     if (!self) return;
+
+    // Persist geometry/menu state. A failed write (read-only directory, locked
+    // file) is reported, but it must not trap the user: refusing to close left
+    // the only way out as killing the process. Settings are lost either way, so
+    // tell the user once and continue with the normal close flow.
+    self->saveSettings();
+    if (self->m_cfg && !self->m_cfg->lastSaveError().empty()) {
+        self->reportConfigSaveFailure();
+        ConfirmDialog(I18n::get("error.title"),
+                      I18n::get("status.configsavefailed"),
+                      I18n::get("dlg.ok"), nullptr, nullptr,
+                      &self->m_theme, self->m_cfg->getUiFontSize()).run();
+    }
 
     // Walk through all tabs. For each dirty one, switch to it so the
     // user sees what they're being asked about, then prompt.
@@ -956,7 +991,31 @@ void MainWindow::cbWindowClose(Fl_Widget * /*w*/, void *data) {
         }
         // r == 1 -> Don't Save, continue（按钮顺序：Save=0 / Don't Save=1 / Cancel=2）
     }
-    for (int i : retireAfterExit) self->retireDraft(self->m_tabsList[i]);
+    bool draftRetireFailed = false;
+    for (int i : retireAfterExit) {
+        if (!self->retireDraft(self->m_tabsList[i])) {
+            draftRetireFailed = true;
+            break;
+        }
+    }
+    if (draftRetireFailed) {
+        // Some earlier tabs may already have had their draft ids cleared.
+        // Mark every still-dirty unnamed tab for an immediate rewrite before
+        // aborting exit, so no surviving document loses crash protection.
+        for (Tab &tab : self->m_tabsList) {
+            if (tab.doc && tab.doc->isDirty() && !tab.doc->filePath()[0]) {
+                tab.draftId.clear();
+                tab.draftContentRev = 0;
+                tab.draftSavePending = true;
+            }
+        }
+        self->saveUnnamedDrafts();
+        ConfirmDialog(I18n::get("error.title"),
+                      I18n::get("status.draftfailed"),
+                      I18n::get("dlg.ok"), nullptr, nullptr,
+                      &self->m_theme, self->m_cfg->getUiFontSize()).run();
+        return;
+    }
     Fl::hide_all_windows();
 }
 

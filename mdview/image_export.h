@@ -14,6 +14,11 @@ using RemoteFetchFn = bool (*)(const std::string& url, const std::string& dest);
 
 RemoteFetchFn default_remote_fetch();
 
+// Hard cap for one downloaded image response (32 MiB). This bounds both the
+// WinHTTP receive loop and disk staging; Content-Length is checked before
+// creating the destination and actual bytes are checked again while reading.
+constexpr unsigned long long kMaxRemoteImageBytes = 32ull * 1024 * 1024;
+
 // URL → 本地文件名（沿用URL 里的原始文件名与真实扩展名，如
 // "https://x/result.png" → "result.png"）。URL 本身没有可用名字时退回
 // "image_<hash><ext>"。哈希前缀 "image_" 极少出现，仅作兜底。
@@ -29,6 +34,24 @@ std::string remote_image_file_name(const std::string& url);
 class RemoteImageNameAllocator {
 public:
     std::string assign(const std::string& url);
+    // Reserve a local/generated asset name as already taken. Used before
+    // remote assignment so logo.png copied from the document cannot be
+    // overwritten by https://other.example/logo.png. Returns false on a
+    // duplicate reservation. Names are compared case-insensitively on Windows.
+    bool reserve(const std::string& name);
+    // Record every regular file already present in build_dir. A basename from
+    // this scan is a collision guard, NOT proof that a remote URL owns the
+    // file; allowUrlBase() must not release it.
+    void reserveDirectory(const std::string& dir);
+    // Retained for call-order compatibility. Existing URL mappings are
+    // protected here; directory/local/explicit reservations are never
+    // released merely because a URL has the same basename.
+    void allowUrlBase(const std::string& url);
+    // Reserve a document-relative local image reference only when it maps to
+    // the output root. Nested paths keep their directories and do not claim
+    // the same basename at the root. Dot segments are normalized lexically.
+    void reserveLocalReference(const std::string& reference);
+    bool isTaken(const std::string& name) const;
     void clear();
     // Stable copy for an asynchronous export. The live allocator may be
     // cleared by a later preview refresh; the export must keep the names that
@@ -38,14 +61,18 @@ private:
     mutable std::mutex m_mutex;
     std::map<std::string, std::string> m_byUrl;
     std::vector<std::string> m_taken;
+    std::vector<std::string> m_explicitNames;
+    std::vector<std::string> m_localNames;
+    static std::string key(const std::string& name);
 };
 
-// 双击预览里的图片 → 交给系统默认程序之前必须过这张白名单。
-// 只放行预览本身能解码的扩展名（png/jpg/jpeg/gif/svg/webp/bmp/ico/avif），
-// 判定与 remote_image_file_name 共用同一个 url_image_ext：URL 的 ?query /
-// #fragment 会被忽略，目录里带点但不是文件名（"dir.png/"）不算。
-// 不通过 = 文档里写了什么路径都不会被 ShellExecute 执行（例如 ![](x.exe)）。
+// 预览可识别/可解码的图片扩展名（png/jpg/jpeg/gif/svg/webp/bmp/ico/avif），
+// 忽略 URL ?query / #fragment。保留旧名称供现有测试与悬停命中使用。
 bool is_openable_image_name(const std::string& url_or_path);
+bool is_preview_image_name(const std::string& url_or_path);
+// 双击后交给系统默认程序的更严格白名单：SVG 被排除，因为外部浏览器/看图器
+// 可能执行其中活动内容；内嵌 resvg 预览不受影响。
+bool is_external_openable_image_name(const std::string& url_or_path);
 
 // ---------------------------------------------------------------------------
 // Persistent remote-image byte cache (preview fetch layer only)

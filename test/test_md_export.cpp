@@ -44,6 +44,14 @@ static std::atomic<bool> g_asyncFetchEntered{false};
 // 产物目录里、用 URL 原始文件名（见 remote_image_file_name）。测试要做的
 // 是在 g_build 里预置一个该名字的文件，模拟"渲染时已下载好"，然后断言
 // localize_remote_images 复用它、不触网、也不改名。
+static std::shared_ptr<RemoteImageNameAllocator> owned_url_allocator(
+    const std::string& url)
+{
+    auto allocator = std::make_shared<RemoteImageNameAllocator>();
+    allocator->assign(url);
+    return allocator;
+}
+
 static std::string dest_path(const std::string& url)
 {
     const std::string name = remote_image_file_name(url);
@@ -120,7 +128,8 @@ static void test_cache_hit_is_localized()
     write_cache(url, payload);
 
     std::string html = page("<img src=\"" + url + "\" alt=\"p\">");
-    localize_remote_images(html, g_build.string());
+    localize_remote_images(html, g_build.string(), nullptr, false, nullptr,
+                           owned_url_allocator(url));
 
     std::string local = only_png_in(g_build);
     CHECK(!local.empty());
@@ -154,7 +163,7 @@ static void test_cache_miss_keeps_url()
 static bool fake_fetch(const std::string& url, const std::string& dest)
 {
     ++g_fetchCount;
-    if (url.rfind("https://ok.invalid/", 0) != 0) return false;
+    if (_strnicmp(url.c_str(), "https://ok.invalid/", 19) != 0) return false;
     std::ofstream f(dest, std::ios::binary);
     f << "FETCHED";
     return true;
@@ -204,7 +213,8 @@ static void test_force_refresh_replaces_stale_remote_image()
     write_cache(url, "STALE");
 
     std::string html = page("<img src=\"" + url + "\"><img src=\"" + url + "\">");
-    localize_remote_images(html, g_build.string(), &fake_fetch, true);
+    localize_remote_images(html, g_build.string(), &fake_fetch, true, nullptr,
+                           owned_url_allocator(url));
 
     CHECK(g_fetchCount == 1);
     CHECK(read_all(dest_path(url)) == "FETCHED");
@@ -256,7 +266,8 @@ static void test_escaped_url_and_svg_extension()
     write_cache(url, "<svg/>");
 
     std::string html = page("<img src=\"https://md-export-test.invalid/b.svg?x=1&amp;y=2\">");
-    localize_remote_images(html, g_build.string());
+    localize_remote_images(html, g_build.string(), nullptr, false, nullptr,
+                           owned_url_allocator(url));
 
     std::string local = only_ext_in(g_build, ".svg");
     CHECK(!local.empty());
@@ -291,7 +302,8 @@ static void test_repeated_image_rewritten()
     write_cache(url, "PNG2");
 
     std::string html = page("<img src=\"" + url + "\"><p>x</p><img src=\"" + url + "\">");
-    localize_remote_images(html, g_build.string());
+    localize_remote_images(html, g_build.string(), nullptr, false, nullptr,
+                           owned_url_allocator(url));
 
     std::string local = only_png_in(g_build);
     CHECK(!local.empty());
@@ -387,7 +399,8 @@ static void test_count_remote_image_srcs()
     // And it must agree with the post-localization state of the document.
     make_build_dir();
     write_cache(a, "AAA");
-    localize_remote_images(html, g_build.string());
+    localize_remote_images(html, g_build.string(), nullptr, false, nullptr,
+                           owned_url_allocator(a));
     CHECK(count_remote_image_srcs(html) == 1);   // only b (no cache) remains
 
     fs::remove_all(g_build);
@@ -410,6 +423,12 @@ static void test_openable_image_name()
     CHECK(!is_openable_image_name("https://x.test/run.png.exe"));
     CHECK(!is_openable_image_name("https://x.test/dir.png/"));   // 目录名不是文件
     CHECK(!is_openable_image_name("noextension"));
+
+    // Embedded preview may render SVG, but double-click must not hand an
+    // active SVG document to the system browser/script host.
+    CHECK(!is_external_openable_image_name("https://x.test/a.svg"));
+    CHECK(!is_external_openable_image_name("C:\\docs\\img\\a.svg#x"));
+    CHECK(is_external_openable_image_name("https://x.test/a.png"));
 }
 
 static void test_remote_img_quoting_case_and_shared_allocator()
@@ -457,6 +476,105 @@ static void test_remote_name_allocator_snapshot_isolates_export()
     fs::remove_all(g_build);
 }
 
+static void test_local_logo_wins_before_and_after_remote()
+{
+    for (int order = 0; order < 2; ++order) {
+        make_build_dir();
+        write_cache("https://ok.invalid/remote/logo.png", "REMOTE-STALE");
+        const std::string remote = "https://ok.invalid/remote/logo.png";
+        const std::string local = "logo.png";
+        const std::string body = order == 0
+            ? "<img src=\"" + local + "\"><img src=\"" + remote + "\">"
+            : "<img src=\"" + remote + "\"><img src=\"" + local + "\">";
+        std::string html = page(body);
+        localize_remote_images(html, g_build.string(), &fake_fetch, true);
+        CHECK(html.find("src=\"logo.png\"") != std::string::npos);
+        CHECK(html.find("logo_2.png") != std::string::npos);
+        // The pre-existing logo.png stands in for the document's local image
+        // copied into the output directory. The remote refresh must not
+        // overwrite it, and instead writes logo_2.png.
+        CHECK(read_all(g_build / "logo_2.png") == "FETCHED");
+        fs::remove_all(g_build);
+    }
+}
+
+static void test_pre_mapped_remote_logo_yields_to_local()
+{
+    for (int order = 0; order < 2; ++order) {
+        make_build_dir();
+        const std::string remote = "https://ok.invalid/remote/logo.png";
+        const std::string local = "logo.png";
+        auto names = std::make_shared<RemoteImageNameAllocator>();
+        // Simulate a preview that assigned the remote basename before export.
+        CHECK(names->assign(remote) == "logo.png");
+        auto exportNames = names->fork();
+        {
+            std::ofstream f(g_build / "logo.png", std::ios::binary);
+            f << "LOCAL-LOGO";
+        }
+        const std::string body = order == 0
+            ? "<img src=\"" + local + "\"><img src=\"" + remote + "\">"
+            : "<img src=\"" + remote + "\"><img src=\"" + local + "\">";
+        std::string html = page(body);
+        localize_remote_images(html, g_build.string(), &fake_fetch, true,
+                               nullptr, exportNames);
+
+        const std::string localRef = "src=\"logo.png\"";
+        const std::string remoteRef = "src=\"logo_2.png\"";
+        CHECK(html.find(localRef) != std::string::npos);
+        CHECK(html.find(remoteRef) != std::string::npos);
+        CHECK(html.find(localRef) == html.rfind(localRef));
+        CHECK(read_all(g_build / "logo.png") == "LOCAL-LOGO");
+        CHECK(read_all(g_build / "logo_2.png") == "FETCHED");
+        fs::remove_all(g_build);
+    }
+}
+
+static void test_entity_encoded_remote_srcs()
+{
+    const std::string dec = "&#104;ttps://ok.invalid/entity-dec.png";
+    const std::string hex = "&#x68;ttps://ok.invalid/entity-hex.png";
+    // The digit run ends at ':' so HTML5's omitted-semicolon rule applies.
+    const std::string noSemi = "https&#58//ok.invalid/entity-nosemi.png";
+    const std::string upper = "HTTPS://ok.invalid/entity-upper.png";
+    CHECK(count_remote_image_srcs("<img src=\"" + dec + "\">") == 1);
+    CHECK(count_remote_image_srcs("<img src='" + hex + "'>") == 1);
+    CHECK(count_remote_image_srcs("<img src=\"" + noSemi + "\">") == 1);
+    CHECK(count_remote_image_srcs("<img src=\"" + upper + "\">") == 1);
+
+    make_build_dir();
+    std::string html = page("<img src=\"" + dec + "\"><img src=\"" + dec +
+                            "\"><img src=\"" + hex + "\"><img src=\"" + noSemi +
+                            "\"><img src=\"" + upper + "\">");
+    localize_remote_images(html, g_build.string(), &fake_fetch, true);
+    CHECK(count_remote_image_srcs(html) == 0);
+    CHECK(html.find("entity-dec.png") != std::string::npos);
+    CHECK(html.find("entity-hex.png") != std::string::npos);
+    CHECK(html.find("entity-nosemi.png") != std::string::npos);
+    CHECK(html.find("entity-upper.png") != std::string::npos);
+    fs::remove_all(g_build);
+}
+
+static void test_percent_encoded_image_names()
+{
+    CHECK(remote_image_file_name("https://ok.invalid/a/%6Cogo.png") == "logo.png");
+    CHECK(remote_image_file_name("https://ok.invalid/a/logo%2Epng") == "logo.png");
+    const std::string encodedSlash =
+        remote_image_file_name("https://ok.invalid/a%2Fb%2Fc.png");
+    CHECK(!encodedSlash.empty());
+    CHECK(encodedSlash.find('/') == std::string::npos);
+    CHECK(encodedSlash.find('\\') == std::string::npos);
+    CHECK(encodedSlash.find(':') == std::string::npos);
+
+    make_build_dir();
+    const std::string url = "https://ok.invalid/a/%6Cogo%2Epng";
+    std::string html = page("<img src=\"" + url + "\">");
+    localize_remote_images(html, g_build.string(), &fake_fetch, true);
+    CHECK(html.find("src=\"logo.png\"") != std::string::npos);
+    CHECK(read_all(g_build / "logo.png") == "FETCHED");
+    fs::remove_all(g_build);
+}
+
 static void test_remote_name_allocator()
 {
     RemoteImageNameAllocator names;
@@ -470,6 +588,51 @@ static void test_remote_name_allocator()
     CHECK(names.assign("https://remote-name-test.invalid/no-extension").empty());
     names.clear();
     CHECK(names.assign(b) == "logo.png");
+
+    RemoteImageNameAllocator localFirst;
+    localFirst.reserveLocalReference("logo.png");
+    localFirst.allowUrlBase(a);
+    CHECK(localFirst.assign(a) == "logo_2.png");
+
+    // Nested assets keep their relative directory on export and do not occupy
+    // the output root. Dot segments that normalize back to the root still do.
+    RemoteImageNameAllocator nested;
+    nested.reserveLocalReference("img/logo.png");
+    nested.allowUrlBase(a);
+    CHECK(nested.assign(a) == "logo.png");
+    nested.reserveLocalReference("./logo.png");
+    CHECK(nested.assign(a) == "logo_2.png");
+    RemoteImageNameAllocator dotDot;
+    dotDot.reserveLocalReference("img/../logo.png");
+    CHECK(dotDot.assign(a) == "logo_2.png");
+
+    // A real file found by the directory scan is not proof that the current
+    // URL owns the name. allowUrlBase may release only that scan-only claim;
+    // explicit reservations and URL mappings must remain protected.
+    {
+        const fs::path dir = g_build / "reserve-dir";
+        fs::remove_all(dir);
+        fs::create_directories(dir);
+        std::ofstream(dir / "disk.png", std::ios::binary) << "x";
+        RemoteImageNameAllocator scanned;
+        scanned.reserveDirectory(dir.string());
+        scanned.allowUrlBase("https://x.invalid/disk.png");
+        CHECK(scanned.assign("https://x.invalid/disk.png") == "disk_2.png");
+
+        CHECK(scanned.reserve("explicit.png"));
+        scanned.allowUrlBase("https://x.invalid/explicit.png");
+        CHECK(scanned.assign("https://x.invalid/explicit.png") == "explicit_2.png");
+
+        CHECK(scanned.assign("https://x.invalid/mapped.png") == "mapped.png");
+        scanned.allowUrlBase("https://other.invalid/mapped.png");
+        CHECK(scanned.assign("https://other.invalid/mapped.png") == "mapped_2.png");
+        fs::remove_all(dir);
+    }
+
+    RemoteImageNameAllocator unicodeCase;
+    CHECK(unicodeCase.reserve("\xC3\x84.png"));   // Ä.png
+    CHECK(!unicodeCase.reserve("\xC3\xA4.png"));  // ä.png: same Windows file
+    CHECK(unicodeCase.isTaken("\xC3\xA4.png"));
 }
 
 static bool slow_async_fetch(const std::string&, const std::string& dest)
@@ -582,6 +745,10 @@ int main()
     test_openable_image_name();
     test_remote_img_quoting_case_and_shared_allocator();
     test_remote_name_allocator_snapshot_isolates_export();
+    test_local_logo_wins_before_and_after_remote();
+    test_pre_mapped_remote_logo_yields_to_local();
+    test_entity_encoded_remote_srcs();
+    test_percent_encoded_image_names();
     test_remote_name_allocator();
     test_async_localization_returns_before_fetch_and_cancels();
     test_async_localization_completes_successfully();

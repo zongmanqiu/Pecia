@@ -5,8 +5,8 @@
 
 ---
 
-**⬇️ Download 1.3.0: [Gitee](https://gitee.com/qiuzongman/pecia/releases/download/1.3.0/Pecia_x64_1.3.0.zip)**
- ｜ **[GitHub](https://github.com/zongmanqiu/Pecia/releases/download/1.3.0/Pecia_x64_1.3.0.zip)**
+**⬇️ Download 1.3.1: [Gitee](https://gitee.com/qiuzongman/pecia/releases/download/1.3.1/Pecia_x64_1.3.1.zip)**
+ ｜ **[GitHub](https://github.com/zongmanqiu/Pecia/releases/download/1.3.1/Pecia_x64_1.3.1.zip)**
 
 > Repo: [Gitee](https://gitee.com/qiuzongman/pecia) | [GitHub](https://github.com/zongmanqiu/Pecia)
 
@@ -46,7 +46,7 @@
 REM After downloading the source, just double-click this single script.
 REM It runs everything in sequence: 1 check toolchain → 2 download 6 third-party libraries → 3 apply patches →
 REM 4 cargo fetch + compile two Rust FFI libraries → 5 compile FLTK + CMake builds Pecia →
-REM default: 33 windowless checks; PECIA_GUI_TESTS=1 also enables the real MCP gate and runs all 37.
+REM default: windowless checks; PECIA_GUI_TESTS=1 also enables the real MCP gate and runs the full suite.
 REM First build time depends on network and machine; subsequent builds reuse the cache, and incremental compile + default tests take about 1-2 minutes.
 build\full.bat
 ```
@@ -60,13 +60,14 @@ main/
 ├── CMakeLists.txt      Build rules (CMake entry point)
 ├── main.cpp            Program entry point
 ├── README.md           This document (project intro/download/interface/build entry)
-├── docs/               README in other languages (README.<lang>.md) + interface screenshots + intro.pptx
+├── docs/               README in other languages (README.<lang>.md) + interface screenshots
 ├── 目录结构说明.md      Directory and module conventions (essential reading for onboarding)
 ├── 开发指南.md         Development/release workflow, architecture overview and pre-commit checklist
 ├── AGENTS.md           Engineering conventions (contributors/AI rules)
 ├── HISTORY.md          Version history (append a new version section at the top on release; keep old content unchanged)
 ├── LICENSE             Verbatim official AGPL-3.0 text (UTF-8, no BOM; terms must not be modified)
 ├── THIRD-PARTY-NOTICES.md  Third-party library notices (name/version/license/patch count)
+├── licenses/           Third-party license texts (including Rust crates)
 ├── .gitignore          Version-control ignore rules
 ├── .gitattributes      Line-ending and text attribute rules
 ├── core/               Core pure logic (no UI)
@@ -93,12 +94,12 @@ main/
 | C++ | C++17 | — |
 | FLTK | 1.4.5 | https://github.com/fltk/fltk |
 | Lua | 5.5.1 | https://github.com/lua/lua |
-| PCRE2 | 10.47 | https://github.com/PCRE2Project/pcre2 |
-| md4c | 2026-09-11 (10fa4f44) | https://github.com/mity/md4c |
+| PCRE2 | 10.49 | https://github.com/PCRE2Project/pcre2 |
+| md4c | 2026-10-19 (f9e5eb23) | https://github.com/mity/md4c |
 | litehtml | 0.10 | https://github.com/litehtml/litehtml |
-| stb | 2026-08-02 (2c980bb5) | https://github.com/nothings/stb |
+| stb | 2026-12-11 (21866938) | https://github.com/nothings/stb |
 | mmdr (mermaid-rs-renderer) | 0.3.1 | crates.io (cargo) |
-| RaTeX (formula rendering, built-in) | 0.1.14 | crates.io (cargo) |
+| RaTeX (formula rendering, built-in) | 0.1.16 | crates.io (cargo) |
 | Rust | ≥ 1.85 | https://rustup.rs |
 | Build | CMake + NMake Makefiles + MSVC | — |
 

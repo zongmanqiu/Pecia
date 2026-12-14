@@ -10,6 +10,16 @@
 // 任何时刻只有一个窗口有焦点，也只有那个窗口会画光标。
 #pragma once
 
+#if defined(_WIN32)
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
+#  include <windows.h>
+#endif
+
 #include <FL/Fl.H>
 #include <FL/Fl_Widget.H>
 
@@ -36,9 +46,20 @@ inline bool &started() {
 }
 
 inline void onTick(void *) {
-    phase() = !phase();
-    for (Fl_Widget *w : registry())
-        if (w && w->visible_r() && Fl::focus() == w) w->redraw();
+    try {
+        phase() = !phase();
+        // Copy the registry: a redraw callback must not invalidate iteration by
+        // detaching a widget.
+        const std::vector<Fl_Widget *> widgets = registry();
+        for (Fl_Widget *w : widgets)
+            if (w && w->visible_r() && Fl::focus() == w) w->redraw();
+    } catch (...) {
+#if defined(_WIN32)
+        OutputDebugStringW(L"Pecia: CaretBlink::onTick unknown exception\n");
+#endif
+    }
+    // Keep the timer alive even after an exception; never let it escape into
+    // FLTK's event loop (red line #6).
     Fl::repeat_timeout(0.5, onTick);
 }
 

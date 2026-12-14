@@ -14,6 +14,17 @@ namespace {
 // `std::wstring(s.begin(), s.end())` cast each byte to a wchar_t, mangling
 // any non-ASCII character in the API key or endpoint host - authentication
 // then silently failed against providers that require IDN/UTF-8 hosts.
+bool startsWithAsciiCi(const std::string &text, const char *prefix) {
+    size_t i = 0;
+    for (; prefix[i] != '\0'; ++i) {
+        if (i >= text.size()) return false;
+        unsigned char a = static_cast<unsigned char>(text[i]);
+        if (a >= 'A' && a <= 'Z') a = static_cast<unsigned char>(a - 'A' + 'a');
+        if (a != static_cast<unsigned char>(prefix[i])) return false;
+    }
+    return true;
+}
+
 std::wstring utf8ToWide(const std::string &s) {
     if (s.empty()) return std::wstring();
     int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.data(),
@@ -29,6 +40,22 @@ std::wstring utf8ToWide(const std::string &s) {
 // ---------------------------------------------------------------------------
 // JSON helpers (minimal, defensive)
 // ---------------------------------------------------------------------------
+
+const char *aiClassifyHttpStatus(int status) {
+    switch (status) {
+    case 400: return "bad request (check the endpoint URL)";
+    case 401: case 403: return "authentication failed (check the API key)";
+    case 404: return "endpoint not found (check the API URL)";
+    case 408: return "request timed out";
+    case 429: return "rate limited by the provider";
+    case 500: case 502: case 503: case 504:
+        return "provider temporarily unavailable";
+    default:
+        if (status >= 500) return "provider error";
+        if (status >= 400) return "request rejected by the provider";
+        return "unexpected response";
+    }
+}
 
 std::string aiJsonEscape(const std::string &s) {
     std::string out;
@@ -181,7 +208,19 @@ static size_t jsonDirectValue(const std::string &body, size_t open, size_t close
             const size_t end = skipJsonString(body, i);
             if (end == std::string::npos || end > close) return std::string::npos;
             if (depth == 0 && body.compare(i, needle.size(), needle) == 0) {
-                const size_t colon = body.find(':', end);
+                // A matching string is only a member NAME when optional
+                // whitespace is followed by ':'. Otherwise a value such as
+                // "model":"choices" would borrow the next member's colon.
+                size_t afterKey = end;
+                while (afterKey < close &&
+                       (body[afterKey] == ' ' || body[afterKey] == '\t' ||
+                        body[afterKey] == '\r' || body[afterKey] == '\n'))
+                    ++afterKey;
+                if (afterKey >= close || body[afterKey] != ':') {
+                    i = end;
+                    continue;
+                }
+                const size_t colon = afterKey;
                 if (colon == std::string::npos || colon >= close) return std::string::npos;
                 const size_t v = body.find_first_not_of(" \t\r\n", colon + 1);
                 if (v == std::string::npos || v >= close) return std::string::npos;
@@ -200,11 +239,16 @@ static size_t jsonDirectValue(const std::string &body, size_t open, size_t close
 // Extract strictly choices[0].message.content. The old code took the LAST
 // "content" anywhere in the reply; with tool_calls enabled that could be a
 // nested function argument and silently replaced the assistant's answer.
-static bool extractContent(const std::string &body, std::string &out) {
-    if (body.empty() || body[0] != '{') return false;
-    const size_t rootEnd = jsonObjectEnd(body, 0);
+bool aiExtractMessageContent(const std::string &body, std::string &out) {
+    size_t root = 0;
+    while (root < body.size() &&
+           (body[root] == ' ' || body[root] == '\t' ||
+            body[root] == '\r' || body[root] == '\n'))
+        ++root;
+    if (root >= body.size() || body[root] != '{') return false;
+    const size_t rootEnd = jsonObjectEnd(body, root);
     if (rootEnd == std::string::npos) return false;
-    const size_t arr = jsonDirectValue(body, 0, rootEnd, "choices");
+    const size_t arr = jsonDirectValue(body, root, rootEnd, "choices");
     if (arr == std::string::npos || body[arr] != '[') return false;
     size_t obj = body.find_first_not_of(" \t\r\n", arr + 1);
     if (obj == std::string::npos || obj >= rootEnd || body[obj] != '{') return false;
@@ -223,6 +267,76 @@ static bool extractContent(const std::string &body, std::string &out) {
 // HTTP client
 // ---------------------------------------------------------------------------
 
+AiEndpointParts parseAiEndpoint(const std::string &endpoint) {
+    AiEndpointParts parts;
+    parts.useTls = true;
+    std::string u = endpoint;
+    if (startsWithAsciiCi(u, "https://")) {
+        parts.useTls = true;
+        u = u.substr(8);
+    } else if (startsWithAsciiCi(u, "http://")) {
+        parts.useTls = false;
+        u = u.substr(7);
+    } else {
+        return parts;
+    }
+
+    const size_t authorityEnd = u.find_first_of("/?#");
+    const std::string authority = u.substr(0, authorityEnd);
+    if (authorityEnd == std::string::npos) {
+        parts.path = "/";
+    } else if (u[authorityEnd] == '/') {
+        parts.path = u.substr(authorityEnd);
+    } else {
+        // A query/fragment may follow a host without a slash. Keep the query
+        // in the request target but never send a fragment to WinHTTP.
+        parts.path = "/" + u.substr(authorityEnd);
+    }
+    const size_t fragment = parts.path.find('#');
+    if (fragment != std::string::npos) parts.path.erase(fragment);
+
+    std::string portText;
+    if (!authority.empty() && authority[0] == '[') {
+        const size_t closeBracket = authority.find(']');
+        if (closeBracket == std::string::npos) return parts;
+        parts.host = authority.substr(1, closeBracket - 1);
+        if (closeBracket + 1 < authority.size()) {
+            if (authority[closeBracket + 1] != ':') return parts;
+            portText = authority.substr(closeBracket + 2);
+            parts.explicitPort = true;
+        }
+    } else {
+        const size_t colon = authority.rfind(':');
+        if (colon != std::string::npos) {
+            // Multiple unbracketed colons indicate an invalid IPv6 literal.
+            if (authority.find(':') != colon) return parts;
+            parts.host = authority.substr(0, colon);
+            portText = authority.substr(colon + 1);
+            parts.explicitPort = true;
+        } else {
+            parts.host = authority;
+        }
+    }
+
+    if (parts.host.empty()) return parts;
+    if (parts.explicitPort) {
+        if (portText.empty()) return parts;
+        unsigned long value = 0;
+        for (char c : portText) {
+            if (c < '0' || c > '9') return parts;
+            value = value * 10 + static_cast<unsigned>(c - '0');
+            if (value > 65535) return parts;
+        }
+        if (value == 0) return parts;
+        parts.port = static_cast<unsigned short>(value);
+    } else {
+        parts.port = parts.useTls ? INTERNET_DEFAULT_HTTPS_PORT
+                                  : INTERNET_DEFAULT_HTTP_PORT;
+    }
+    parts.valid = true;
+    return parts;
+}
+
 AiChatResult aiChatCompletion(const std::string &apiKey,
                               const std::string &model,
                               const std::vector<AiChatMessage> &messages,
@@ -231,39 +345,33 @@ AiChatResult aiChatCompletion(const std::string &apiKey,
                               std::atomic<bool> *cancelFlag) {
     AiChatResult res;
 
-    if (apiKey.empty() || model.empty() || endpoint.empty()) {
-        res.error = "API key / model / endpoint is empty";
+    if (model.empty() || endpoint.empty()) {
+        res.error = "Model / endpoint is empty";
         return res;
     }
 
-    // Parse the endpoint URL: [http|https]://host[:port]/path
-    std::string host, path;
-    bool useTls = true;              // default to https
-    INTERNET_PORT port = INTERNET_DEFAULT_HTTPS_PORT;
-    {
-        std::string u = endpoint;
-        if (u.rfind("https://", 0) == 0) { useTls = true;  u = u.substr(8); }
-        else if (u.rfind("http://", 0) == 0) { useTls = false; u = u.substr(7); }
-        // Honor an explicit :port in the host portion.
-        size_t colon = u.find(':');
-        size_t slash = u.find('/');
-        if (colon != std::string::npos && (slash == std::string::npos || colon < slash)) {
-            long p = atol(u.c_str() + colon + 1);
-            if (p > 0 && p <= 65535) port = (INTERNET_PORT)p;
-            u = u.substr(0, colon) + (slash != std::string::npos ? u.substr(slash) : std::string());
-            slash = u.find('/');
-        }
-        if (slash != std::string::npos) {
-            host = u.substr(0, slash);
-            path = u.substr(slash);
-        } else {
-            host = u;
-            path = "/";
-        }
-        if (!useTls && port == INTERNET_DEFAULT_HTTPS_PORT) port = INTERNET_DEFAULT_HTTP_PORT;
+    const AiEndpointParts endpointParts = parseAiEndpoint(endpoint);
+    if (!endpointParts.valid) {
+        res.error = "Invalid endpoint URL";
+        return res;
     }
-    std::wstring whost = utf8ToWide(host);
-    std::wstring wpath = utf8ToWide(path);
+    // An empty key is only acceptable for a loopback endpoint (local OpenAI
+    // servers need no auth). Sending an unauthenticated request to a public
+    // host would be a silent misconfiguration, so fail early there.
+    const bool localNoAuth = apiKey.empty() &&
+                             aiIsLoopbackHost(endpointParts.host);
+    if (apiKey.empty() && !localNoAuth) {
+        res.error = "API key is empty (set one, or use a local server)";
+        return res;
+    }
+    const std::wstring whost = utf8ToWide(endpointParts.host);
+    const std::wstring wpath = utf8ToWide(endpointParts.path);
+    if (whost.empty() || wpath.empty()) {
+        res.error = "Endpoint is not valid UTF-8";
+        return res;
+    }
+    const bool useTls = endpointParts.useTls;
+    const INTERNET_PORT port = endpointParts.port;
 
     std::string body = "{";
     body += "\"model\":\"" + aiJsonEscape(model) + "\",";
@@ -279,6 +387,10 @@ AiChatResult aiChatCompletion(const std::string &apiKey,
     body += "\"temperature\":0.3,";
     body += "\"stream\":false";
     body += "}";
+    if (body.size() > kMaxAiRequestBodyBytes) {
+        res.error = "Request too large (shorten the selection or history)";
+        return res;
+    }
 
     HINTERNET hSession = WinHttpOpen(L"Pecia/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
                                      WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
@@ -310,17 +422,27 @@ AiChatResult aiChatCompletion(const std::string &apiKey,
         return res;
     }
 
+    // Preserve the caller's connect/send/receive timeouts. Shortening these
+    // to a poll interval rejects legitimate slow model responses. The cancel
+    // flag is checked between stages and reads; handles are only closed by
+    // the worker that owns them, avoiding cross-thread close/UAF races.
     WinHttpSetTimeouts(hRequest, timeoutMs, timeoutMs, timeoutMs, timeoutMs);
 
     std::wstring headers = L"Content-Type: application/json\r\n";
-    std::string auth = "Authorization: Bearer " + apiKey + "\r\n";
-    headers += utf8ToWide(auth);
+    if (!localNoAuth) {
+        // Omit Authorization entirely for a keyless local server; some
+        // local proxies reject an empty "Bearer " header.
+        std::string auth = "Authorization: Bearer " + apiKey + "\r\n";
+        headers += utf8ToWide(auth);
+    }
 
     BOOL ok = WinHttpSendRequest(hRequest, headers.c_str(), (DWORD)-1,
                                  (LPVOID)body.c_str(), (DWORD)body.size(),
                                  (DWORD)body.size(), 0);
     if (!ok) {
-        res.error = "WinHttpSendRequest failed (timeout or network)";
+        res.error = (cancelFlag && cancelFlag->load())
+            ? "Request cancelled by user"
+            : "WinHttpSendRequest failed (timeout or network)";
         goto done;
     }
 
@@ -335,7 +457,9 @@ AiChatResult aiChatCompletion(const std::string &apiKey,
 
     ok = WinHttpReceiveResponse(hRequest, nullptr);
     if (!ok) {
-        res.error = "WinHttpReceiveResponse failed";
+        res.error = (cancelFlag && cancelFlag->load())
+            ? "Request cancelled by user"
+            : "WinHttpReceiveResponse failed";
         goto done;
     }
 
@@ -369,7 +493,9 @@ AiChatResult aiChatCompletion(const std::string &apiKey,
                 // WinHttpReadData returning FALSE is a transport error, not
                 // EOF: a 200 + truncated body used to be reported as success
                 // (same stance as httpDownload() in core/Updater.cpp).
-                res.error = "Connection dropped mid-response";
+                res.error = (cancelFlag && cancelFlag->load())
+                    ? "Request cancelled by user"
+                    : "Connection dropped mid-response";
                 goto done;
             }
             if (read == 0) break;             // normal end of response
@@ -381,15 +507,22 @@ AiChatResult aiChatCompletion(const std::string &apiKey,
         }
         if (res.httpStatus == 200) {
             std::string content;
-            if (extractContent(reply, content)) {
+            if (aiExtractMessageContent(reply, content)) {
                 res.ok = true;
                 res.content = content;
             } else {
                 res.error = "No content in response: " + reply.substr(0, 300);
             }
         } else {
+            // Keep the status line short and stable; the raw provider reply
+            // (often an HTML error page) is diagnostic only, never shown in
+            // the chat. Trim it to one short line for the log.
+            std::string detail = reply.substr(0, 200);
+            const size_t nl = detail.find_first_of("\r\n");
+            if (nl != std::string::npos) detail.resize(nl);
+            if (detail.empty()) detail = "no response body";
             res.error = "HTTP " + std::to_string(res.httpStatus) + ": " +
-                        reply.substr(0, 300);
+                        aiClassifyHttpStatus(res.httpStatus) + " - " + detail;
         }
     }
 

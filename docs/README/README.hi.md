@@ -5,8 +5,8 @@
 
 ---
 
-**⬇️ डाउनलोड करें 1.3.0: [Gitee](https://gitee.com/qiuzongman/pecia/releases/download/1.3.0/Pecia_x64_1.3.0.zip)**
- ｜ **[GitHub](https://github.com/zongmanqiu/Pecia/releases/download/1.3.0/Pecia_x64_1.3.0.zip)**
+**⬇️ डाउनलोड करें 1.3.1: [Gitee](https://gitee.com/qiuzongman/pecia/releases/download/1.3.1/Pecia_x64_1.3.1.zip)**
+ ｜ **[GitHub](https://github.com/zongmanqiu/Pecia/releases/download/1.3.1/Pecia_x64_1.3.1.zip)**
 
 > रिपॉज़िटरी: [Gitee](https://gitee.com/qiuzongman/pecia) | [GitHub](https://github.com/zongmanqiu/Pecia)
 
@@ -46,8 +46,8 @@
 ```bat
 REM स्रोत कोड डाउनलोड करने के बाद, बस इस एक स्क्रिप्ट पर डबल-क्लिक करें।
 REM या क्रम में चलाता है: 1 टूलचेन जाँच → 2 छह तृतीय-पक्ष लाइब्रेरी डाउनलोड → 3 पैच लागू →
-REM 4 cargo fetch + दो Rust FFI कंपाइल → 5 FLTK + CMake Pecia तीन पैकेज कंपाइल →
-REM डिफ़ॉल्ट: 33 विंडो-रहित जाँच; PECIA_GUI_TESTS=1 सभी 37 चलाता है (GUI + वास्तविक MCP)।
+REM 4 cargo fetch + दो Rust FFI कंपाइल → 5 FLTK + CMake Pecia कंपाइल →
+REM डिफ़ॉल्ट: विंडो-रहित जाँच; PECIA_GUI_TESTS=1 GUI और वास्तविक MCP सहित पूरी सूची चलाता है।
 REM पहली बार का समय इंटरनेट और मशीन पर निर्भर; बाद में कैश पुनः उपयोग, इंक्रीमेंटल कंपाइल + टेस्ट लगभग 1-2 मिनट।
 build\full.bat
 ```
@@ -61,13 +61,14 @@ main/
 ├── CMakeLists.txt      बिल्ड नियम (CMake प्रवेश बिंदु)
 ├── main.cpp            प्रोग्राम प्रवेश बिंदु
 ├── README.md           यह दस्तावेड़ (परियोजना परिचय/डाउनलोड/इंटरफ़ेस/बिल्ड प्रवेश)
-├── docs/               अन्य भाषाओं में README संस्करण (README.<lang>.md) + इंटरफ़ेस स्क्रीनशॉट + intro.pptx
+├── docs/               अन्य भाषाओं में README संस्करण (README.<lang>.md) + इंटरफ़ेस स्क्रीनशॉट
 ├── 目录结构说明.md      निर्देशिका और मॉड्यूल विनिर्देश (विरासतकर्ता के लिए आवश्यक पठन)
 ├── 开发指南.md         विकास/रिलीज़ प्रक्रिया, आर्किटेक्चर अवलोकन और प्री-कमिट चेकलिस्ट
 ├── AGENTS.md           इंजीनियरिंग नियम (सहयोगी/AI नियम)
 ├── HISTORY.md          संस्करण इतिहास (रिलीज़ पर शीर्ष पर नया संस्करण अनुभाग जोड़ें; पुरानी सामग्री अपरिवर्तित रखें)
 ├── LICENSE             AGPL-3.0 का शब्दशः आधिकारिक पाठ (UTF-8, BOM रहित; शर्तों को संशोधित नहीं किया जा सकता)
 ├── THIRD-PARTY-NOTICES.md  तृतीय-पक्ष लाइब्रेरी सूचनाएँ (नाम/संस्करण/लाइसेंस/पैच संख्या)
+├── licenses/           तृतीय-पक्ष लाइसेंस पाठ (Rust crate सहित)
 ├── .gitignore          संस्करण-नियंत्रण अनदेखा नियम
 ├── .gitattributes      पंक्ति-अंत और पाठ विशेषता नियम
 ├── core/               शुद्ध मूल तर्क (UI रहित)
@@ -94,12 +95,12 @@ main/
 | C++ | C++17 | — |
 | FLTK | 1.4.5 | https://github.com/fltk/fltk |
 | Lua | 5.5.1 | https://github.com/lua/lua |
-| PCRE2 | 10.47 | https://github.com/PCRE2Project/pcre2 |
-| md4c | 2026-09-11 (10fa4f44) | https://github.com/mity/md4c |
+| PCRE2 | 10.49 | https://github.com/PCRE2Project/pcre2 |
+| md4c | 2026-10-19 (f9e5eb23) | https://github.com/mity/md4c |
 | litehtml | 0.10 | https://github.com/litehtml/litehtml |
-| stb | 2026-08-02 (2c980bb5) | https://github.com/nothings/stb |
+| stb | 2026-12-11 (21866938) | https://github.com/nothings/stb |
 | mmdr (mermaid-rs-renderer) | 0.3.1 | crates.io (cargo) |
-| RaTeX (फ़ॉर्मूला रेंडरिंग, अंतर्निहित) | 0.1.14 | crates.io (cargo) |
+| RaTeX (फ़ॉर्मूला रेंडरिंग, अंतर्निहित) | 0.1.16 | crates.io (cargo) |
 | Rust | ≥ 1.85 | https://rustup.rs |
 | बिल्ड | CMake + NMake Makefiles + MSVC | — |
 

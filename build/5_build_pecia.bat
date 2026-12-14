@@ -17,7 +17,7 @@ REM   PECIA_CHAINED=1      suppress the final "press any key" (set by full.bat)
 REM   PECIA_SKIP_PATCH=1   do not re-run 3_patch.bat (full.bat already did)
 REM   PECIA_SKIP_RUST=1    do not re-run 4_build_rust.bat (full.bat already did)
 REM   PECIA_SKIP_TESTS=1   compile only, skip ctest (quick local iteration)
-REM   PECIA_GUI_TESTS=1   run the full 37-test release gate (GUI + real MCP)
+REM   PECIA_GUI_TESTS=1   run the full 40-test release gate (GUI + real MCP)
 REM
 REM Run from main\build\. Plain cmd is fine.
 REM ============================================================================
@@ -26,7 +26,7 @@ setlocal enabledelayedexpansion
 
 call "%~dp0_common.bat"
 if %ERRORLEVEL% neq 0 (
-    pause
+    if not "!PECIA_CHAINED!"=="1" if not "!PECIA_NO_PAUSE!"=="1" pause
     exit /b 1
 )
 
@@ -35,11 +35,22 @@ echo    Pecia  [5/7] gou jian zhu cheng xu
 echo ======================================
 echo.
 
+REM ---- 0a. line endings: make the working tree match .gitattributes ----
+REM core.autocrlf only touches files git checks out/commits. Files written
+REM straight to disk (by an AI assistant or any editor) can carry the wrong
+EOL, which floods file-level diffs and hides real edits. Normalize before
+building. Non-fatal: a missing Python must never block compilation.
+where python >nul 2>&1
+if %ERRORLEVEL% equ 0 (
+    python "%SCRIPT_DIR%normalize_eol.py" --fix --quiet >nul 2>&1
+    if !ERRORLEVEL! neq 0 echo   [warn] normalize_eol.py failed - build continues
+)
+
 REM ---- 0. dependency source check (deps.txt is the single source of truth) ----
 where cmake >nul 2>&1
 if %ERRORLEVEL% neq 0 (
     echo   [ERROR] wei zhao dao cmake
-    pause
+    if not "!PECIA_CHAINED!"=="1" if not "!PECIA_NO_PAUSE!"=="1" pause
     exit /b 1
 )
 
@@ -52,7 +63,7 @@ for /f "usebackq tokens=1,* delims==" %%a in ("%DEPS_FILE%") do (
         REM the CMake configure step.
         set "dep_rest=%%b"
         set "dep_marker="
-        for /f "tokens=1,* delims=|" %%u in ("!dep_rest!") do set "dep_marker=%%v"
+        for /f "tokens=1,2 delims=|" %%u in ("!dep_rest!") do set "dep_marker=%%v"
 
         if not exist "%THIRDPARTY%\!dep_name!" (
             echo   [ERROR] .thirdparty/!dep_name! bu cun zai
@@ -68,7 +79,7 @@ for /f "usebackq tokens=1,* delims==" %%a in ("%DEPS_FILE%") do (
 if defined MISSING_DEPS (
     echo   qing xian yun xing 2_download.bat xia zai di san fang ku.
     echo   ru mu lu yi cun zai dan bao can que, shan chu gai mu lu hou chong shi.
-    pause
+    if not "!PECIA_CHAINED!"=="1" if not "!PECIA_NO_PAUSE!"=="1" pause
     exit /b 1
 )
 
@@ -82,7 +93,7 @@ if "%PECIA_SKIP_PATCH%"=="1" (
     call "%SCRIPT_DIR%3_patch.bat"
     if !ERRORLEVEL! neq 0 (
         echo   [0/7] [ERROR] 3_patch.bat shi bai
-        pause
+        if not "!PECIA_CHAINED!"=="1" if not "!PECIA_NO_PAUSE!"=="1" pause
         exit /b 1
     )
     set "PECIA_CHAINED="
@@ -100,7 +111,7 @@ if "%PECIA_SKIP_RUST%"=="1" (
     call "%SCRIPT_DIR%4_build_rust.bat"
     if !ERRORLEVEL! neq 0 (
         echo   [4/7] [ERROR] 4_build_rust.bat shi bai
-        pause
+        if not "!PECIA_CHAINED!"=="1" if not "!PECIA_NO_PAUSE!"=="1" pause
         exit /b 1
     )
     set "PECIA_CHAINED="
@@ -116,7 +127,7 @@ if not exist "%FLTK_LIB%" set "FLTK_LIB=%FLTK_BUILD%\lib\Release\fltk.lib"
 
 if not exist "%FLTK_SRC%" (
     echo   [ERROR] .thirdparty/fltk-1.4.5 bu cun zai - qing xian yun xing 2_download.bat
-    pause
+    if not "!PECIA_CHAINED!"=="1" if not "!PECIA_NO_PAUSE!"=="1" pause
     exit /b 1
 )
 
@@ -188,7 +199,7 @@ if "!FLTK_NEED!"=="1" (
         cmake "%FLTK_SRC%" -G "NMake Makefiles" -DCMAKE_BUILD_TYPE=Release -DFLTK_BUILD_EXAMPLES=OFF -DFLTK_BUILD_TEST=OFF -DFLTK_BUILD_FLUID=OFF -DFLTK_BUILD_FLTK_OPTIONS=OFF -DOPTION_USE_SYSTEM_ZLIB=OFF -DOPTION_USE_SYSTEM_LIBJPEG=OFF -DOPTION_USE_SYSTEM_LIBPNG=OFF
         if !ERRORLEVEL! neq 0 (
             echo   [ERROR] FLTK CMake pei zhi shi bai
-            pause
+            if not "!PECIA_CHAINED!"=="1" if not "!PECIA_NO_PAUSE!"=="1" pause
             exit /b 1
         )
     ) else (
@@ -197,7 +208,7 @@ if "!FLTK_NEED!"=="1" (
     cmake --build .
     if !ERRORLEVEL! neq 0 (
         echo   [ERROR] FLTK bian yi shi bai
-        pause
+        if not "!PECIA_CHAINED!"=="1" if not "!PECIA_NO_PAUSE!"=="1" pause
         exit /b 1
     )
     REM Re-check AFTER the rebuild. If the sources in .thirdparty are not the
@@ -217,7 +228,7 @@ if "!FLTK_NEED!"=="1" (
         echo   [ERROR] FLTK ku reng que shao bu ding fu hao
         echo           .thirdparty/fltk-1.4.5 yu patches/fltk-1.4.5 bu yi zhi?
         echo           xian yun xing 3_patch.bat, ran hou chong shi
-        pause
+        if not "!PECIA_CHAINED!"=="1" if not "!PECIA_NO_PAUSE!"=="1" pause
         exit /b 1
     )
 ) else (
@@ -246,14 +257,14 @@ if "!NEED_CONFIGURE!"=="1" (
     cmake "%PROJECT_ROOT%\main" -G "NMake Makefiles" -DCMAKE_BUILD_TYPE=Release
     if !ERRORLEVEL! neq 0 (
         echo   [ERROR] CMake pei zhi shi bai
-        pause
+        if not "!PECIA_CHAINED!"=="1" if not "!PECIA_NO_PAUSE!"=="1" pause
         exit /b 1
     )
 ) else (
     cmake "%PROJECT_ROOT%\main"
     if !ERRORLEVEL! neq 0 (
         echo   [ERROR] CMake pei zhi shi bai
-        pause
+        if not "!PECIA_CHAINED!"=="1" if not "!PECIA_NO_PAUSE!"=="1" pause
         exit /b 1
     )
 )
@@ -268,7 +279,7 @@ echo   bian yi Release...
 cmake --build .
 if !ERRORLEVEL! neq 0 (
     echo   [ERROR] bian yi shi bai
-    pause
+    if not "!PECIA_CHAINED!"=="1" if not "!PECIA_NO_PAUSE!"=="1" pause
     exit /b 1
 )
 echo   gou jian wan cheng
@@ -286,7 +297,7 @@ if "%PECIA_SKIP_TESTS%"=="1" (
     echo ======================================
     echo.
     cd /d "%SCRIPT_DIR%"
-    if not "%PECIA_CHAINED%"=="1" pause
+    if not "!PECIA_CHAINED!"=="1" if not "!PECIA_NO_PAUSE!"=="1" pause
     exit /b 0
 )
 
@@ -305,7 +316,7 @@ if !ERRORLEVEL! neq 0 (
     echo           jin xiang bian yi bu pao ce shi: she PECIA_SKIP_TESTS=1
     echo.
     cd /d "%SCRIPT_DIR%"
-    if not "%PECIA_CHAINED%"=="1" pause
+    if not "!PECIA_CHAINED!"=="1" if not "!PECIA_NO_PAUSE!"=="1" pause
     exit /b 1
 )
 echo   suo you ce shi tong guo
@@ -321,5 +332,5 @@ echo   lang/  theme/  script/
 echo.
 
 cd /d "%SCRIPT_DIR%"
-if not "%PECIA_CHAINED%"=="1" pause
+if not "!PECIA_CHAINED!"=="1" if not "!PECIA_NO_PAUSE!"=="1" pause
 exit /b 0

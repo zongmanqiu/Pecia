@@ -894,7 +894,9 @@ std::list< std::unique_ptr<litehtml::line_box_item> > litehtml::line_box::new_wi
         {
 			while(remove_begin != m_items.end())
 			{
-				ret_items.emplace_back(std::move(*remove_begin));
+				auto item = std::move(*remove_begin);
+				ret_items.emplace_back(std::move(item));
+				++remove_begin;
 			}
             m_items.erase(remove_begin, m_items.end());
         }

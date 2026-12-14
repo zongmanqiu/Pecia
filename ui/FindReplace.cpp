@@ -288,15 +288,38 @@ FindReplace::~FindReplace() {
 }
 
 void FindReplace::setEditor(Fl_Text_Editor *e) {
-    // The find bar follows the active tab; only an in-flight chunked count
-    // belongs to the previous tab's buffer and must be discarded, or the
-    // old file's match numbers would show up on the new tab. A completed
-    // count (or an ordinary buffer counted synchronously) must be kept:
-    // !m_countDone is also true there, and cancelling reset a valid
-    // "index/total" to "-1" on every tab switch.
-    if (e != m_editor && m_countChunkActive)
-        cancelCount();
+    if (e == m_editor) {
+        updateButtonStates();
+        return;
+    }
+    // Never call clearMatchHighlight() on the outgoing editor here: tab
+    // replacement can invoke this after the old page is gone. Any live
+    // ranges are owned by that editor and die with it. Install the new
+    // pointer BEFORE cancelCount()->updateMatchCount(), which may query the
+    // editor for buffer size.
     m_editor = e;
+    if (m_countChunkActive || m_countOwner) cancelCount();
+    else ++m_countGeneration;
+    m_highlight->setActive(false);
+    m_lastPos = -1;
+    m_countIdxKnown = false;
+    updateButtonStates();
+}
+
+void FindReplace::clearMatchHighlightIfBound(Fl_Text_Editor *editor) {
+    if (editor && m_editor == editor) clearMatchHighlight();
+}
+
+void FindReplace::detachEditor() {
+    ++m_countGeneration;
+    // Null first: cancelCount() updates the visible count and must not ask
+    // the outgoing editor for its buffer after the tab has been removed.
+    m_editor = nullptr;
+    cancelCount();
+    m_highlight->setActive(false);
+    m_lastPos = -1;
+    m_totalCount = 0;
+    m_currentIndex = 0;
     updateButtonStates();
 }
 
@@ -663,6 +686,11 @@ void FindReplace::updateMatchCount() {
         m_matchCount->value(buf);
         return;
     }
+    // Detached bar (tab close): never query the old editor.
+    if (!m_editor || !m_editor->buffer()) {
+        m_matchCount->value("0/0");
+        return;
+    }
     // Use pre-computed values from findNext/findPrev
     // If no search has been performed yet, count total matches (only for
     // regular-sized buffers - counting a >100 MB file freezes the UI).
@@ -722,6 +750,7 @@ void FindReplace::startAsyncCount() {
 // mid-scan: the count callback must not feed a stale snapshot of the old
 // file into the newly selected tab's match display.
 void FindReplace::cancelCount() {
+    ++m_countGeneration;
     Fl::remove_timeout(countChunkCb, this);
     m_countChunkActive = false;
     m_countChunkPos = 0;
@@ -766,17 +795,17 @@ void FindReplace::startIndexScan() {
 void FindReplace::countChunkCb(void *data) {
     FindReplace *self = static_cast<FindReplace *>(data);
     if (!self) return;
+    // cancelCount() clears m_countChunkActive and removes the queued timeout;
+    // FLTK is single-threaded, so a running callback cannot race with it. The
+    // buffer identity is the only other state that can be stale here.
+    if (!self->m_countChunkActive || !self->m_countOwner) return;
     self->m_countChunkActive = false;   // re-armed below if not done
-    Fl_Text_Buffer *buf = self->m_editor ? self->m_editor->buffer() : nullptr;
-    if (!buf) return;
 
-    // The user switched tabs mid-count: this snapshot belongs to the
-    // previous tab's buffer. Discard it so the old file's match numbers
-    // never appear on the new tab.
-    if (buf != self->m_countOwner) {
-        self->cancelCount();
-        return;
-    }
+    // Use only the raw buffer identity captured by startAsyncCount. Never
+    // dereference m_editor here: the tab/editor may have been deleted while
+    // this timeout was pending. Non-ASCII fallback below is disabled for
+    // stale/unbound editors before any editor access.
+    Fl_Text_Buffer *buf = self->m_countOwner;
 
     const char *needle = self->m_findInput->value();
     if (!needle) needle = "";
@@ -828,6 +857,13 @@ void FindReplace::countChunkCb(void *data) {
             self->m_countIdxKnown = true;
         if (self->m_countIndexOnly && self->m_countIdxKnown) end = len; // stop now
     } else {
+        // Non-ASCII needle: FLTK search needs a live editor. If the tab was
+        // detached, stop before touching m_editor; the snapshot remains
+        // owned by this bar and is freed by cancelCount().
+        if (!self->m_editor || self->m_editor->buffer() != buf) {
+            self->cancelCount();
+            return;
+        }
         // Non-ASCII needle: fall back to the searchForward-based loop.
         const int matchCase = self->caseSensitive() ? 1 : 0;
         int pos = start;
@@ -899,7 +935,7 @@ void FindReplace::highlightAllMatches() {
     const int needleLen = needle ? (int)strlen(needle) : 0;
     Editor *ed = dynamic_cast<Editor *>(m_editor);
     if (ed && m_highlight->highlightAll(ed, needle, needleLen,
-                                        matchCase != 0)) {
+                                        matchCase != 0, wholeWord())) {
         m_highlight->setActive(true);
         if (m_onHighlightChange) m_onHighlightChange(true);
     }

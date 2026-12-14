@@ -68,6 +68,7 @@ struct UiSmokeAccess {
     static void settingsSetAiContext(SettingsDialog &d, const char *v) { d.m_aiContext->value(v); }
     static void settingsSetAiModel(SettingsDialog &d, const char *v) { d.m_aiModel->value(v); }
     static void settingsSetAiKey(SettingsDialog &d, const char *v) { d.m_aiKey->value(v); }
+    static Fl_Button *settingsAiKeyShowButton(SettingsDialog &d) { return d.m_aiKeyShow; }
     static const char *settingsAiEndpointText(const SettingsDialog &d) { return d.m_aiEndpoint->value(); }
     static int settingsPageOfSearchUrl(const SettingsDialog &d) { return settingsPageOf(d, d.m_searchUrlInput); }
     static int settingsPageOfAiEndpoint(const SettingsDialog &d)  { return settingsPageOf(d, d.m_aiEndpoint); }
@@ -493,7 +494,8 @@ void runDataFlowTest() {
                 // A checkbox is a Fl_Button by inheritance; the thing that
                 // was removed was a push button, so only count those.
                 if (k == 3 && dynamic_cast<Fl_Button *>(r)
-                    && !dynamic_cast<Fl_Check_Button *>(r)) ++page3Buttons;
+                    && !dynamic_cast<Fl_Check_Button *>(r)
+                    && r != UiSmokeAccess::settingsAiKeyShowButton(dlg)) ++page3Buttons;
             }
         }
         CHECK(inputs >= 4);

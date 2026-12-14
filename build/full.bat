@@ -27,7 +27,7 @@ REM Flags this script sets for its children:
 REM   PECIA_CHAINED=1      suppress intermediate "press any key" prompts
 REM   PECIA_SKIP_PATCH=1   5_build_pecia.bat must not re-run 3_patch.bat
 REM   PECIA_SKIP_RUST=1    5_build_pecia.bat must not re-run 4_build_rust.bat
-REM   PECIA_GUI_TESTS=1    release pipeline runs the full 37-test gate
+REM   PECIA_GUI_TESTS=1    release pipeline runs the full 40-test gate
 REM   PECIA_MCP_GATE=1     the mcp_stdio gate performs a real Pecia handshake
 REM
 REM The flags are set inside this script's own setlocal scope. Child scripts
@@ -94,7 +94,7 @@ if "%EXIT_CODE%"=="1" (
     echo   lang/  theme/  script/
 )
 echo.
-pause
+if not "!PECIA_NO_PAUSE!"=="1" pause
 REM Freeze the code before endlocal wipes the flags used to compute it, then
 REM leave the original (pre-setlocal) environment behind.
 endlocal & exit /b %EXIT_CODE%

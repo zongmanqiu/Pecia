@@ -4,6 +4,8 @@
 // settings.ini next to Pecia.exe is never touched.
 #include "test_assert.h"
 #include "core/Config.h"
+#include "core/OpLog.h"
+#include "core/PathUtils.h"
 
 #include <FL/filename.H>   // FL_PATH_MAX
 
@@ -589,6 +591,432 @@ static void test_save_refuses_unreadable_disk_merge() {
     CHECK(readBytes(ini) == before);
 }
 
+static void test_section_header_variants_preserve_settings() {
+    const char *headers[] = {
+        "[Settings] ",
+        "\t[Settings]\t",
+        "  [settings]   ",
+        "[ Settings ]\r"
+    };
+    for (size_t i = 0; i < sizeof(headers) / sizeof(headers[0]); ++i) {
+        const fs::path dir = g_scratch / ("section-" + std::to_string(i));
+        fs::create_directories(dir);
+        const fs::path ini = dir / "settings.ini";
+        const std::string original = std::string(headers[i]) +
+            "\nlang=zh-CN\nai_api_key=KEEP_ME\ncustom_unknown=42\n";
+        writeBytes(ini, original);
+
+        Config::LoadRecovery recovery;
+        {
+            Config c(dir);
+            recovery = c.takeLoadRecovery();
+            CHECK(!recovery.failed);
+            CHECK(!recovery.backupCreated);
+            char buf[FL_PATH_MAX];
+            c.getLang(buf, sizeof(buf), "");
+            CHECK(std::string(buf) == "zh-CN");
+            c.getAiKey(buf, sizeof(buf), "");
+            CHECK(std::string(buf) == "KEEP_ME");
+            CHECK(c.hasKey("custom_unknown"));
+            c.writeStr("probe_saved", "yes");
+            CHECK(c.lastSaveError().empty());
+        }
+        const std::string saved = readBytes(ini);
+        CHECK(saved.find("ai_api_key=KEEP_ME") != std::string::npos);
+        CHECK(saved.find("custom_unknown=42") != std::string::npos);
+        CHECK(saved.find("probe_saved=yes") != std::string::npos);
+    }
+}
+
+static void test_wrong_section_and_nonempty_unknown_are_backed_up() {
+    const std::string cases[] = {
+        "[Setting]\nlang=zh-CN\nai_api_key=KEEP_ME\ncustom_unknown=42\n",
+        "[Other]\ncustom_unknown=42\n",
+        "this is not an INI key\nlang=zh-CN\n"
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        const fs::path dir = g_scratch / ("bad-section-" + std::to_string(i));
+        fs::create_directories(dir);
+        const fs::path ini = dir / "settings.ini";
+        writeBytes(ini, cases[i]);
+
+        Config::LoadRecovery recovery;
+        {
+            Config c(dir);
+            recovery = c.takeLoadRecovery();
+            CHECK(recovery.failed);
+            CHECK(recovery.backupCreated);
+            CHECK(!c.hasKey("custom_unknown"));
+        }
+        CHECK(recovery.backupCreated);
+        CHECK(readBytes(recovery.backupPath) == cases[i]);
+        // Recovery initialized defaults in a new file; the original survives
+        // byte-for-byte in the backup.
+        CHECK(fs::exists(ini));
+        CHECK(readBytes(ini) != cases[i]);
+    }
+}
+
+static void test_unknown_content_beside_settings_is_ignored() {
+    // A valid [Settings] section means the file belongs to Pecia. Extra
+    // sections or one malformed line must not reset every setting.
+    const std::string cases[] = {
+        "[Settings]\nlang=zh-CN\nai_api_key=KEEP_ME\n[Other]\ncustom_unknown=42\n",
+        "[Settings]\nnot-a-key-value\nai_api_key=KEEP_ME\n",
+        "[Other]\nx=1\n[Settings]\nai_api_key=KEEP_ME\n"
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        const fs::path dir = g_scratch / ("ignored-section-" + std::to_string(i));
+        fs::create_directories(dir);
+        const fs::path ini = dir / "settings.ini";
+        writeBytes(ini, cases[i]);
+
+        Config c(dir);
+        const Config::LoadRecovery recovery = c.takeLoadRecovery();
+        CHECK(!recovery.failed);
+        CHECK(!recovery.backupCreated);
+        char buf[FL_PATH_MAX];
+        c.getAiKey(buf, sizeof(buf), "");
+        CHECK(std::string(buf) == "KEEP_ME");
+    }
+}
+
+static void test_empty_and_comment_only_ini_can_initialize() {
+    const std::string cases[] = {
+        "",
+        "   \r\n\t\r\n",
+        "# only a comment\n; another comment\n"
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        const fs::path dir = g_scratch / ("empty-ini-" + std::to_string(i));
+        fs::create_directories(dir);
+        const fs::path ini = dir / "settings.ini";
+        writeBytes(ini, cases[i]);
+        Config c(dir);
+        const Config::LoadRecovery recovery = c.takeLoadRecovery();
+        CHECK(!recovery.failed);
+        CHECK(!recovery.backupCreated);
+        CHECK(fs::file_size(ini) > 0);
+        CHECK(c.hasKey("ai_api_key"));
+    }
+}
+
+static void test_readonly_probe_bad_section_never_changes_file() {
+    const fs::path dir = g_scratch / "readonly-bad-section";
+    fs::create_directories(dir);
+    const fs::path ini = dir / "settings.ini";
+    const std::string original = "[Wrong]\ncustom_unknown=keep\n";
+    writeBytes(ini, original);
+
+    Config::setDefaultDirForTests(dir);
+    {
+        Config probe(Config::ReadOnlyProbe{});
+        probe.saveAll();   // may report write-blocked, but must not touch disk
+    }
+    Config::setDefaultDirForTests({});
+    CHECK(readBytes(ini) == original);
+}
+
+static bool iniHasKey(const std::string &bytes, const std::string &key) {
+    size_t pos = 0;
+    while (pos <= bytes.size()) {
+        const size_t end = bytes.find('\n', pos);
+        const size_t lineEnd = end == std::string::npos ? bytes.size() : end;
+        size_t begin = pos;
+        while (begin < lineEnd && (bytes[begin] == ' ' || bytes[begin] == '\t'))
+            ++begin;
+        if (bytes.compare(begin, key.size(), key) == 0 &&
+            begin + key.size() < lineEnd && bytes[begin + key.size()] == '=')
+            return true;
+        if (end == std::string::npos) break;
+        pos = end + 1;
+    }
+    return false;
+}
+
+static void test_deprecated_keys_are_really_removed() {
+    const fs::path dir = g_scratch / "deprecated-keys";
+    fs::create_directories(dir);
+    const fs::path ini = dir / "settings.ini";
+    writeBytes(ini,
+        "[Settings]\n"
+        "lang=zh-CN\n"
+        "custom_unknown=keep\n"
+        "font_id=4\n"
+        "font_size=16\n"
+        "ui_menu_indent_px=9\n"
+        "lua_win_w=800\n"
+        "lua_win_h=600\n"
+        "aichat_win_w=400\n"
+        "shortcut.win.button.help=F1\n");
+    {
+        Config c(dir);
+        CHECK(!c.hasKey("font_id"));
+        CHECK(!c.hasKey("lua_win_w"));
+        CHECK(c.hasKey("custom_unknown"));
+        c.setUiFontSize(18);
+    }
+    const std::string saved = readBytes(ini);
+    CHECK(!iniHasKey(saved, "font_id"));
+    CHECK(!iniHasKey(saved, "font_size"));
+    CHECK(!iniHasKey(saved, "ui_menu_indent_px"));
+    CHECK(!iniHasKey(saved, "lua_win_w"));
+    CHECK(!iniHasKey(saved, "lua_win_h"));
+    CHECK(!iniHasKey(saved, "aichat_win_w"));
+    CHECK(!iniHasKey(saved, "shortcut.win.button.help"));
+    CHECK(iniHasKey(saved, "custom_unknown"));
+    Config c2(dir);
+    CHECK(!c2.hasKey("font_id"));
+    CHECK(!c2.hasKey("lua_win_h"));
+}
+
+static void test_tab_width_16_survives_restart() {
+    const fs::path dir = g_scratch / "tab16";
+    fs::create_directories(dir);
+    {
+        Config c(dir);
+        c.setTabWidth(16);
+        CHECK_EQ(c.getTabWidth(), 16);
+    }
+    Config c2(dir);
+    CHECK_EQ(c2.getTabWidth(), 16);
+    c2.setTabWidth(99);
+    CHECK_EQ(c2.getTabWidth(), 16);
+    c2.setTabWidth(-3);
+    CHECK_EQ(c2.getTabWidth(), 1);
+
+    writeBytes(dir / "settings.ini", "[Settings]\ntab_width=17\n");
+    Config c3(dir);
+    CHECK_EQ(c3.getTabWidth(), Config::kDefaultTabWidth);
+}
+
+static void test_save_does_not_resurrect_nondirty_removed_key() {
+    const fs::path dir = g_scratch / "no-resurrect";
+    fs::create_directories(dir);
+    const fs::path ini = dir / "settings.ini";
+    Config stale(dir);
+    stale.writeStr("custom_removed", "old");
+    stale.writeStr("custom_keep", "keep");
+
+    // Simulate another process removing custom_removed while this instance
+    // keeps its startup snapshot. Saving an unrelated dirty key must merge
+    // from disk and must not reinsert the non-dirty stale value.
+    std::string disk = readBytes(ini);
+    std::string filtered;
+    size_t pos = 0;
+    while (pos <= disk.size()) {
+        size_t end = disk.find('\n', pos);
+        if (end == std::string::npos) end = disk.size();
+        const std::string line = disk.substr(pos, end - pos);
+        if (line.compare(0, std::strlen("custom_removed="),
+                         "custom_removed=") != 0) {
+            filtered += line;
+            if (end < disk.size()) filtered += '\n';
+        }
+        if (end == disk.size()) break;
+        pos = end + 1;
+    }
+    writeBytes(ini, filtered);
+    stale.setUiFontSize(19);
+
+    const std::string saved = readBytes(ini);
+    CHECK(!iniHasKey(saved, "custom_removed"));
+    CHECK(iniHasKey(saved, "custom_keep"));
+    CHECK(iniHasKey(saved, "ui_font_size"));
+}
+
+static void test_failed_save_keeps_dirty_and_retries() {
+    const fs::path dir = g_scratch / "failed-save-retry";
+    fs::create_directories(dir);
+    const fs::path ini = dir / "settings.ini";
+    std::unique_ptr<Config> c;
+    {
+        Config seed(dir);
+        seed.setTabWidth(4);
+        c.reset(new Config(dir));
+    }
+    const std::string before = readBytes(ini);
+    {
+        // Without FILE_SHARE_DELETE, rename/replace fails. No truncate
+        // fallback may damage the original or clear dirty keys.
+        SharedLock lock(ini, FILE_SHARE_READ | FILE_SHARE_WRITE);
+        CHECK(lock.valid());
+        c->setTabWidth(9);
+        CHECK(!c->lastSaveError().empty());
+        c->saveAll();
+        CHECK(!c->lastSaveError().empty());
+    }
+    CHECK(readBytes(ini) == before);
+    c->saveAll();
+    CHECK(c->lastSaveError().empty());
+    Config fresh(dir);
+    CHECK_EQ(fresh.getTabWidth(), 9);
+}
+
+static int run_settings_child(const char *indexText) {
+    wchar_t dirBuf[32768];
+    const DWORD n = GetEnvironmentVariableW(L"PECIA_CFG_TEST_DIR", dirBuf,
+                                            sizeof(dirBuf) / sizeof(dirBuf[0]));
+    if (n == 0 || n >= sizeof(dirBuf) / sizeof(dirBuf[0])) return 2;
+    const fs::path dir(dirBuf);
+    Config c(dir);
+    const std::string key = std::string("probe_mp_") + indexText;
+    const std::string value = std::string("value_") + indexText;
+    c.writeStr(key.c_str(), value.c_str());
+    if (!c.lastSaveError().empty()) {
+        std::fprintf(stderr, "settings child %s: %s\n", indexText,
+                     c.lastSaveError().c_str());
+        return 3;
+    }
+    return 0;
+}
+
+static void test_settings_real_multiprocess_merge() {
+    const fs::path dir = g_scratch / "real-multiprocess";
+    fs::create_directories(dir);
+    SetEnvironmentVariableW(L"PECIA_CFG_TEST_DIR", dir.wstring().c_str());
+
+    wchar_t exePath[32768];
+    const DWORD exeLen = GetModuleFileNameW(nullptr, exePath,
+                                            sizeof(exePath) / sizeof(exePath[0]));
+    CHECK(exeLen > 0 && exeLen < sizeof(exePath) / sizeof(exePath[0]));
+    if (exeLen == 0 || exeLen >= sizeof(exePath) / sizeof(exePath[0])) {
+        SetEnvironmentVariableW(L"PECIA_CFG_TEST_DIR", nullptr);
+        return;
+    }
+
+    constexpr int kChildren = 6;
+    PROCESS_INFORMATION processes[kChildren] = {};
+    STARTUPINFOW startup[kChildren] = {};
+    bool launched[kChildren] = {};
+    for (int i = 0; i < kChildren; ++i) {
+        startup[i].cb = sizeof(startup[i]);
+        std::wstring command = L"\"" + std::wstring(exePath) +
+                               L"\" --settings-child " + std::to_wstring(i);
+        std::vector<wchar_t> mutableCommand(command.begin(), command.end());
+        mutableCommand.push_back(L'\0');
+        launched[i] = CreateProcessW(nullptr, mutableCommand.data(), nullptr,
+                                      nullptr, FALSE, 0, nullptr, nullptr,
+                                      &startup[i], &processes[i]) != 0;
+        CHECK(launched[i]);
+    }
+    for (int i = 0; i < kChildren; ++i) {
+        if (!launched[i]) continue;
+        const DWORD wait = WaitForSingleObject(processes[i].hProcess, 20000);
+        CHECK(wait == WAIT_OBJECT_0);
+        if (wait != WAIT_OBJECT_0) TerminateProcess(processes[i].hProcess, 99);
+        DWORD exitCode = 99;
+        GetExitCodeProcess(processes[i].hProcess, &exitCode);
+        CHECK_EQ(static_cast<int>(exitCode), 0);
+        CloseHandle(processes[i].hThread);
+        CloseHandle(processes[i].hProcess);
+    }
+    SetEnvironmentVariableW(L"PECIA_CFG_TEST_DIR", nullptr);
+
+    const std::string finalIni = readBytes(dir / "settings.ini");
+    Config checker(dir);
+    for (int i = 0; i < kChildren; ++i) {
+        const std::string key = "probe_mp_" + std::to_string(i);
+        if (!checker.hasKey(key.c_str())) {
+            std::fprintf(stderr, "missing %s\nFINAL INI:\n%s\n",
+                         key.c_str(), finalIni.c_str());
+        }
+        CHECK(checker.hasKey(key.c_str()));
+    }
+}
+
+static int run_oplog_child() {
+    wchar_t dirBuf[32768];
+    const DWORD n = GetEnvironmentVariableW(L"PECIA_OPLOG_TEST_DIR", dirBuf,
+                                            sizeof(dirBuf) / sizeof(dirBuf[0]));
+    if (n == 0 || n >= sizeof(dirBuf) / sizeof(dirBuf[0])) return 2;
+    const std::wstring wide(dirBuf, n);
+    const int len = WideCharToMultiByte(CP_UTF8, 0, wide.c_str(),
+                                        static_cast<int>(wide.size()),
+                                        nullptr, 0, nullptr, nullptr);
+    if (len <= 0) return 3;
+    std::string root(static_cast<size_t>(len), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, wide.c_str(), static_cast<int>(wide.size()),
+                        &root[0], len, nullptr, nullptr);
+    opLogSetRootForTests(root.c_str());
+    opLog("oplog-child-pid=%lu", GetCurrentProcessId());
+
+    // Report the exact path selected by this process. The parent can thus
+    // prove PID-qualified naming even when the children start in different
+    // seconds (where the old timestamp-only implementation also made 2 logs).
+    wchar_t resultBuf[32768];
+    const DWORD rn = GetEnvironmentVariableW(L"PECIA_OPLOG_RESULT", resultBuf,
+                                              sizeof(resultBuf) / sizeof(resultBuf[0]));
+    if (rn == 0 || rn >= sizeof(resultBuf) / sizeof(resultBuf[0])) return 4;
+    const char *logPath = opLogPathForTests();
+    if (!logPath || !*logPath) return 5;
+    const std::wstring result(resultBuf, rn);
+    FILE *out = nullptr;
+    if (_wfopen_s(&out, result.c_str(), L"wb") != 0 || !out) return 6;
+    const bool ok = fwrite(logPath, 1, strlen(logPath), out) == strlen(logPath);
+    if (fclose(out) != 0) return 7;
+    return ok ? 0 : 8;
+}
+
+static void test_oplog_process_identity_and_concurrency() {
+    const fs::path dir = g_scratch / "oplog-multiprocess";
+    fs::create_directories(dir);
+    SetEnvironmentVariableW(L"PECIA_OPLOG_TEST_DIR", dir.wstring().c_str());
+
+    wchar_t exePath[32768];
+    const DWORD exeLen = GetModuleFileNameW(nullptr, exePath,
+                                            sizeof(exePath) / sizeof(exePath[0]));
+    CHECK(exeLen > 0 && exeLen < sizeof(exePath) / sizeof(exePath[0]));
+    constexpr int kChildren = 2;
+    DWORD childPids[kChildren] = {};
+    if (exeLen > 0 && exeLen < sizeof(exePath) / sizeof(exePath[0])) {
+        PROCESS_INFORMATION processes[kChildren] = {};
+        STARTUPINFOW startup[kChildren] = {};
+        for (int i = 0; i < kChildren; ++i) {
+            startup[i].cb = sizeof(startup[i]);
+            const fs::path resultPath = dir / ("path-" + std::to_string(i) + ".txt");
+            SetEnvironmentVariableW(L"PECIA_OPLOG_RESULT",
+                                    resultPath.wstring().c_str());
+            std::wstring command = L"\"" + std::wstring(exePath) +
+                                   L"\" --oplog-child";
+            std::vector<wchar_t> mutableCommand(command.begin(), command.end());
+            mutableCommand.push_back(L'\0');
+            const BOOL launched = CreateProcessW(
+                nullptr, mutableCommand.data(), nullptr, nullptr, FALSE, 0,
+                nullptr, nullptr, &startup[i], &processes[i]);
+            CHECK(launched != 0);
+            if (!launched) continue;
+            childPids[i] = processes[i].dwProcessId;
+            const DWORD wait = WaitForSingleObject(processes[i].hProcess, 20000);
+            CHECK(wait == WAIT_OBJECT_0);
+            if (wait != WAIT_OBJECT_0) TerminateProcess(processes[i].hProcess, 99);
+            DWORD exitCode = 99;
+            GetExitCodeProcess(processes[i].hProcess, &exitCode);
+            CHECK_EQ(static_cast<int>(exitCode), 0);
+            CloseHandle(processes[i].hThread);
+            CloseHandle(processes[i].hProcess);
+        }
+    }
+    SetEnvironmentVariableW(L"PECIA_OPLOG_TEST_DIR", nullptr);
+    SetEnvironmentVariableW(L"PECIA_OPLOG_RESULT", nullptr);
+
+    for (int i = 0; i < kChildren; ++i) {
+        if (!childPids[i]) { CHECK(false); continue; }
+        const fs::path resultPath = dir / ("path-" + std::to_string(i) + ".txt");
+        const std::string reported = readBytes(resultPath);
+        const std::string suffix = "-" + std::to_string(childPids[i]) + ".log";
+        CHECK(reported.size() > suffix.size());
+        if (reported.size() > suffix.size()) {
+            CHECK(reported.compare(reported.size() - suffix.size(),
+                                   suffix.size(), suffix) == 0);
+        }
+        const fs::path logPath = pathutil::fromUtf8(reported);
+        const std::string text = readBytes(logPath);
+        CHECK(text.find("oplog-child-pid=" + std::to_string(childPids[i])) !=
+              std::string::npos);
+    }
+}
+
 static void test_default_dir_override() {
     const fs::path dir = g_scratch / "default-override";
     fs::create_directories(dir);
@@ -636,10 +1064,25 @@ static void run_all() {
     test_read_failure_without_backup_blocks_writes();
     test_read_failure_recovers_without_clobbering_disk();
     test_save_refuses_unreadable_disk_merge();
+    test_section_header_variants_preserve_settings();
+    test_wrong_section_and_nonempty_unknown_are_backed_up();
+    test_unknown_content_beside_settings_is_ignored();
+    test_empty_and_comment_only_ini_can_initialize();
+    test_readonly_probe_bad_section_never_changes_file();
+    test_deprecated_keys_are_really_removed();
+    test_tab_width_16_survives_restart();
+    test_save_does_not_resurrect_nondirty_removed_key();
+    test_failed_save_keeps_dirty_and_retries();
+    test_settings_real_multiprocess_merge();
+    test_oplog_process_identity_and_concurrency();
     test_default_dir_override();
 }
 
-int main() {
+int main(int argc, char **argv) {
+    if (argc == 3 && std::string(argv[1]) == "--settings-child")
+        return run_settings_child(argv[2]);
+    if (argc == 2 && std::string(argv[1]) == "--oplog-child")
+        return run_oplog_child();
     run_all();
     std::error_code ec;
     fs::remove_all(g_scratch, ec);

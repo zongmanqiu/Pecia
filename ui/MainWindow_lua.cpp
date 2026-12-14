@@ -307,6 +307,11 @@ void MainWindow::closeAiZone() {
 
 void MainWindow::showAIChat() { openAiChatZone(); }
 
+void MainWindow::quoteToAiChat(const std::string &text) {
+    openAiChatZone();                    // idempotent: creates + shows + focuses
+    if (m_aiChat) m_aiChat->prefillInput(text);
+}
+
 // View > AI Chat toggles only its own column; the preview column keeps
 // whatever state the user left it in.
 void MainWindow::cbAIChat(Fl_Widget * /*w*/, void *data) {
@@ -411,6 +416,11 @@ bool MainWindow::executeLuaScript(const std::string &script,
         if (errMsg) *errMsg = I18n::get("lua.readonly");
         return false;
     }
+    const std::shared_ptr<std::atomic<bool>> windowAlive = m_alive;
+    // Parameter dialogs pump events. Capture identity BEFORE the first nested
+    // wait and never dereference the original Tab& after it returns: another
+    // host operation may append a tab and reallocate m_tabsList.
+    const LuaDocumentGuard initialGuard = captureLuaDocumentGuard(*t);
     if (!m_luaEngine) m_luaEngine = new LuaEngine();
 
     // Script-header parameter declarations: parse, prompt, then inject.
@@ -444,12 +454,38 @@ bool MainWindow::executeLuaScript(const std::string &script,
             paramValues.push_back({decls.params[i].name, vals[i]});
     }
 
+    std::string guardError;
+    if (!validateLuaDocumentGuard(initialGuard, &guardError)) {
+        if (errMsg) *errMsg = guardError;
+        return false;
+    }
+    t = activeTab();
+    if (!t || !t->editor || !t->doc) {
+        if (errMsg) *errMsg = I18n::get("lua.nodoc");
+        return false;
+    }
     Editor *ed = t->editor;
     Fl_Text_Buffer *buf = t->doc->buffer();
     LuaEditorHost host;
     host.buffer = buf;
     host.cursorPos = ed->insert_position();
     host.hasSelection = buf->selection_position(&host.selStart, &host.selEnd);
+    auto documentGuard = std::make_shared<LuaDocumentGuard>(initialGuard);
+    host.validate = [this, documentGuard](std::string *why) {
+        // Token check FIRST: only a live window may re-enter its members.
+        if (!documentGuard->windowAlive || !documentGuard->windowAlive->load() ||
+            !documentGuard->tabAlive || !documentGuard->tabAlive->load()) {
+            if (why) *why = "document_closed_during_wait";
+            return false;
+        }
+        return validateLuaDocumentGuard(*documentGuard, why);
+    };
+    host.noteHostDocumentWrite = [this, documentGuard]() {
+        noteLuaHostDocumentWrite(*documentGuard);
+    };
+    host.beforeHostDocumentWrite = [this, documentGuard](std::string *why) {
+        return validateLuaDocumentGuard(*documentGuard, why);
+    };
 
     // The engine measures the wall-clock cost of the run; the status line
     // reports it next to the outcome verb.
@@ -457,7 +493,18 @@ bool MainWindow::executeLuaScript(const std::string &script,
     bool ok = m_luaEngine->run(script, host, output, errMsg,
                                paramValues.empty() ? nullptr : &paramValues,
                                nullptr, &res, nullptr);
+    // ui.wait may have destroyed THIS window. The shared token is the only
+    // safe thing to inspect before touching m_lastScriptMs/status widgets.
+    if (!windowAlive || !windowAlive->load()) return false;
     m_lastScriptMs = res.elapsedMs;
+
+    if (!ok && host.validate && !host.validate(nullptr)) {
+        // The engine refused to commit because the original document died,
+        // changed, or became locked during ui.wait. `ed`/`buf` may be
+        // dangling, so only refresh this window's current status and return.
+        updateStatusBar();
+        return false;
+    }
 
     // Apply the script's final cursor/selection to the editor.
     int len = buf->length();
@@ -498,6 +545,10 @@ bool MainWindow::insertAiText(const std::string &text, std::string *errMsg) {
         return false;
     }
     if (text.empty()) return true;
+    if (text.find('\0') != std::string::npos) {
+        if (errMsg) *errMsg = "NUL is not supported in editor text";
+        return false;
+    }
 
     Fl_Text_Buffer *buf = t->doc->buffer();
     buf->undo_begin();   // PATCHED by Pecia: AI insertion = 1 undo step
@@ -554,7 +605,7 @@ bool MainWindow::getSelectionText(std::string *text, std::string *errMsg) {
         if (errMsg) *errMsg = I18n::get("ai.nosel");
         return false;
     }
-    if (text) text->assign(sel);
+    if (text) text->assign(sel, static_cast<size_t>(end - start));
     free(sel);
     return true;
 }
@@ -571,6 +622,7 @@ bool MainWindow::getDocumentSnapshot(std::string *payload,
         return false;
     }
     Fl_Text_Buffer *buf = t->doc->buffer();
+    const int length = buf->length();
     char *txt = buf->text();
     if (!txt) {
         if (errMsg) *errMsg = I18n::get("lua.nodoc");
@@ -580,11 +632,11 @@ bool MainWindow::getDocumentSnapshot(std::string *payload,
     buf->selection_position(&start, &end);   // out-params only; return not needed
     int cursor = t->editor->insert_position();
     std::string p;
-    p.reserve(64 + strlen(txt));
+    p.reserve(64 + static_cast<size_t>(length));
     char hdr[64];
     snprintf(hdr, sizeof(hdr), "%d:%d:%d\n", cursor, start, end);
     p = hdr;
-    p += txt;
+    p.append(txt, static_cast<size_t>(length));
     free(txt);
     if (payload) *payload = std::move(p);
     return true;

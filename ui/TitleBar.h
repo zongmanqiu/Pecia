@@ -46,9 +46,12 @@ public:
     // all buttons (main window behavior). Call before show().
     void setEnabledButtons(int mask) { m_enabledBtns = mask; refresh(); }
     bool buttonEnabled(Btn b) const { return (m_enabledBtns & (1 << b)) != 0; }
-    // Hit-test result codes for tab interactions. 区间必须留足标签数量：
-    // 旧值 TAB=100/CLOSE=200 在第 101 个标签时 tab 命中码撞进 close 区间，
-    // 左键会误触发关闭。两段各留 900 个标签，PLUS 再排在其后。
+    // Hit-test result codes for tab interactions. The numeric ranges reserve
+    // 900 slots each, but the current tab strip intentionally paints/hit-tests
+    // only the first 128 tabs (see drawTabs()/handle()). There is NO overflow
+    // menu yet: tabs beyond 128 are not visible or clickable from the strip;
+    // use the window menu/shortcuts to reach them. The 900 spacing is only a
+    // namespace guard, not a promise that 900 tabs are displayed.
     enum { HIT_TAB_BASE = 100, HIT_CLOSE_BASE = 1000, HIT_PLUS = 2000 };
 
     TitleBar(int X, int Y, int W, int H);

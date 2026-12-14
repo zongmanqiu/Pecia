@@ -5,8 +5,8 @@
 
 ---
 
-**⬇️ ダウンロード 1.3.0: [Gitee](https://gitee.com/qiuzongman/pecia/releases/download/1.3.0/Pecia_x64_1.3.0.zip)**
- ｜ **[GitHub](https://github.com/zongmanqiu/Pecia/releases/download/1.3.0/Pecia_x64_1.3.0.zip)**
+**⬇️ ダウンロード 1.3.1: [Gitee](https://gitee.com/qiuzongman/pecia/releases/download/1.3.1/Pecia_x64_1.3.1.zip)**
+ ｜ **[GitHub](https://github.com/zongmanqiu/Pecia/releases/download/1.3.1/Pecia_x64_1.3.1.zip)**
 
 > リポジトリ: [Gitee](https://gitee.com/qiuzongman/pecia) | [GitHub](https://github.com/zongmanqiu/Pecia)
 
@@ -46,7 +46,7 @@
 REM ソースコードをダウンロード後、このスクリプトをダブルクリックするだけです。
 REM 以下の順序で実行されます：① ツールチェーン検査 → ② サードパーティライブラリ6つのダウンロード → ③ パッチ適用 →
 REM ④ cargo fetch + Rust FFI 2つのコンパイル → ⑤ FLTK + CMake で Pecia をビルド →
-REM 既定は窓なし33件。PECIA_GUI_TESTS=1 でGUIと実MCPを含む37件を実行。
+REM 既定は窓なし検査。PECIA_GUI_TESTS=1 でGUIと実MCPを含む全検査を実行。
 REM 初回の所要時間はネットワークとマシンに依存。2回目以降はキャッシュを再利用し、
 REM インクリメンタルビルド + テストで約1〜2分。
 build\full.bat
@@ -61,13 +61,14 @@ main/
 ├── CMakeLists.txt      ビルドルール（CMake エントリ）
 ├── main.cpp            プログラムエントリ
 ├── README.md           本ドキュメント（プロジェクト紹介/ダウンロード/画面/ビルド入門）
-├── docs/               他言語版 README(README.<lang>.md) + 画面スクリーンショット + intro.pptx
+├── docs/               他言語版 README(README.<lang>.md) + 画面スクリーンショット
 ├── 目录结构说明.md      ディレクトリとモジュールの仕様（引き継ぎ時に必須）
 ├── 开发指南.md         開発/リリース手順、アーキテクチャ概要とコミット前チェックリスト
 ├── AGENTS.md           エンジニアリング規約（協力者/AI ルール）
 ├── HISTORY.md          バージョン履歴（リリース時に先頭へ新しいバージョン節を追記。古い内容は変更しない）
 ├── LICENSE             AGPL-3.0 公式本文の逐語版（UTF-8、BOM なし。条項の改変は不可）
 ├── THIRD-PARTY-NOTICES.md  サードパーティライブラリの通知（名称/バージョン/ライセンス/パッチ数）
+├── licenses/           サードパーティ許諾文本（Rust crate を含む）
 ├── .gitignore          バージョン管理の無視ルール
 ├── .gitattributes      改行コードとテキスト属性のルール
 ├── core/               コア純論理（UI 無し）
@@ -94,12 +95,12 @@ main/
 | C++ | C++17 | — |
 | FLTK | 1.4.5 | https://github.com/fltk/fltk |
 | Lua | 5.5.1 | https://github.com/lua/lua |
-| PCRE2 | 10.47 | https://github.com/PCRE2Project/pcre2 |
-| md4c | 2026-09-11 (10fa4f44) | https://github.com/mity/md4c |
+| PCRE2 | 10.49 | https://github.com/PCRE2Project/pcre2 |
+| md4c | 2026-10-19 (f9e5eb23) | https://github.com/mity/md4c |
 | litehtml | 0.10 | https://github.com/litehtml/litehtml |
-| stb | 2026-08-02 (2c980bb5) | https://github.com/nothings/stb |
+| stb | 2026-12-11 (21866938) | https://github.com/nothings/stb |
 | mmdr (mermaid-rs-renderer) | 0.3.1 | crates.io (cargo) |
-| RaTeX（数式レンダリング、内蔵） | 0.1.14 | crates.io (cargo) |
+| RaTeX（数式レンダリング、内蔵） | 0.1.16 | crates.io (cargo) |
 | Rust | ≥ 1.85 | https://rustup.rs |
 | ビルド | CMake + NMake Makefiles + MSVC | — |
 

@@ -5,10 +5,13 @@
 // encodings, truncated sequences, mixed line endings) are locked here.
 #include "test_assert.h"
 #include "core/EncodingCore.h"
+#include "core/TextStatistics.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -285,6 +288,22 @@ static void test_trim_no_final_newline() {
     CHECK_EQ(newLen, (int)strlen("line with spaces"));
 }
 
+static void test_trim_crlf_and_mixed_eol() {
+    char crlf[] = "one   \r\ntwo\t\r\nthree\r\n";
+    int n = trimTrailingWhitespace(crlf, (int)strlen(crlf));
+    CHECK(strcmp(crlf, "one\r\ntwo\r\nthree\r\n") == 0);
+    CHECK_EQ(n, (int)strlen("one\r\ntwo\r\nthree\r\n"));
+
+    char mixed[] = "a  \r\nb \nc\t\r\nd   ";
+    n = trimTrailingWhitespace(mixed, (int)strlen(mixed));
+    CHECK(strcmp(mixed, "a\r\nb\nc\r\nd") == 0);
+    CHECK_EQ(n, (int)strlen("a\r\nb\nc\r\nd"));
+
+    char blank[] = "   \r\n\t\r\nx";
+    n = trimTrailingWhitespace(blank, (int)strlen(blank));
+    CHECK(strcmp(blank, "\r\n\r\nx") == 0);
+}
+
 // ---------------------------------------------------------------------------
 // trimLeadingBlank / trimEndingBlank / expandTabsToSpaces (save formatting)
 // ---------------------------------------------------------------------------
@@ -345,6 +364,42 @@ static void test_expand_tabs_none() {
     CHECK(out != nullptr);
     CHECK(strcmp(out, "no tabs here") == 0);
     delete[] out;
+}
+
+static void test_length_guards_fail_closed() {
+    char *out = reinterpret_cast<char *>(0x1);
+    int outLen = -1;
+    CHECK(!expandTabsToSpaces(nullptr, -1, 8, &out, &outLen));
+    CHECK(out == nullptr);
+    CHECK_EQ(outLen, 0);
+    CHECK(!normalizeLineEndings(nullptr, -1, EOL::CRLF, &out, &outLen));
+    CHECK(out == nullptr);
+    CHECK_EQ(outLen, 0);
+
+    // A small int source cannot express negative lengths; the size_t API
+    // still rejects null pointers for non-empty input before reading.
+    size_t wideLen = 99;
+    CHECK(!expandTabsToSpacesSize(nullptr, 1, 8, &out, &wideLen));
+    CHECK(out == nullptr);
+    CHECK_EQ(wideLen, static_cast<size_t>(0));
+    CHECK(!normalizeLineEndingsSize(nullptr, 1, EOL::CRLF, &out, &wideLen));
+    CHECK(out == nullptr);
+    CHECK_EQ(wideLen, static_cast<size_t>(0));
+
+    const char smallTabs[] = "\t\t";
+    CHECK(expandTabsToSpacesSize(smallTabs, 2, 16, &out, &wideLen));
+    CHECK(out != nullptr);
+    CHECK_EQ(wideLen, static_cast<size_t>(32));
+    delete[] out;
+    out = nullptr;
+
+    // srcLen itself is the initial output count. These calls fail on the
+    // first counted tab before any allocation, so the tiny buffer is never
+    // accessed at the bogus length.
+    const size_t maxSize = (std::numeric_limits<size_t>::max)();
+    CHECK(!expandTabsToSpacesSize(smallTabs, maxSize, 16, &out, &wideLen));
+    CHECK(out == nullptr);
+    CHECK_EQ(wideLen, static_cast<size_t>(0));
 }
 
 // ---------------------------------------------------------------------------
@@ -413,6 +468,38 @@ static void test_conversion_empty() {
 // main
 // ---------------------------------------------------------------------------
 
+static void test_text_statistics_unicode_and_eol() {
+    TextStatisticsData s;
+    const std::string cn = "你好ABC";
+    CHECK(calculateTextStatistics(cn.data(), cn.size(), s));
+    CHECK_EQ(s.characters, static_cast<std::size_t>(5));
+    CHECK_EQ(s.utf8Bytes, static_cast<std::size_t>(9));
+    CHECK_EQ(s.cjkCharacters, static_cast<std::size_t>(2));
+    CHECK_EQ(s.words, static_cast<std::size_t>(1));
+    CHECK_EQ(s.lines, static_cast<std::size_t>(1));
+
+    const std::string emoji = "a\xF0\x9F\x98\x80";
+    CHECK(calculateTextStatistics(emoji.data(), emoji.size(), s));
+    CHECK_EQ(s.characters, static_cast<std::size_t>(2));
+    CHECK_EQ(s.utf8Bytes, static_cast<std::size_t>(5));
+
+    CHECK(calculateTextStatistics("a\r\nb\rc\n", 7, s));
+    CHECK_EQ(s.characters, static_cast<std::size_t>(7));
+    CHECK_EQ(s.charactersNoSpace, static_cast<std::size_t>(3));
+    CHECK_EQ(s.lines, static_cast<std::size_t>(3));
+    CHECK_EQ(s.emptyLines, static_cast<std::size_t>(0));
+    CHECK(calculateTextStatistics("a\n\nb", 4, s));
+    CHECK_EQ(s.lines, static_cast<std::size_t>(3));
+    CHECK_EQ(s.emptyLines, static_cast<std::size_t>(1));
+    CHECK(calculateTextStatistics("", 0, s));
+    CHECK_EQ(s.lines, static_cast<std::size_t>(1));
+    CHECK_EQ(s.emptyLines, static_cast<std::size_t>(1));
+    CHECK(calculateTextStatistics("a\n", 2, s));
+    CHECK_EQ(s.lines, static_cast<std::size_t>(1));
+
+    CHECK(!calculateTextStatistics(nullptr, 1, s));
+}
+
 static void run_all() {
     test_utf8_ascii();
     test_utf8_multibyte();
@@ -432,6 +519,7 @@ static void run_all() {
     test_trim_all_spaces_line();
     test_trim_no_change();
     test_trim_no_final_newline();
+    test_trim_crlf_and_mixed_eol();
     test_leading_blank();
     test_leading_blank_none();
     test_ending_blank();
@@ -439,6 +527,8 @@ static void run_all() {
     test_expand_tabs();
     test_expand_tabs_width1();
     test_expand_tabs_none();
+    test_length_guards_fail_closed();
+    test_text_statistics_unicode_and_eol();
 #if defined(_WIN32)
     test_wide_roundtrip();
     test_gb18030_roundtrip();

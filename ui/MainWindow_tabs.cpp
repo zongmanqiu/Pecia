@@ -15,6 +15,7 @@
 #include "core/Theme.h"
 #include "core/I18n.h"
 #include "core/OpLog.h"
+#include "core/PathUtils.h"
 #include "ui/Layout.h"
 #include "ui/HoverMenuBar.h"
 #include <FL/Fl_Tabs.H>
@@ -29,18 +30,139 @@
 #include <FL/fl_draw.H>
 #include <stdio.h>
 #include <string.h>
+#include <filesystem>
 #include <string>
 #include <vector>
 
+namespace fs = std::filesystem;
+
 // --------------------------------------------------------------------------
 
+std::string MainWindow::normalizedFilePath(const char *path) {
+    if (!path || !path[0]) return {};
+    std::error_code ec;
+    fs::path p = pathutil::fromUtf8(path);
+    if (p.empty()) return {};
+    if (p.is_relative()) {
+        p = fs::absolute(p, ec);
+        if (ec) return {};
+    }
+    // For existing files canonical() resolves "..", short names and symlinks;
+    // weakly_canonical() also handles a path that does not exist yet without
+    // throwing. Keep the lexical absolute path if the OS rejects resolution.
+    fs::path full = fs::weakly_canonical(p, ec);
+    if (ec || full.empty()) {
+        ec.clear();
+        full = p.lexically_normal();
+    }
+    std::wstring wide = full.wstring();
+#if defined(_WIN32)
+    if (!wide.empty()) {
+        // Compare existing files by their final NT path when available. This
+        // additionally unifies case and 8.3 aliases without requiring the
+        // file to be a directory. Failure (e.g. sharing restrictions) leaves
+        // the lexical normalized path in place.
+        HANDLE h = CreateFileW(wide.c_str(), 0,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                               nullptr, OPEN_EXISTING,
+                               FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+        if (h != INVALID_HANDLE_VALUE) {
+            wchar_t finalPath[32768];
+            const DWORD n = GetFinalPathNameByHandleW(
+                h, finalPath, static_cast<DWORD>(std::size(finalPath)),
+                FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+            if (n > 0 && n < std::size(finalPath))
+                wide.assign(finalPath, n);
+            CloseHandle(h);
+        }
+        CharLowerBuffW(wide.data(), static_cast<DWORD>(wide.size()));
+        const int n = WideCharToMultiByte(CP_UTF8, 0, wide.c_str(),
+                                          static_cast<int>(wide.size()),
+                                          nullptr, 0, nullptr, nullptr);
+        if (n > 0) {
+            std::string utf8(static_cast<size_t>(n), '\0');
+            WideCharToMultiByte(CP_UTF8, 0, wide.c_str(),
+                                static_cast<int>(wide.size()),
+                                &utf8[0], n, nullptr, nullptr);
+            return utf8;
+        }
+        return {};
+    }
+#else
+    return full.string();
+#endif
+    return {};
+}
+
 int MainWindow::findTabByPath(const char *path) const {
-    if (!path || !path[0]) return -1;
+    const std::string wanted = normalizedFilePath(path);
+    if (wanted.empty()) return -1;
     for (int i = 0; i < (int)m_tabsList.size(); ++i) {
-        const char *p = m_tabsList[i].doc->filePath();
-        if (p && strcmp(p, path) == 0) return i;
+        const char *p = m_tabsList[i].doc ? m_tabsList[i].doc->filePath() : "";
+        if (!p || !p[0]) continue;
+        if (normalizedFilePath(p) == wanted) return i;
     }
     return -1;
+}
+
+MainWindow::LuaDocumentGuard MainWindow::captureLuaDocumentGuard(const Tab &tab) const {
+    LuaDocumentGuard guard;
+    guard.windowAlive = m_alive;
+    guard.tabAlive = tab.alive;
+    guard.generation = m_tabGeneration;
+    guard.doc = tab.doc;
+    guard.buffer = tab.doc ? tab.doc->buffer() : nullptr;
+    guard.contentRev = tab.doc ? tab.doc->contentRev() : 0;
+    return guard;
+}
+
+bool MainWindow::validateLuaDocumentGuard(const LuaDocumentGuard &guard,
+                                          std::string *why) const {
+    auto fail = [why](const char *reason) {
+        if (why) *why = reason;
+        return false;
+    };
+    if (!guard.windowAlive || !guard.windowAlive->load() || !m_alive->load() ||
+        !guard.tabAlive || !guard.tabAlive->load())
+        return fail("document_closed_during_wait");
+    if (guard.generation != m_tabGeneration)
+        return fail("document_closed_or_replaced_during_wait");
+    int i = activeTabIndex();
+    if (i < 0 || i >= static_cast<int>(m_tabsList.size()))
+        return fail("original_document_not_active");
+    const Tab &now = m_tabsList[i];
+    if (now.doc != guard.doc || !now.doc || now.doc->buffer() != guard.buffer ||
+        now.editor->buffer() != guard.buffer)
+        return fail("original_document_changed_during_wait");
+    if (now.doc->contentRev() != guard.contentRev)
+        return fail("document_edited_during_wait");
+    if (!now.doc->isEditable()) return fail("document_read_only_during_wait");
+    return true;
+}
+
+void MainWindow::noteLuaHostDocumentWrite(LuaDocumentGuard &guard) const {
+    if (!guard.windowAlive || !guard.windowAlive->load() || !m_alive->load() ||
+        !guard.tabAlive || !guard.tabAlive->load()) return;
+    if (guard.generation != m_tabGeneration) return;
+    const int i = activeTabIndex();
+    if (i < 0 || i >= static_cast<int>(m_tabsList.size())) return;
+    const Tab &now = m_tabsList[i];
+    if (now.doc != guard.doc || !now.doc || now.doc->buffer() != guard.buffer ||
+        now.editor->buffer() != guard.buffer || !now.doc->isEditable()) return;
+    guard.contentRev = now.doc->contentRev();
+}
+
+void MainWindow::retireTabLiveness(Tab &tab) {
+    if (tab.alive) tab.alive->store(false);
+}
+
+void MainWindow::detachTabBars() {
+    // Do not call clearMatchHighlight() through the outgoing editor here.
+    // Some callers erase/remove before this boundary historically; detaching
+    // and cancelling is pointer-free, and deleting the editor removes its
+    // match ranges with it. The next tab starts with a clean bar state.
+    if (m_findBar) m_findBar->detachEditor();
+    if (m_goToBar) m_goToBar->detachEditor();
 }
 
 // --------------------------------------------------------------------------
@@ -78,7 +200,10 @@ void MainWindow::closeOtherTabs(int keepIndex) {
         switchToTab(i);
         if (!checkSaveBeforeClose(i)) break;   // user cancelled
         Tab t = m_tabsList[i];
+        retireTabLiveness(t);
+        detachTabBars();
         m_tabsList.erase(m_tabsList.begin() + i);
+        ++m_tabGeneration;
         // Same detach + destroy-page-before-doc ordering as closeTab.
         t.editor->buffer(nullptr);
         m_tabs->remove(t.page);
@@ -208,6 +333,7 @@ int MainWindow::addTab(Document *doc, const char * /*label*/) {
     t.page = page;
     t.editor = ed;
     m_tabsList.push_back(t);
+    ++m_tabGeneration;
 
     // Hook the buffer's modify callback so the title's * mark stays in sync
     doc->buffer()->add_modify_callback(cbModify, this);
@@ -223,11 +349,12 @@ int MainWindow::addTab(Document *doc, const char * /*label*/) {
     // next Ctrl+F / Ctrl+G binds to this fresh tab (see switchToTab).
     bool barHidden = false;
     if (m_findBar && m_findBar->visible()) {
-        m_findBar->clearMatchHighlight();
+        m_findBar->detachEditor();
         m_findBar->hide();
         barHidden = true;
     }
     if (m_goToBar && m_goToBar->visible()) {
+        m_goToBar->detachEditor();
         m_goToBar->hide();
         barHidden = true;
     }
@@ -421,6 +548,11 @@ void MainWindow::layoutTabs() {
 // Tab management
 void MainWindow::switchToTab(int index) {
     if (index < 0 || index >= (int)m_tabsList.size()) return;
+    // Clear the outgoing tab's search painting while its editor is still
+    // live. closeTab() detaches first, so this is a no-op there and cannot
+    // reach a deleted editor through the shared find bar.
+    if (Tab *outgoing = activeTab())
+        if (m_findBar) m_findBar->clearMatchHighlightIfBound(outgoing->editor);
     // The last script-run result belongs to the document it ran on; carrying
     // it over to another tab would be a lie (m037).
     m_scriptNotice.clear();
@@ -444,13 +576,20 @@ void MainWindow::switchToTab(int index) {
     // user reopens them via Ctrl+F / Ctrl+G and they bind to this tab.
     bool barHidden = false;
     if (m_findBar && m_findBar->visible()) {
-        m_findBar->clearMatchHighlight();
+        // switchToTab may run after closeTab() already deleted the outgoing
+        // page, so never clear highlights through the old editor here.
+        m_findBar->detachEditor();
         m_findBar->hide();
         barHidden = true;
+    } else if (m_findBar) {
+        m_findBar->setEditor(m_tabsList[index].editor);
     }
     if (m_goToBar && m_goToBar->visible()) {
+        m_goToBar->detachEditor();
         m_goToBar->hide();
         barHidden = true;
+    } else if (m_goToBar) {
+        m_goToBar->setEditor(m_tabsList[index].editor);
     }
     if (barHidden) layoutTabs();
 

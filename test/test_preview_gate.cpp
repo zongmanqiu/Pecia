@@ -57,9 +57,13 @@ namespace fs = std::filesystem;
 static fs::path g_scratch;
 
 static void makeScratch() {
-    g_scratch = fs::temp_directory_path() / "pecia_preview_gate";
-    fs::remove_all(g_scratch);
-    fs::create_directories(g_scratch);
+    const unsigned long pid = GetCurrentProcessId();
+    g_scratch = fs::temp_directory_path() /
+        ("pecia_preview_gate_" + std::to_string(pid));
+    std::error_code ec;
+    fs::remove_all(g_scratch, ec);
+    fs::create_directories(g_scratch, ec);
+    CHECK(!ec);
 }
 
 static fs::path writeDoc(const char *name, const std::string &text) {

@@ -40,11 +40,16 @@ Cargo.lock text eol=lf
 
 # Docs: keep LF so diffs stay readable across platforms.
 *.md   text eol=lf
+*.html text eol=lf
 *.txt  text eol=lf
 *.json text eol=lf
 *.yml  text eol=lf
 *.yaml text eol=lf
 *.ini  text eol=lf
+
+# Extensionless control files: pin LF so autocrlf cannot nag on every status.
+.gitattributes text eol=lf
+.gitignore     text eol=lf
 
 # Binary assets: never touch.
 *.png  binary

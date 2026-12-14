@@ -50,7 +50,6 @@ end
 for i = #lines, 2, -1 do
     local j = math.random(i)
     lines[i], lines[j] = lines[j], lines[i]
-    eols[i], eols[j] = eols[j], eols[i]
 end
 
 local out = {}

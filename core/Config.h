@@ -65,6 +65,16 @@ Config();
     LoadRecovery takeLoadRecovery();
     bool writeBlocked() const { return m_writeBlocked.load(); }
 
+    // Empty after a successful save; otherwise a short explanation of the
+    // most recent failed save. saveAll() keeps its historical void return,
+    // but callers and tests can now observe that dirty keys were retained.
+    std::string lastSaveError() const;
+
+    // Single source of truth for startup validation and setters/getters.
+    static constexpr int kDefaultTabWidth = 4;
+    static constexpr int kMinTabWidth = 1;
+    static constexpr int kMaxTabWidth = 16;
+
     // Window geometry
     void getWindow(int &x, int &y, int &w, int &h, int &flags) const;
     void setWindow(int x, int y, int w, int h, int flags);
@@ -418,6 +428,7 @@ private:
     // writes from the watcher timeout and the UI don't corrupt the file
     // or trip the file-change check.
     mutable std::mutex m_ioMutex;
+    std::string m_lastSaveError;
 
     // File-change notification via ReadDirectoryChangesW (Windows).
     // When settings.ini is modified by another process, the watcher
@@ -437,6 +448,8 @@ private:
 
     // Internal helpers
     std::filesystem::path getExeDir() const;
+    bool saveAllLocked();
+    void setLastSaveError(const std::string &error);
 
     // Shared constructor body: resolves paths, loads entries, validates
     // defaults, and persists if needed. Used by both constructors.

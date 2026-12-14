@@ -51,10 +51,12 @@ end
 local idx = {}
 for i = 1, #lines do idx[i] = i end
 table.sort(idx, function(a, b) return lines[a] < lines[b] end)
-local nl2, ne = {}, {}
-for i = 1, #idx do nl2[i] = lines[idx[i]]; ne[i] = eols[idx[i]] end
-lines, eols = nl2, ne
+local sorted = {}
+for i = 1, #idx do sorted[i] = lines[idx[i]] end
+lines = sorted
 
+-- EOLs are positional separators, not line content: never move the final
+-- empty EOL to another line or swap CRLF/LF endings between rows.
 local out = {}
 for i = 1, #lines do out[#out + 1] = lines[i] .. eols[i] end
 return table.concat(out, "")

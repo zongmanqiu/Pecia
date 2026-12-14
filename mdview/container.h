@@ -157,7 +157,11 @@ public:
     // 自包含的网页资源：浏览器直接打开 index.html 即可，导出到别处也只是
     // 把整个文件夹复制过去。不再另设 temp\*.img 缓存（同一张图会存两份，
     // 且哈希名既不可读也打不开）。
-    void set_asset_dir(const std::string& dir) { m_asset_dir = dir; }
+    void set_asset_dir(const std::string& dir)
+    {
+        if (m_asset_dir != dir) m_remoteDirReserved = false;
+        m_asset_dir = dir;
+    }
     // Export and preview share one URL->asset-name table, including its
     // collision suffixes, under the allocator's own mutex.
     const std::shared_ptr<RemoteImageNameAllocator>& remote_names() const
@@ -211,6 +215,7 @@ private:
     bool m_force_remote_refresh = false;   // one render only (see setter)
     std::shared_ptr<RemoteImageNameAllocator> m_remoteNames =
         std::make_shared<RemoteImageNameAllocator>();
+    bool m_remoteDirReserved = false;
     std::map<std::string, Fl_Image*> m_images;
     // 按 路径@WxH 键的缩放缓存。存的是「按布局框尺寸」的副本（1.65 MB/张量级），
     // 是图片内存的大头，所以用真 LRU（按字节淘汰单条）而不是「满 N 条全清」——
@@ -246,6 +251,11 @@ private:
     remote_done_cb_t m_remote_done_cb;   // 远程图片下载完成（主线程）
     remote_settled_cb_t m_remote_settled_cb;   // 全部远程图结束（成功/失败）
     std::shared_ptr<RemoteGenerationState> m_remoteState;
+    // URL -> generation state for downloads currently in flight on the UI
+    // thread. Comparing the state (not just the URL) prevents a stale callback
+    // from erasing a newer generation's entry after clear_images().
+    std::map<std::string, std::shared_ptr<RemoteGenerationState>> m_remoteInFlight;
+    mutable std::map<std::string, bool> m_loggedImageDenials;
     std::map<std::string, ResolvedFont> m_font_map;   // CSS font-family 值 → 解析结果
     std::string m_base_font_name;                     // 预览基准字体名（编辑器字体）
     Fl_Font     m_base_face = -1;                     // 基准字体解析结果（-1=未安装）
@@ -253,6 +263,7 @@ private:
     Fl_Image* load_image_file(const std::string&);
     Fl_Image* load_bitmap_file(const std::string&);   // stb_image 加载位图（本地/缓存）
     Fl_Image* load_gif_file(const std::string& file, const std::string& key);  // GIF 多帧加载（本地/远程缓存），注册动画，返回首帧
+    void dispose_gif(const std::map<std::string, GifAnim*>::iterator& it); // cancel timer + free one registered instance
     Fl_Image* load_svg_text(const std::string&);      // mmdr FFI 渲染 SVG 文本为位图
     // 按 URL 类型分派加载缓存文件（SVG/GIF/位图）。远程"下载完成"与
     // "缓存已存在"两条路径必须共用它，否则会首次显示、之后变占位。

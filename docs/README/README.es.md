@@ -5,8 +5,8 @@
 
 ---
 
-**⬇️ Descargar 1.3.0: [Gitee](https://gitee.com/qiuzongman/pecia/releases/download/1.3.0/Pecia_x64_1.3.0.zip)**
- ｜ **[GitHub](https://github.com/zongmanqiu/Pecia/releases/download/1.3.0/Pecia_x64_1.3.0.zip)**
+**⬇️ Descargar 1.3.1: [Gitee](https://gitee.com/qiuzongman/pecia/releases/download/1.3.1/Pecia_x64_1.3.1.zip)**
+ ｜ **[GitHub](https://github.com/zongmanqiu/Pecia/releases/download/1.3.1/Pecia_x64_1.3.1.zip)**
 
 > Repo: [Gitee](https://gitee.com/qiuzongman/pecia) | [GitHub](https://github.com/zongmanqiu/Pecia)
 
@@ -43,11 +43,11 @@
 ### Compilación (Recomendado: un solo clic)
 
 ```bat
-# Después de descargar el código fuente, basta con hacer doble clic en este script.
-# Ejecuta en orden: 1 verificación de la cadena de herramientas → 2 descarga de 6 bibliotecas de terceros → 3 aplicación de parches →
-# 4 cargo fetch + compilación de dos FFI Rust → 5 compilación de FLTK + build CMake del trío Pecia →
-# predeterminado: 33 pruebas sin ventanas; PECIA_GUI_TESTS=1 ejecuta las 37 (GUI + MCP real).
-# La duración de la primera compilación depende de la red y el equipo; después se reutiliza la caché, compilación incremental + prueba ≈ 1-2 minutos.
+REM Después de descargar el código fuente, basta con hacer doble clic en este script.
+REM Ejecuta en orden: 1 verificación de la cadena de herramientas → 2 descarga de 6 bibliotecas de terceros → 3 aplicación de parches →
+REM 4 cargo fetch + compilación de dos FFI Rust → 5 compilación de FLTK + CMake compila Pecia →
+REM predeterminado: pruebas sin ventanas; PECIA_GUI_TESTS=1 ejecuta la suite completa (GUI + MCP real).
+REM La duración de la primera compilación depende de la red y el equipo; después se reutiliza la caché, compilación incremental + prueba ≈ 1-2 minutos.
 build\full.bat
 ```
 
@@ -60,13 +60,14 @@ main/
 ├── CMakeLists.txt      Reglas de compilación (punto de entrada CMake)
 ├── main.cpp            Punto de entrada del programa
 ├── README.md           Este documento (introducción del proyecto/descarga/interfaz/entrada de compilación)
-├── docs/               Versiones del README en otros idiomas (README.<lang>.md) + capturas de pantalla de la interfaz + intro.pptx
+├── docs/               Versiones del README en otros idiomas (README.<lang>.md) + capturas de pantalla de la interfaz
 ├── 目录结构说明.md      Especificaciones de directorios y módulos (lectura obligatoria para nuevos desarrolladores)
 ├── 开发指南.md         Flujo de desarrollo/publicación, resumen de arquitectura y lista de verificación previa al commit
 ├── AGENTS.md           Convenciones de ingeniería (colaboradores/reglas de IA)
 ├── HISTORY.md          Historial de versiones (al publicar, añadir una nueva sección de versión arriba; mantener el contenido antiguo sin cambios)
 ├── LICENSE             Texto oficial literal de AGPL-3.0 (UTF-8, sin BOM; no se pueden modificar los términos)
 ├── THIRD-PARTY-NOTICES.md  Avisos de bibliotecas de terceros (nombre/versión/licencia/número de parches)
+├── licenses/           Textos de licencias de terceros (incluidos crates Rust)
 ├── .gitignore          Reglas de ignorado del control de versiones
 ├── .gitattributes      Reglas de fin de línea y atributos de texto
 ├── core/               Lógica pura (sin UI)
@@ -93,12 +94,12 @@ main/
 | C++ | C++17 | — |
 | FLTK | 1.4.5 | https://github.com/fltk/fltk |
 | Lua | 5.5.1 | https://github.com/lua/lua |
-| PCRE2 | 10.47 | https://github.com/PCRE2Project/pcre2 |
-| md4c | 2026-09-11 (10fa4f44) | https://github.com/mity/md4c |
+| PCRE2 | 10.49 | https://github.com/PCRE2Project/pcre2 |
+| md4c | 2026-10-19 (f9e5eb23) | https://github.com/mity/md4c |
 | litehtml | 0.10 | https://github.com/litehtml/litehtml |
-| stb | 2026-08-02 (2c980bb5) | https://github.com/nothings/stb |
+| stb | 2026-12-11 (21866938) | https://github.com/nothings/stb |
 | mmdr (mermaid-rs-renderer) | 0.3.1 | crates.io (cargo) |
-| RaTeX (renderizado de fórmulas, integrado) | 0.1.14 | crates.io (cargo) |
+| RaTeX (renderizado de fórmulas, integrado) | 0.1.16 | crates.io (cargo) |
 | Rust | ≥ 1.85 | https://rustup.rs |
 | Compilación | CMake + NMake Makefiles + MSVC | — |
 

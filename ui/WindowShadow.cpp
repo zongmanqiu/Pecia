@@ -29,6 +29,7 @@
 #include "WindowFrame.h"   // windowCoversWorkArea / windowChrome::*
 #include "ui/NativeSubclass.h"
 #include "core/Theme.h"       // g_borderColour (same colour as every frame)
+#include "core/OpLog.h"
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -230,20 +231,30 @@ namespace windowShadow {
 // the native window disappearing.
 static LRESULT WINAPI menuShadowProc(HWND hwnd, UINT msg, WPARAM wp,
                                      LPARAM lp) {
-    switch (msg) {
-    case WM_WINDOWPOSCHANGED:
-    case WM_SHOWWINDOW: {
-        LRESULT ret = nativeSubclass::forward(hwnd, menuShadowProc, msg, wp, lp);
-        sync(fl_find(hwnd));
-        return ret;
+    try {
+        switch (msg) {
+        case WM_WINDOWPOSCHANGED:
+        case WM_SHOWWINDOW: {
+            LRESULT ret = nativeSubclass::forward(hwnd, menuShadowProc, msg, wp, lp);
+            sync(fl_find(hwnd));
+            return ret;
+        }
+        case WM_DESTROY:
+        case WM_NCDESTROY: {
+            WNDPROC next = nativeSubclass::below(hwnd, menuShadowProc);
+            LRESULT ret = next
+                ? CallWindowProcW(next, hwnd, msg, wp, lp)
+                : DefWindowProcW(hwnd, msg, wp, lp);
+            detachHwnd(reinterpret_cast<void *>(hwnd));
+            nativeSubclass::detachAll(hwnd);
+            return ret;
+        }
+        }
+        return nativeSubclass::forward(hwnd, menuShadowProc, msg, wp, lp);
+    } catch (...) {
+        opLog("menuShadowProc: unknown exception msg=%u", msg);
+        return 0;
     }
-    case WM_DESTROY:
-    case WM_NCDESTROY:
-        detachHwnd(reinterpret_cast<void *>(hwnd));
-        nativeSubclass::detachAll(hwnd);
-        break;
-    }
-    return nativeSubclass::forward(hwnd, menuShadowProc, msg, wp, lp);
 }
 #endif
 

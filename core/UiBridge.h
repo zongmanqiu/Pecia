@@ -1,5 +1,5 @@
 // UiBridge.h - dependency-inversion seam between the core/editor layers
-// and the UI layer. Core code (Document, FileManager) must not include
+// and the UI layer. Core code (Document) must not include
 // FLTK widgets or dialog classes; instead they report user-facing events
 // through this interface and MainWindow injects a concrete implementation.
 #pragma once

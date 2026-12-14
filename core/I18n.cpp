@@ -10,6 +10,9 @@
 #include <string.h>
 #include <stdlib.h>
 #include <string>
+#include <vector>
+#include <cstdarg>
+#include <cctype>
 #include <errno.h>
 
 #if defined(_WIN32)
@@ -36,6 +39,187 @@ static char *trim(char *s) {
     return s;
 }
 
+// Validate the small conversion subset used by language files. Positional
+// arguments, '*' width/precision and %n are rejected because the safe
+// formatter deliberately supports sequential, value-owned arguments only.
+// Invalid entries are not loaded: a malformed translation then falls back
+// to its key instead of becoming a format/attack surface.
+static bool validTranslationFormats(const char *s) {
+    for (const char *p = s; *p; ++p) {
+        if (*p != '%') continue;
+        if (p[1] == '%') { ++p; continue; }
+        const char *q = p + 1;
+        if (*q == '-' || *q == '+' || *q == ' ' || *q == '#' || *q == '0')
+            ++q;
+        unsigned width = 0;
+        while (*q >= '0' && *q <= '9') {
+            width = width * 10 + static_cast<unsigned>(*q - '0');
+            if (width > 4096) return false;
+            ++q;
+        }
+        if (*q == '.') {
+            ++q;
+            unsigned precision = 0;
+            while (*q >= '0' && *q <= '9') {
+                precision = precision * 10 + static_cast<unsigned>(*q - '0');
+                if (precision > 4096) return false;
+                ++q;
+            }
+        }
+        if (q[0] == 'l' && q[1] == 'l') q += 2;
+        else if (*q == 'l' || *q == 'h' || *q == 'j' || *q == 'z' ||
+                 *q == 't' || *q == 'L')
+            ++q;
+        if (*q != 's' && *q != 'd' && *q != 'i' && *q != 'u' &&
+            *q != 'f' && *q != 'F' && *q != 'e' && *q != 'E' &&
+            *q != 'g' && *q != 'G' && *q != 'x' && *q != 'X' &&
+            *q != 'o' && *q != 'c')
+            return false;
+        p = q;
+    }
+    return true;
+}
+
+namespace {
+
+enum class FormatKind { String, Integer, Real };
+struct FormatArg {
+    FormatKind kind;
+    const char *text = nullptr;
+    std::int64_t integer = 0;
+    double real = 0.0;
+};
+
+bool parseConversion(const char *p, const char *&q) {
+    if (!p || *p != '%' || p[1] == '%') return false;
+    q = p + 1;
+    if (*q == '-' || *q == '+' || *q == ' ' || *q == '#' || *q == '0')
+        ++q;
+    unsigned width = 0;
+    while (*q >= '0' && *q <= '9') {
+        width = width * 10 + static_cast<unsigned>(*q - '0');
+        if (width > 4096) return false;
+        ++q;
+    }
+    if (*q == '.') {
+        ++q;
+        unsigned precision = 0;
+        while (*q >= '0' && *q <= '9') {
+            precision = precision * 10 + static_cast<unsigned>(*q - '0');
+            if (precision > 4096) return false;
+            ++q;
+        }
+    }
+    if (q[0] == 'l' && q[1] == 'l') q += 2;
+    else if (*q == 'l' || *q == 'h' || *q == 'j' || *q == 'z' ||
+             *q == 't' || *q == 'L')
+        ++q;
+    return *q == 's' || *q == 'd' || *q == 'i' || *q == 'u' ||
+           *q == 'f' || *q == 'F' || *q == 'e' || *q == 'E' ||
+           *q == 'g' || *q == 'G' || *q == 'x' || *q == 'X' ||
+           *q == 'o' || *q == 'c';
+}
+
+std::string formatOne(const char *spec, const char *end, const FormatArg &arg) {
+    if (!parseConversion(spec, end)) return {};
+    const char type = *end;
+    if (arg.kind == FormatKind::String && type != 's') return {};
+    if (arg.kind == FormatKind::Integer &&
+        !(type == 'd' || type == 'i' || type == 'u' || type == 'x' ||
+          type == 'X' || type == 'o' || type == 'c'))
+        return {};
+    if (arg.kind == FormatKind::Real &&
+        !(type == 'f' || type == 'F' || type == 'e' || type == 'E' ||
+          type == 'g' || type == 'G'))
+        return {};
+
+    // Build a standalone conversion from validated flags/width/precision.
+    // Integer conversions get an explicit ll modifier to match int64_t;
+    // floating point always receives double. No other translation text can
+    // become a printf format directive.
+    std::string clean(spec, static_cast<size_t>(end - spec + 1));
+    const size_t typePos = clean.size() - 1;
+    for (size_t i = typePos; i > 0;) {
+        --i;
+        const char c = clean[i];
+        if (c == 'l' || c == 'h' || c == 'j' || c == 'z' ||
+            c == 't' || c == 'L')
+            clean.erase(i, 1);
+    }
+    if (arg.kind == FormatKind::Integer && type != 'c' && type != 's')
+        clean.insert(clean.size() - 1, "ll");
+
+    int needed = 0;
+    if (arg.kind == FormatKind::String) {
+        needed = snprintf(nullptr, 0, clean.c_str(),
+                          arg.text ? arg.text : "");
+    } else if (arg.kind == FormatKind::Integer) {
+        if (type == 'c') {
+            needed = snprintf(nullptr, 0, clean.c_str(),
+                              static_cast<int>(arg.integer));
+        } else if (type == 'u' || type == 'x' || type == 'X' || type == 'o') {
+            needed = snprintf(nullptr, 0, clean.c_str(),
+                              static_cast<unsigned long long>(arg.integer));
+        } else {
+            needed = snprintf(nullptr, 0, clean.c_str(),
+                              static_cast<long long>(arg.integer));
+        }
+    } else {
+        needed = snprintf(nullptr, 0, clean.c_str(), arg.real);
+    }
+    if (needed <= 0) return {};
+    std::vector<char> buf(static_cast<size_t>(needed) + 1);
+    if (arg.kind == FormatKind::String) {
+        snprintf(buf.data(), buf.size(), clean.c_str(),
+                 arg.text ? arg.text : "");
+    } else if (arg.kind == FormatKind::Integer) {
+        if (type == 'c') {
+            snprintf(buf.data(), buf.size(), clean.c_str(),
+                     static_cast<int>(arg.integer));
+        } else if (type == 'u' || type == 'x' || type == 'X' || type == 'o') {
+            snprintf(buf.data(), buf.size(), clean.c_str(),
+                     static_cast<unsigned long long>(arg.integer));
+        } else {
+            snprintf(buf.data(), buf.size(), clean.c_str(),
+                     static_cast<long long>(arg.integer));
+        }
+    } else {
+        snprintf(buf.data(), buf.size(), clean.c_str(), arg.real);
+    }
+    return std::string(buf.data(), static_cast<size_t>(needed));
+}
+
+std::string safeFormat(const char *translation,
+                       const std::vector<FormatArg> &args) {
+    std::string out;
+    size_t argIndex = 0;
+    for (const char *p = translation; *p;) {
+        if (*p != '%' || p[1] == '\0') {
+            out += *p++;
+            continue;
+        }
+        if (p[1] == '%') {
+            out += '%';
+            p += 2;
+            continue;
+        }
+
+        const char *q = nullptr;
+        if (!parseConversion(p, q) || argIndex >= args.size()) {
+            // Invalid or missing argument: preserve the percent as ordinary
+            // text and continue scanning; never call printf on this span.
+            out += *p++;
+            continue;
+        }
+
+        const FormatArg &arg = args[argIndex++];
+        out += formatOne(p, q, arg);
+        p = q + 1;
+    }
+    return out;
+}
+
+} // namespace
 
 bool I18n::load(const char *code) {
     if (!code || !code[0]) return false;
@@ -98,6 +282,7 @@ bool I18n::load(const char *code) {
             *dst = 0;
         }
 
+        if (!validTranslationFormats(val)) continue;
         if (s_count >= I18N_MAX_ENTRIES) break;
         fl_strlcpy(s_entries[s_count].key,   key, I18N_MAX_LEN);
         fl_strlcpy(s_entries[s_count].value, val, I18N_MAX_LEN);
@@ -117,6 +302,37 @@ const char *I18n::get(const char *key) {
     return key;
 }
 
+std::string I18n::format(const char *key, const char *a0) {
+    return safeFormat(get(key), {{FormatKind::String, a0, 0, 0.0}});
+}
+
+std::string I18n::format(const char *key, const char *a0, const char *a1) {
+    return safeFormat(get(key), {
+        {FormatKind::String, a0, 0, 0.0},
+        {FormatKind::String, a1, 0, 0.0}
+    });
+}
+
+std::string I18n::format(const char *key, const std::string &a0) {
+    return format(key, a0.c_str());
+}
+
+std::string I18n::format(const char *key, int a0) {
+    return format(key, static_cast<std::int64_t>(a0));
+}
+
+std::string I18n::format(const char *key, unsigned a0) {
+    return format(key, static_cast<std::int64_t>(a0));
+}
+
+std::string I18n::format(const char *key, std::int64_t a0) {
+    return safeFormat(get(key), {{FormatKind::Integer, nullptr, a0, 0.0}});
+}
+
+std::string I18n::format(const char *key, double a0) {
+    return safeFormat(get(key), {{FormatKind::Real, nullptr, 0, a0}});
+}
+
 const char *I18n::currentCode() {
     return s_code;
 }
@@ -126,19 +342,54 @@ const char *I18n::currentCode() {
 // it - if the mapped candidate has no file, fall back to English.
 const char *I18n::detectSystemLang() {
 #if defined(_WIN32)
-    const LANGID id = GetUserDefaultUILanguage();
-    const char *candidate = "en";
-    switch (id) {
-        case 0x0009:                       candidate = "en";    break; // en
-        case 0x0409:                       candidate = "en";    break; // en-US
-        case 0x0804:                       candidate = "zh-CN"; break; // zh-CN
-        case 0x0404:                       candidate = "zh-CN"; break; // zh-TW (no zh-TW.ini; zh-CN is closest shipped)
-        default:
-            // Any other Chinese sublanguage (zh-HK, zh-SG, ...) has no
-            // .ini file; zh-CN is the closest match we ship.
-            if ((id & 0xFF) == LANG_CHINESE) candidate = "zh-CN";
-            break;
+    // Use the full locale name so every shipped language is considered, not
+    // only the old hard-coded English/Chinese cases. Match language and,
+    // when available, region (pt-BR); then fall back to the language prefix.
+    wchar_t localeName[LOCALE_NAME_MAX_LENGTH] = {};
+    if (GetUserDefaultLocaleName(localeName, LOCALE_NAME_MAX_LENGTH) > 0) {
+        std::string locale;
+        const int n = WideCharToMultiByte(CP_UTF8, 0, localeName, -1,
+                                          nullptr, 0, nullptr, nullptr);
+        if (n > 0) {
+            locale.assign(static_cast<size_t>(n - 1), '\0');
+            for (char &c : locale) c = static_cast<char>(tolower((unsigned char)c));
+        }
+        const std::vector<LangInfo> languages = scanLanguages();
+        std::string prefix;
+        const size_t dash = locale.find('-');
+        if (dash != std::string::npos) prefix = locale.substr(0, dash);
+
+        std::string exact;
+        for (const LangInfo &info : languages) {
+            std::string code = info.code;
+            for (char &c : code) c = static_cast<char>(tolower((unsigned char)c));
+            if (code == locale) { exact = info.code; break; }
+            if (!prefix.empty() && code == prefix) exact = info.code;
+        }
+        // Chinese region semantics matter: TW/HK/MO use the traditional
+        // catalog, while SG and other regions use simplified.
+        if (exact.empty() && prefix == "zh") {
+            exact = (locale.find("tw") != std::string::npos ||
+                     locale.find("hk") != std::string::npos ||
+                     locale.find("mo") != std::string::npos) ? "zh-TW" : "zh-CN";
+        }
+        // For other languages prefer a regional match (pt-BR) over a prefix
+        // match if both exist.
+        if (exact.empty() && dash != std::string::npos) {
+            for (const LangInfo &info : languages) {
+                std::string code = info.code;
+                for (char &c : code) c = static_cast<char>(tolower((unsigned char)c));
+                if (code.rfind(prefix + "-", 0) == 0) { exact = info.code; break; }
+            }
+        }
+        if (!exact.empty() && load(exact.c_str())) return currentCode();
     }
+
+    // Legacy LANGID fallback for systems without the locale-name API.
+    const LANGID id = GetUserDefaultUILanguage();
+    const char *candidate = ((id & 0xFF) == LANG_CHINESE)
+        ? ((id == 0x0404 || id == 0x0C04 || id == 0x1404) ? "zh-TW" : "zh-CN")
+        : "en";
     if (load(candidate)) return candidate;
 #endif
     load("en");
@@ -212,17 +463,25 @@ std::vector<I18n::LangInfo> I18n::scanLanguages() {
     do {
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
 
-        char fileName[256];
-        WideCharToMultiByte(CP_UTF8, 0, fd.cFileName, -1, fileName, sizeof(fileName), nullptr, nullptr);
+        // Never use an uninitialized fixed-size buffer: query the exact
+        // UTF-8 length and skip a filename that cannot be represented.
+        const int nameLen = WideCharToMultiByte(
+            CP_UTF8, 0, fd.cFileName, -1, nullptr, 0, nullptr, nullptr);
+        if (nameLen <= 1) continue;
+        std::string fileName(static_cast<size_t>(nameLen - 1), '\0');
+        const int written = WideCharToMultiByte(
+            CP_UTF8, 0, fd.cFileName, -1, fileName.data(), nameLen,
+            nullptr, nullptr);
+        if (written != nameLen || fileName.empty()) continue;
 
         // Extract stem (remove .ini extension)
-        char *dot = strrchr(fileName, '.');
-        if (dot) *dot = '\0';
+        const size_t dotPos = fileName.find_last_of('.');
+        if (dotPos != std::string::npos) fileName.resize(dotPos);
+        if (fileName.empty()) continue;
 
         // Read the display name from the file (name = line)
-        char filePath[FL_PATH_MAX];
-        snprintf(filePath, sizeof(filePath), "%s/lang/%s.ini", dir.c_str(), fileName);
-        FILE *fp = fl_fopen(filePath, "r");
+        const std::string filePath = dir + "/lang/" + fileName + ".ini";
+        FILE *fp = fl_fopen(filePath.c_str(), "r");
         char displayName[256] = "";
         if (fp) {
             char line[512];
@@ -242,7 +501,7 @@ std::vector<I18n::LangInfo> I18n::scanLanguages() {
 
         // If no name found, use the code itself
         if (!displayName[0]) {
-            fl_strlcpy(displayName, fileName, sizeof(displayName));
+            fl_strlcpy(displayName, fileName.c_str(), sizeof(displayName));
         }
 
         languages.push_back({fileName, displayName});

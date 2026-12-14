@@ -4,6 +4,7 @@
 // normalization, trailing-whitespace trim) can be unit tested directly.
 #pragma once
 
+#include <cstddef>
 #include <vector>
 
 // Encoding set deliberately mirrors Windows Notepad on Windows 10 1903+:
@@ -57,11 +58,20 @@ bool isValidUtf8(const unsigned char *data, int len);
 // the code page is available); otherwise ANSI (system codepage).
 Encoding detectEncoding(const unsigned char *data, int len);
 
+// size_t variants perform checked length arithmetic and allocation. They
+// return false on invalid arguments, size overflow or allocation failure;
+// outputs are reset to nullptr/0. The legacy int wrappers additionally
+// reject results larger than INT_MAX instead of truncating their lengths.
+bool normalizeLineEndingsSize(const char *src, size_t srcLen, EOL target,
+                              char **out, size_t *outLen);
+bool expandTabsToSpacesSize(const char *src, size_t srcLen, int tabWidth,
+                            char **out, size_t *outLen);
+
 // Convert all line endings in a UTF-8 string to a single target style.
 // Handles \r\n, lone \n, and lone \r uniformly. Returns a newly allocated
 // buffer (caller delete[]). If no conversion is needed, *out is set to
-// nullptr and *outLen to 0.
-void normalizeLineEndings(const char *src, int srcLen, EOL target,
+// nullptr and *outLen to 0. Returns false without allocating on overflow.
+bool normalizeLineEndings(const char *src, int srcLen, EOL target,
                           char **out, int *outLen);
 
 // Remove spaces and tabs at end of each line. Works in-place on the UTF-8
@@ -79,8 +89,10 @@ int trimEndingBlank(char *text, int len);
 
 // Expand every tab into `tabWidth` spaces (fixed width, not tab stops).
 // Returns a newly allocated buffer (caller delete[]); *outLen holds the
-// result size.
-void expandTabsToSpaces(const char *src, int srcLen, int tabWidth,
+// result size. Returns false on overflow/allocation failure; callers must
+// continue with the original text only after reporting that failure, never
+// treat a null result as a successful no-op expansion.
+bool expandTabsToSpaces(const char *src, int srcLen, int tabWidth,
                         char **out, int *outLen);
 
 // ---------------------------------------------------------------------------

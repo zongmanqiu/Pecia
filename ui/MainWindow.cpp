@@ -15,7 +15,6 @@
 #include "AIChat/AIChatPane.h"
 #include "core/Config.h"
 #include "core/Theme.h"
-#include "core/FileManager.h"
 #include "core/I18n.h"
 #include "core/PathUtils.h"
 #include "core/UiBridge.h"
@@ -388,8 +387,8 @@ MainWindow::MainWindow(int w, int h, const char *title,
     m_cfg->getScheme(scheme, sizeof(scheme), "gtk+");
     applyScheme(scheme);
 
-    // Install the UI bridge so core/editor layers (Document, FileManager)
-    // can report errors and confirmations without depending on UI widgets.
+    // Install the UI bridge so core/editor layers (Document) can report
+    // errors and confirmations without depending on UI widgets.
     installUiBridge(&m_theme, m_cfg->getUiFontSize());
 
     m_wrapItem = (Fl_Menu_Item *)m_menu->find_item("View/Word Wrap");
@@ -684,6 +683,9 @@ MainWindow::~MainWindow() {
     // remove_timeout, so they check this flag instead - and it must already
     // read false before any member below is torn down.
     m_alive->store(false);
+    for (Tab &tab : m_tabsList) {
+        if (tab.alive) tab.alive->store(false);
+    }
     if (m_exportCancel) m_exportCancel->store(true);
 
     unregisterHostOps();   // dispatch must never reach a dying window
@@ -746,6 +748,7 @@ MainWindow::~MainWindow() {
     shutdownPreview();
 
     for (auto &t : m_tabsList) {
+        retireTabLiveness(t);
         // Detach the editor from the buffer BEFORE deleting the document:
         // Fl_Text_Display's destructor calls remove_modify_callback() on
         // its buffer, which must still be alive (otherwise FLTK warns

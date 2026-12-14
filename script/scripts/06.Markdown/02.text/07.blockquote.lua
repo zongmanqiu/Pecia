@@ -42,7 +42,8 @@ for line in (input:gsub("\r\n", "\n") .. "\n"):gmatch("(.-)\n") do
     elseif line:match("^[ \t]*$") and not allBlank then
         -- 文档中的空行保持（引用块段落分隔）
     else
-        outLine = "> " .. line
+        local indent, rest = line:match("^([ \t]*)(.*)$")
+        outLine = indent .. "> " .. rest
         changed = changed + 1
     end
     table.insert(out, outLine)

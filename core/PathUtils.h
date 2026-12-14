@@ -8,6 +8,7 @@
 #pragma once
 
 #include <string>
+#include <vector>
 #include <filesystem>
 
 #if defined(_WIN32)
@@ -25,16 +26,24 @@ namespace pathutil {
 // determined; callers should then fall back to CWD-relative paths.
 inline std::string exeDir() {
 #if defined(_WIN32)
-    wchar_t wbuf[FL_PATH_MAX] = L"";
-    if (GetModuleFileNameW(nullptr, wbuf, FL_PATH_MAX) > 0) {
-        int len = WideCharToMultiByte(CP_UTF8, 0, wbuf, -1, nullptr, 0, nullptr, nullptr);
-        if (len > 0) {
-            std::string utf8(len - 1, '\0');
-            WideCharToMultiByte(CP_UTF8, 0, wbuf, -1, &utf8[0], len, nullptr, nullptr);
-            auto p = utf8.find_last_of("\\/");
-            if (p != std::string::npos) utf8.resize(p);
-            return utf8;
-        }
+    DWORD capacity = FL_PATH_MAX;
+    std::vector<wchar_t> wbuf(capacity, L'\0');
+    DWORD n = 0;
+    for (;;) {
+        n = GetModuleFileNameW(nullptr, wbuf.data(), capacity);
+        if (n == 0) return std::string();
+        if (n < capacity) break;
+        if (capacity >= 32768) return std::string();
+        capacity *= 2;
+        wbuf.resize(capacity);
+    }
+    int len = WideCharToMultiByte(CP_UTF8, 0, wbuf.data(), -1, nullptr, 0, nullptr, nullptr);
+    if (len > 0) {
+        std::string utf8(static_cast<size_t>(len - 1), '\0');
+        WideCharToMultiByte(CP_UTF8, 0, wbuf.data(), -1, &utf8[0], len, nullptr, nullptr);
+        auto p = utf8.find_last_of("\\/");
+        if (p != std::string::npos) utf8.resize(p);
+        return utf8;
     }
 #endif
     return std::string();

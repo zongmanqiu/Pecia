@@ -22,6 +22,8 @@ inline void appendValue(std::string &out, T v) {
         char buf[64];
         std::snprintf(buf, sizeof(buf), "%.17g", static_cast<double>(v));
         out += buf;
+    } else if constexpr (std::is_convertible_v<const T &, std::string>) {
+        out += static_cast<std::string>(v);
     } else {
         out += std::to_string((long long)v);
     }

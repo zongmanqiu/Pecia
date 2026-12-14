@@ -109,6 +109,12 @@ private:
     int             m_tabWidth = 4;
     int             m_lineCount = -1;   // cached count_lines(0,len)+1; -1 = dirty
     unsigned long long m_contentRev = 1;  // 起步为 1：0 表示"从未渲染过"
+    // Content fingerprint of the disk version loaded or last written by this
+    // document. Zero means no baseline (new document / Save As), not an empty
+    // file. Once a loaded file has a baseline, an unreadable tracked path is
+    // rejected rather than treated as unchanged. Used only for external-change
+    // detection, never as a signature.
+    unsigned long long m_diskFingerprint = 0;
 
     void setDirty(bool v);
 
@@ -118,4 +124,5 @@ private:
     // Load file content with a specific encoding into m_buffer
     bool loadWithEncoding(const char *path, Encoding enc);
     bool saveWithEncoding(const char *path, Encoding enc);
+    bool verifyUnchangedDiskVersion(const char *path);
 };

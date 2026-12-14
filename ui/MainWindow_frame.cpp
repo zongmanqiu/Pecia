@@ -238,14 +238,18 @@ int MainWindow::dispatchShortcut(int key, int state) {
     return 0;
 }
 
+bool MainWindow::canGoToLine() const {
+    // Ordinary read-only/large-file mode permits line navigation; only the
+    // hidden-editor preview-only mode disables it.
+    return !m_previewOnly;
+}
+
 // menu.edit.goto keeps its toggle-bar behavior even when the shortcut
 // is customized (the menu callback itself only shows the bar).
 void MainWindow::toggleGoToBar() {
-    // Edit-locked (preview-only): the menu entry is deactivated, but the
-    // shortcut-registry path in dispatchShortcut() runs before test_shortcut,
-    // so the gate has to live here too (AGENTS red line: Ctrl+G greyed out).
-    Tab *cur = activeTab();
-    if (cur && cur->doc && cur->doc->isEditLocked()) {
+    // The shortcut-registry path runs before FLTK menu activation, so the
+    // same canGoToLine() rule must guard it here as well.
+    if (!canGoToLine()) {
         if (m_goToBar && m_goToBar->visible()) {
             m_goToBar->hide();
             layoutTabs();

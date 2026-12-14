@@ -13,22 +13,30 @@
 // 标记行内的角色后可带时间戳（加载时原样交回，供 UI 恢复显示）。
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
+#include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <string>
+#include <utility>
 #include <vector>
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
 
 namespace ai_chat_log {
 
-// 日志文件路径：exe 同级 ai_chat.txt。对话状态只有这一份文件，且只在
-// 单一进程（Pecia.exe）内读写：主窗口把选中文本作为 user 记录直接追加，
-// AIChatPane（主窗口右侧面板）轮询同一文件变化并以其为上下文发起请求。
-// 不存在第二个 exe / AI 对话窗口，也不存在跨进程共享。
+// 日志文件路径：exe 同级 ai_chat.txt。对话状态只有这一份文件：主窗口把
+// 选中文本作为 user 记录追加，AIChatPane（主窗口右侧面板）轮询同一文件变化
+// 并以其为上下文发起请求。不再有独立的 AI 对话 exe——但 Pecia.exe 可以被
+// 用户开成多个实例，它们共享这同一份日志，所以下面的读写都经 LogLock 做
+// 跨进程串行、并用 RequestClaim 保证同一条 user 记录只被一个实例自动发送。
 //
 // 文件名是单后缀 ai_chat.txt（旧版叫 ai_chat.log.txt，两个后缀读起来别扭）。
 
@@ -53,27 +61,144 @@ inline void setDefaultLogPathForTests(const std::wstring &path) {
     defaultLogPathOverride() = path;
 }
 
+// GetModuleFileNameW truncates at the supplied capacity and reports that
+// capacity. Grow instead of constructing a wstring from a truncated path.
+inline bool moduleFilePath(std::wstring &path) {
+    DWORD capacity = MAX_PATH;
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        std::vector<wchar_t> buf(capacity, L'\0');
+        DWORD n = GetModuleFileNameW(nullptr, buf.data(), capacity);
+        if (n == 0) return false;
+        if (n < capacity) {
+            path.assign(buf.data(), n);
+            return !path.empty();
+        }
+        if (capacity >= 32768) return false;
+        capacity *= 2;
+    }
+    return false;
+}
+
 inline std::wstring defaultLogPath() {
     if (!defaultLogPathOverride().empty()) return defaultLogPathOverride();
-    wchar_t exePath[MAX_PATH];
-    DWORD n = GetModuleFileNameW(nullptr, exePath, MAX_PATH);
-    if (n == 0 || n >= MAX_PATH) return L"ai_chat.txt";
-    wchar_t *slash = wcsrchr(exePath, L'\\');
+    std::wstring exePath;
+    if (!moduleFilePath(exePath)) return L"ai_chat.txt";
+    wchar_t *slash = wcsrchr(exePath.data(), L'\\');
     if (slash) *slash = 0;
-    const std::wstring dir(exePath);
+    const std::wstring dir(exePath.c_str());
     static const bool legacyMigrated = migrateLegacyLogName(dir);
     return legacyMigrated ? dir + L"\\ai_chat.txt"
                           : dir + L"\\ai_chat.log.txt";
 }
 
+// Cross-process serialization for read/modify/append/clear operations on
+// the shared log. The lock file lives beside the log and is never deleted:
+// deleting it would let two instances create different lock objects.
+class LogLock {
+public:
+    explicit LogLock(const std::wstring &logPath) {
+        std::wstring lockPath = logPath + L".lock";
+        m_handle = CreateFileW(lockPath.c_str(), GENERIC_READ | GENERIC_WRITE,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                               nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (m_handle == INVALID_HANDLE_VALUE) return;
+        bool locked = false;
+        for (int attempt = 0; attempt < 40; ++attempt) {
+            OVERLAPPED ov{};
+            if (LockFileEx(m_handle,
+                           LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                           0, 1, 0, &ov)) {
+                locked = true;
+                break;
+            }
+            if (GetLastError() != ERROR_LOCK_VIOLATION) break;
+            Sleep(50);
+        }
+        if (!locked) {
+            CloseHandle(m_handle);
+            m_handle = INVALID_HANDLE_VALUE;
+        }
+    }
+    ~LogLock() {
+        if (m_handle == INVALID_HANDLE_VALUE) return;
+        OVERLAPPED ov{};
+        UnlockFileEx(m_handle, 0, 1, 0, &ov);
+        CloseHandle(m_handle);
+    }
+    bool owned() const { return m_handle != INVALID_HANDLE_VALUE; }
+    LogLock(const LogLock &) = delete;
+    LogLock &operator=(const LogLock &) = delete;
+
+private:
+    HANDLE m_handle = INVALID_HANDLE_VALUE;
+};
+
+// A process that is actively requesting a completion claims the tail user
+// turn inside the same log lock. Other instances must not auto-send it.
+// The claim is a byte-range lock on the separate .claim file; the OS releases
+// it when the process exits, so a crash cannot leave a permanent "handled"
+// marker. Claims are advisory and independent for different tail offsets?
+// Use one fixed byte for simplicity: only one request across all instances
+// is allowed at a time. That is conservative but prevents duplicate sends.
+class RequestClaim {
+public:
+    explicit RequestClaim(const std::wstring &logPath) {
+        std::wstring path = logPath + L".claim";
+        m_handle = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                               nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (m_handle == INVALID_HANDLE_VALUE) return;
+        OVERLAPPED ov{};
+        if (!LockFileEx(m_handle, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                        0, 1, 0, &ov)) {
+            CloseHandle(m_handle);
+            m_handle = INVALID_HANDLE_VALUE;
+        }
+    }
+    ~RequestClaim() {
+        if (m_handle == INVALID_HANDLE_VALUE) return;
+        OVERLAPPED ov{};
+        UnlockFileEx(m_handle, 0, 1, 0, &ov);
+        CloseHandle(m_handle);
+    }
+    bool owned() const { return m_handle != INVALID_HANDLE_VALUE; }
+    RequestClaim(const RequestClaim &) = delete;
+    RequestClaim &operator=(const RequestClaim &) = delete;
+
+private:
+    HANDLE m_handle = INVALID_HANDLE_VALUE;
+};
+
+using Turn = std::pair<std::string, std::string>;
+using Turns = std::vector<Turn>;
+
 struct Entry {
     std::string role;     // "user" / "assistant"
     std::string time;     // "2026-10-31 12:00:00"；旧条目/缺失时为空
     std::string content;  // 可多行（不含结尾换行）
+    size_t fileOffset = 0; // marker byte offset in the raw log
 };
 
 inline std::size_t recentHistoryStart(std::size_t total, std::size_t maxMessages) {
     return total > maxMessages ? total - maxMessages : 0;
+}
+
+// Reply selection for the MCP `ai.get(after=...)` op. `after` is the byte
+// offset of the user turn returned by `ai.send`; -1 keeps the legacy "last
+// reply" behaviour. With an offset, return the FIRST assistant entry whose
+// marker starts after it ("" until that reply arrives), so a client polling
+// after a send cannot mistake a stale earlier answer for this question's.
+inline std::string replyAfter(const std::vector<Entry> &entries, long long after) {
+    if (after < 0) {
+        std::string last;
+        for (const Entry &e : entries)
+            if (e.role == "assistant") last = e.content;
+        return last;
+    }
+    for (const Entry &e : entries)
+        if (e.role == "assistant" && (long long)e.fileOffset > after)
+            return e.content;
+    return {};
 }
 
 inline std::string withHistoryTruncationNotice(const std::string &systemPrompt,
@@ -107,6 +232,40 @@ inline bool escapedRoleMarkerLine(const std::string &line) {
 } // namespace detail
 
 // 一条记录 → 文本块（追加进文件的最小单位）。
+// Locked, checked append. beforeSize/afterSize are valid only on success.
+// A failed flush/close may still have appended bytes, so callers must force a
+// reload (size unknown) rather than assuming nothing reached the file.
+inline bool appendBlockChecked(const std::wstring &path,
+                               const std::string &block,
+                               long long *beforeSize = nullptr,
+                               long long *afterSize = nullptr) {
+    LogLock lock(path);
+    if (!lock.owned()) return false;
+    FILE *f = _wfopen(path.c_str(), L"ab");
+    if (!f) return false;
+    if (_fseeki64(f, 0, SEEK_END) != 0) { fclose(f); return false; }
+    const __int64 before = _ftelli64(f);
+    if (before < 0) { fclose(f); return false; }
+    const size_t written = block.empty() ? 0
+        : fwrite(block.data(), 1, block.size(), f);
+    const bool writeOk = written == block.size() && ferror(f) == 0;
+    const bool flushOk = fflush(f) == 0;
+    const bool closeOk = fclose(f) == 0;
+    if (!writeOk || !flushOk || !closeOk) return false;
+    if (beforeSize) *beforeSize = static_cast<long long>(before);
+    if (afterSize) *afterSize = static_cast<long long>(before) +
+                                static_cast<long long>(block.size());
+    return true;
+}
+
+// A trailing user turn is identified by BOTH its file offset and content.
+// Offset alone is insufficient after clear/truncate/reuse; content alone
+// would suppress an intentional identical question in a later turn.
+inline bool sameUserTurnIdentity(long long offsetA, const std::string &contentA,
+                                 long long offsetB, const std::string &contentB) {
+    return offsetA >= 0 && offsetA == offsetB && contentA == contentB;
+}
+
 inline std::string serializeTurn(const char *role, const char *ts,
                                  const std::string &text) {
     std::string out = std::string("[") + (role ? role : "");
@@ -136,10 +295,16 @@ inline std::string serializeTurn(const char *role, const char *ts,
 inline std::vector<Entry> parseChatLog(const std::string &raw) {
     std::vector<Entry> out;
     std::string body = raw;
+    // The BOM is stripped for parsing, but fileOffset must stay a real file
+    // offset: writers insert the reply at that byte position. Counting from
+    // the stripped body would land three bytes inside the header.
+    size_t baseOffset = 0;
     if (body.size() >= 3 && static_cast<unsigned char>(body[0]) == 0xEF &&
         static_cast<unsigned char>(body[1]) == 0xBB &&
-        static_cast<unsigned char>(body[2]) == 0xBF)
+        static_cast<unsigned char>(body[2]) == 0xBF) {
         body.erase(0, 3);
+        baseOffset = 3;
+    }
 
     Entry cur;
     bool inEntry = false;
@@ -175,6 +340,7 @@ inline std::vector<Entry> parseChatLog(const std::string &raw) {
                     flush();
                     cur.role = role;
                     cur.time = sp == std::string::npos ? "" : tag.substr(sp + 1);
+                    cur.fileOffset = pos + baseOffset;
                     inEntry = true;
                     isMarker = true;
                 }

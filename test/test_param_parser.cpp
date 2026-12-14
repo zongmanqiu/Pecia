@@ -139,6 +139,47 @@ static void test_onoff_becomes_checkbox() {
     CHECK(!w.params[0].isCheckbox);
 }
 
+static void test_colon_in_unquoted_default_value() {
+    // lua_api.txt permits ":" in defaults when the description separator is
+    // written as " : ". URL schemes, host ports and Windows drive paths must
+    // not be mistaken for that separator.
+    LuaParamSet url = luaParseParams(
+        "--!param endpoint=https://example.test:8443/v1 : API endpoint\n"
+        "--!param legacy=http://localhost:8080\n"
+        "--!param target=C:\\temp\\notes.txt: target path\n"
+        "--!param at=12:30 : 时间\n"
+        "--!param endpoint2=https://example.test:8443/v1 : API");
+    CHECK_EQ((int)url.params.size(), 5);
+    if (url.params.size() == 5) {
+        CHECK(url.params[0].defValue == "https://example.test:8443/v1");
+        CHECK(url.params[0].description == "API endpoint");
+        CHECK(url.params[1].defValue == "http://localhost:8080");
+        CHECK(url.params[1].description.empty());
+        CHECK(url.params[2].defValue == "C:\\temp\\notes.txt");
+        CHECK(url.params[2].description == "target path");
+        CHECK(url.params[3].defValue == "12:30");
+        CHECK(url.params[3].description == "时间");
+        CHECK(url.params[4].defValue == "https://example.test:8443/v1");
+        CHECK(url.params[4].description == "API");
+    }
+
+    // Existing compact form "--!param width=4: digits" remains supported.
+    LuaParamSet compact = luaParseParams("--!param width=4: digits");
+    CHECK_EQ((int)compact.params.size(), 1);
+    if (!compact.params.empty()) {
+        CHECK(compact.params[0].defValue == "4");
+        CHECK(compact.params[0].description == "digits");
+    }
+
+    // Empty defaults are documented as "=: description".
+    LuaParamSet empty = luaParseParams("--!param pattern=: regex");
+    CHECK_EQ((int)empty.params.size(), 1);
+    if (!empty.params.empty()) {
+        CHECK(empty.params[0].defValue.empty());
+        CHECK(empty.params[0].description == "regex");
+    }
+}
+
 static void test_pui_bilingual_resolution() {
     // Script carries its own dialog translations; parsing for zh-CN
     // must pick the language overrides, en/base otherwise.
@@ -233,6 +274,7 @@ static void run_all() {
     test_choice_three_options();
     test_choice_with_text_param_mixed();
     test_onoff_becomes_checkbox();
+    test_colon_in_unquoted_default_value();
     test_pui_bilingual_resolution();
     test_crlf_line_endings();
     test_pui_extra_language_override();

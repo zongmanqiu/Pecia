@@ -462,6 +462,7 @@ void MainWindow::showFindBar(bool withReplace) {
 }
 
 void MainWindow::showGoToBar() {
+    if (!canGoToLine()) return;
     Tab *t = activeTab();
     if (!t) {
         // Fallback: use the first tab if activeTab is temporarily null.
@@ -529,6 +530,20 @@ void MainWindow::syncFromConfig() {
         m_showStatusbar = sb;
         if (m_statusbarItem) {
             if (sb) m_statusbarItem->set(); else m_statusbarItem->clear();
+        }
+        layoutTabs();
+    }
+
+    // Auto-save interval can be changed by another Pecia process. Re-arm
+    // whenever the effective interval changes; 0 removes the pending timer.
+    scheduleAutoSave();
+
+    // Menu Bar visibility (missing from cross-process sync).
+    bool mb = m_cfg->getShowMenuBar();
+    if (mb != m_showMenuBar) {
+        m_showMenuBar = mb;
+        if (m_menuBarItem) {
+            if (mb) m_menuBarItem->set(); else m_menuBarItem->clear();
         }
         layoutTabs();
     }

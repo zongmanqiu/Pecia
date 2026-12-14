@@ -76,6 +76,19 @@ inline LRESULT forward(HWND hwnd, WNDPROC self, UINT msg, WPARAM wp,
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
+// Resolve the next proc without invoking it. Used by destruction handlers
+// that must forward before mutating the chain. Returns null when `self` is
+// not currently in the chain; callers then should use forward().
+inline WNDPROC below(HWND hwnd, WNDPROC self) {
+    const auto it = chains().find(hwnd);
+    if (it == chains().end()) return nullptr;
+    const std::vector<WNDPROC> &ch = it->second;
+    for (size_t i = ch.size(); i-- > 1;) {
+        if (ch[i] == self) return ch[i - 1];
+    }
+    return nullptr;
+}
+
 // Remove `proc` from the chain (ui/ImeInPlace.cpp unhooks when its last host
 // goes away). Only a top-level entry can be removed cleanly; a deeper one
 // stays hooked (its forward path is still correct) until the window dies and

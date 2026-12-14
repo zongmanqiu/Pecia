@@ -6,7 +6,7 @@ REM Copies (ONE WAY: patches -> .thirdparty only):
 REM   * FLTK      : FL/*  and src/*        -> .thirdparty/fltk-1.4.5/
 REM   * litehtml  : src/*, src/gumbo/*, include/litehtml/* -> .thirdparty/litehtml-0.10/
 REM   * mmdr FFI  : Cargo.toml/lock + src/ -> .thirdparty/mermaid-rs-renderer-0.3.1/mmdr-ffi/
-REM   * ratex FFI : Cargo.toml/lock + src/ -> .thirdparty/RaTeX-0.1.14/ratex-ffi/
+REM   * ratex FFI : Cargo.toml/lock + src/ -> .thirdparty/RaTeX-0.1.16/ratex-ffi/
 REM
 REM NEVER copy the other direction - .thirdparty/ may hold the pristine
 REM upstream sources, and copying back would overwrite the authoritative
@@ -30,7 +30,7 @@ setlocal enabledelayedexpansion
 
 call "%~dp0_common.bat"
 if %ERRORLEVEL% neq 0 (
-    pause
+    if not "!PECIA_CHAINED!"=="1" if not "!PECIA_NO_PAUSE!"=="1" pause
     exit /b 1
 )
 
@@ -41,7 +41,7 @@ echo.
 
 if not exist "%PATCHES%" (
     echo   [ERROR] wei zhao dao patches mu lu: %PATCHES%
-    pause
+    if not "!PECIA_CHAINED!"=="1" if not "!PECIA_NO_PAUSE!"=="1" pause
     exit /b 1
 )
 
@@ -101,8 +101,8 @@ if exist "%MMDR_SRC%" (
     )
 )
 
-set "RATEX_SRC=%PATCHES%\RaTeX-0.1.14\ratex-ffi"
-set "RATEX_DST=%THIRDPARTY%\RaTeX-0.1.14\ratex-ffi"
+set "RATEX_SRC=%PATCHES%\RaTeX-0.1.16\ratex-ffi"
+set "RATEX_DST=%THIRDPARTY%\RaTeX-0.1.16\ratex-ffi"
 if exist "%RATEX_SRC%" (
     if not exist "%RATEX_DST%\src" mkdir "%RATEX_DST%\src"
     if exist "%RATEX_SRC%\Cargo.toml" call :sync "%RATEX_SRC%\Cargo.toml" "%RATEX_DST%\Cargo.toml" "ratex-ffi/Cargo.toml"
@@ -112,12 +112,20 @@ if exist "%RATEX_SRC%" (
     )
 )
 
+if defined PATCH_FAIL (
+    echo.
+    echo   [ERROR] one or more patch copies failed verification
+    cd /d "%SCRIPT_DIR%"
+    if not "!PECIA_CHAINED!"=="1" if not "!PECIA_NO_PAUSE!"=="1" pause
+    exit /b 1
+)
+
 echo.
-echo   bu ding yi ying yong (only changed files are copied)
+echo   bu ding yi ying yong (only changed files are copied and verified)
 echo.
 
 cd /d "%SCRIPT_DIR%"
-if not "%PECIA_CHAINED%"=="1" pause
+if not "!PECIA_CHAINED!"=="1" if not "!PECIA_NO_PAUSE!"=="1" pause
 exit /b 0
 
 REM ---------------------------------------------------------------------------
@@ -126,14 +134,28 @@ REM Copy only when the bytes differ. Silent when identical, so a no-op patch run
 REM prints nothing per file and the caller can see at a glance that nothing moved.
 REM ---------------------------------------------------------------------------
 :sync
+set "SYNC_COPIED=0"
 if not exist "%~2" (
     copy /Y "%~1" "%~2" >nul
+    if errorlevel 1 goto :sync_failed
+    set "SYNC_COPIED=1"
     echo     + %~3  ^(new^)
-    goto :eof
+    goto :sync_verify
 )
 fc /b "%~1" "%~2" >nul 2>&1
 if errorlevel 1 (
     copy /Y "%~1" "%~2" >nul
+    if errorlevel 1 goto :sync_failed
+    set "SYNC_COPIED=1"
     echo     ~ %~3  ^(geng xin^)
 )
+:sync_verify
+REM Always verify the final bytes, including a failed/partial overwrite.
+fc /b "%~1" "%~2" >nul 2>&1
+if errorlevel 1 goto :sync_failed
+goto :eof
+
+:sync_failed
+echo     [ERROR] copy/verify failed: %~3
+set "PATCH_FAIL=1"
 goto :eof

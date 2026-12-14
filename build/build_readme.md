@@ -60,18 +60,18 @@ build/         最终分发目录（项目根：Pecia.exe / lang/ / theme/ / scr
 | 库 | 版本 | 用途 |
 |---|---|---|
 | FLTK | 1.4.5 | GUI 框架 |
-| PCRE2 | 10.47 | 正则引擎（Lua `rex.*`） |
+| PCRE2 | 10.49 | 正则引擎（Lua `rex.*`） |
 | litehtml | 0.10 | HTML/CSS 渲染（预览） |
 | Lua | 5.5.1 | 脚本引擎 |
-| md4c | 2026-09-11 (10fa4f44) | Markdown 解析 |
-| stb | 2026-08-02 (2c980bb5) | 单头文件库（图片等） |
+| md4c | 2026-10-19 (f9e5eb23, 0.6.0) | Markdown 解析 |
+| stb | 2026-12-11 (21866938) | 单头文件库（图片等） |
 
 ### B. 我们的源码补丁 / FFI 壳（**必须进仓库**，位于 `main/patches/`）
 - `fltk-1.4.5/FL/` 与 `fltk-1.4.5/src/` —— 对 FLTK 的修改（完整文件）
 - `litehtml-0.10/src/` —— 对 litehtml 的修改（完整文件）
 - **`mermaid-rs-renderer-0.3.1/mmdr-ffi/`** —— 我们写的 Mermaid+SVG 渲染 FFI 绑定壳
   （`Cargo.toml` + `src/lib.rs`）
-- **`RaTeX-0.1.14/ratex-ffi/`** —— 我们写的 LaTeX 公式渲染 FFI 绑定壳
+- **`RaTeX-0.1.16/ratex-ffi/`** —— 我们写的 LaTeX 公式渲染 FFI 绑定壳
   （`Cargo.toml` + `src/lib.rs`）
 
 > 关于 Rust FFI 的归属（常见疑问）：
@@ -84,7 +84,7 @@ build/         最终分发目录（项目根：Pecia.exe / lang/ / theme/ / scr
 我们的 FFI 壳 `Cargo.toml` 声明的上游 crate（cargo 自动下载并编译）：
 
 - `mermaid-rs-renderer` 0.3.1（Mermaid 图表 + SVG）
-- `RaTeX` 0.1.14（LaTeX 公式：parser/layout/svg/types）
+- `RaTeX` 0.1.16（LaTeX 公式：parser/layout/svg/types）
 - `resvg` 0.47 / `usvg` 0.47（SVG 解析，mermaid 依赖）
 - `fontdb` 0.23（字体数据库，mermaid 依赖）
 - ……其余传递依赖由 cargo 解析
@@ -173,11 +173,11 @@ full.bat
 | 依赖 | 探针文件 |
 |---|---|
 | `fltk-1.4.5` | `CMakeLists.txt` |
-| `pcre2-10.47` | `src/pcre2_compile.c` |
+| `pcre2-10.49` | `src/pcre2_compile.c` |
 | `litehtml-0.10` | `src/document.cpp` |
 | `lua-5.5.1` | `src/lauxlib.c` |
-| `md4c-2026-09-11` | `src/md4c.c` |
-| `stb-2026-08-02` | `stb_image.h` |
+| `md4c-2026-10-19` | `src/md4c.c` |
+| `stb-2026-12-11` | `stb_image.h` |
 
 > 探针缺失 → 自动重新解压（有缓存用缓存），并在结尾统计为 `xiu fu: N ge`。
 > 怀疑 `.thirdparty/` 整体损坏时，设 `PECIA_FORCE_DOWNLOAD=1` 强制全部重下重解。
@@ -229,12 +229,12 @@ FLTK 从旧源码重编、源码随后恢复，而 `5_build_pecia.bat` 看到"�
    > 不再全量重编。`ensure_header_deps.ps1` 仅保留为手动清理工具，构建脚本不再调用。
    > 历史：旧做法依赖 `.obj.d`，但 `cl /utf-8` 输出 UTF-8、CMake 写入 ANSI，
    > 前缀永不匹配（`.obj.d` 全空），陈旧对象按旧类布局访问新头文件会 0xC0000005。
-6. `[7/7]` 默认 `ctest -LE gui --output-on-failure` 运行 33 项无窗口门禁；
-   设 `PECIA_GUI_TESTS=1` 时运行完整 37 项（含 4 项 GUI），并自动设置
+6. `[7/7]` 默认 `ctest -LE gui --output-on-failure` 运行无窗口门禁；
+   设 `PECIA_GUI_TESTS=1` 时运行完整用例（含 4 项 GUI），并自动设置
    `PECIA_MCP_GATE=1`，不会把 MCP 握手自身的 `SKIP` 当作通过。
    **这一步是门禁（GATE），不是报告**：任一测试失败 → 脚本 `exit /b 1`，
    `full.bat` 随即中止并报 `[ERROR] 5_build_pecia.bat shi bai`。
-   > 理由：默认门禁避免可见窗口和重型 GUI 冒烟；完整发布仍要求 37 项全绿，
+   > 理由：默认门禁避免可见窗口和重型 GUI 冒烟；完整发布仍要求全部用例全绿，
    > `full.bat` 同时设置 `PECIA_MCP_GATE=1`，让 MCP 握手真正启动 Pecia，
    > 不能把测试自身的 `SKIP` 当作通过。
    > 只想快速编一遍不看测试：设 `PECIA_SKIP_TESTS=1`（如
@@ -256,7 +256,7 @@ FLTK 从旧源码重编、源码随后恢复，而 `5_build_pecia.bat` 看到"�
 | `PECIA_SKIP_PATCH=1` | ⑤ 不再重复跑 ③ |
 | `PECIA_SKIP_RUST=1` | ⑤ 不再重复跑 ④ |
 | `PECIA_SKIP_TESTS=1` | ⑤ 只编译不跑 `ctest`（快速本地迭代用） |
-| `PECIA_GUI_TESTS=1` | ⑤ 运行完整 37 项（含 4 项 GUI），自动启用真实 MCP 握手；`full.bat` 也设置 |
+| `PECIA_GUI_TESTS=1` | ⑤ 运行完整用例（含 4 项 GUI），自动启用真实 MCP 握手；`full.bat` 也设置 |
 | `PECIA_MCP_GATE=1` | MCP stdio 握手测试真正启动 Pecia；完整 GUI 门禁与 `full.bat` 自动设置 |
 
 ### 可选：只重编 Rust FFI（`4_build_rust.bat`）
@@ -278,7 +278,7 @@ FLTK 从旧源码重编、源码随后恢复，而 `5_build_pecia.bat` 看到"�
 build/
 ├── Pecia.exe          主程序（AI 对话是同进程窗口，m025 起不再各自一个 exe；
 │                      Lua 无窗口，草稿在 script.last.txt，m037）
-├── test_*.exe         ×34 单元测试可执行；CTest 共 37 项（含 MCP 握手）
+├── test_*.exe         单元测试可执行；CTest 数量以 `ctest -N` 为准（含 MCP 握手）
 ├── lang/  theme/  script/  运行时资源（构建时从 main/ 复制）
 ├── LICENSE / THIRD-PARTY-NOTICES.md   （由 CMake 目标 pecia_copy_licenses 复制）
 └── licenses/          各直接链接库的许可证原文（自 .thirdparty/ 拷贝 ×7）
@@ -295,7 +295,7 @@ build/
 （注意上游文件名不统一：FLTK 是 `COPYING`、Lua 的 MIT 声明在 `doc/readme.html`）。
 **因此 `build/` 目录本身即可直接分发**，与 `release/` 内容一致。
 
-- **质量门禁**：零警告（`/W4 /WX`）、默认 33 项无窗口门禁通过；完整发布另跑 37 项全绿（含真实 MCP 握手），文档一致性（`test_docs`）通过。
+- **质量门禁**：零警告（`/W4 /WX`）、默认无窗口门禁通过；完整发布另跑全部用例全绿（含真实 MCP 握手），文档一致性（`test_docs`）通过。
 - **分发打包**：本仓库不提供打包脚本，**手动**把上列内容（去掉 `test_*.exe`）
   复制到 `release/<版本>/` 并压成 `Pecia_x64_<版本>.zip`；命名规则见
   `docs/RELEASE_CHECKLIST.md` 第三节，写错会让自动更新 404。

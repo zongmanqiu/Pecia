@@ -1,6 +1,7 @@
 // I18n.h - simple key=value string table loaded from lang/*.ini
 #pragma once
 
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -36,6 +37,21 @@ public:
     // missing keys (e.g. user-supplied script names that have no
     // translation entry).
     static const char *getOr(const char *key, const char *fallback);
+
+    // Safe localized formatting. The translation is NEVER passed to
+    // printf as its format string: percent conversions in the translation
+    // are parsed as data and replaced in argument order. String arguments
+    // correspond to %s; integer/double arguments may use the usual length
+    // and precision modifiers from official language files. Extra/malformed
+    // conversions render as literal text instead of reading varargs.
+    static std::string format(const char *key, const char *a0);
+    static std::string format(const char *key, const char *a0,
+                              const char *a1);
+    static std::string format(const char *key, const std::string &a0);
+    static std::string format(const char *key, int a0);
+    static std::string format(const char *key, unsigned a0);
+    static std::string format(const char *key, std::int64_t a0);
+    static std::string format(const char *key, double a0);
 
     // Current language code (e.g. "en", "zh-CN") for display.
     static const char *currentCode();

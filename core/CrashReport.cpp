@@ -9,10 +9,9 @@
 // and shows a message box telling the user where the files are.
 // temp/ is swept by the 7-day cleanup; the newest N dump files are kept.
 //
-// Analysis without PDB: every build links with /MAP + /DYNAMICBASE:NO
-// (fixed image base), so the logged addresses map 1:1 onto the build's
-// .map file - keep the .map from each release and any crash from any
-// user can be resolved to exact functions offline.
+// Release builds link with /MAP and /DEBUG:FULL. Keep Pecia.pdb and the
+// matching .map for every released EXE; the dump records loaded module
+// bases, so ASLR does not prevent offline symbol resolution.
 #include "CrashReport.h"
 
 #include <windows.h>
@@ -72,24 +71,51 @@ static void appendOpsTail(char *out, size_t cap) {
     exeBaseNameW(baseW, MAX_PATH);
     if (!dirW[0] || !baseW[0]) return;
 
+    wchar_t newestW[MAX_PATH * 2] = L"";
+
+    // New log names end in -<pid>.log. Prefer THIS process's file: choosing
+    // the globally newest matching log can attach another window's operations
+    // when several Pecia instances start in the same second.
+    wchar_t ownPatternW[MAX_PATH * 2];
+    swprintf_s(ownPatternW, sizeof(ownPatternW) / sizeof(wchar_t),
+               L"%s\\%s_ops-*-%lu.log", dirW, baseW, GetCurrentProcessId());
+    WIN32_FIND_DATAW fd;
+    HANDLE hOwn = FindFirstFileW(ownPatternW, &fd);
+    if (hOwn != INVALID_HANDLE_VALUE) {
+        // A recycled PID can match an older run's log, so pick the newest
+        // match instead of the first one FindFirstFile returns.
+        ULONGLONG newestOwnFt = 0;
+        do {
+            ULONGLONG ft = ((ULONGLONG)fd.ftLastWriteTime.dwHighDateTime << 32)
+                         | fd.ftLastWriteTime.dwLowDateTime;
+            if (ft >= newestOwnFt) {
+                newestOwnFt = ft;
+                swprintf_s(newestW, sizeof(newestW) / sizeof(wchar_t),
+                           L"%s\\%s", dirW, fd.cFileName);
+            }
+        } while (FindNextFileW(hOwn, &fd));
+        FindClose(hOwn);
+    }
+
     wchar_t patternW[MAX_PATH * 2];
     swprintf_s(patternW, sizeof(patternW) / sizeof(wchar_t), L"%s\\%s_ops-*.log", dirW, baseW);
 
-    // 找最新的 ops 日志（修改时间最大）
-    WIN32_FIND_DATAW fd;
-    HANDLE hFind = FindFirstFileW(patternW, &fd);
-    if (hFind == INVALID_HANDLE_VALUE) return;
-    wchar_t newestW[MAX_PATH * 2] = L"";
-    ULONGLONG newestFt = 0;
-    do {
-        ULONGLONG ft = ((ULONGLONG)fd.ftLastWriteTime.dwHighDateTime << 32)
-                     | fd.ftLastWriteTime.dwLowDateTime;
-        if (ft >= newestFt) {
-            newestFt = ft;
-            swprintf_s(newestW, sizeof(newestW) / sizeof(wchar_t), L"%s\\%s", dirW, fd.cFileName);
-        }
-    } while (FindNextFileW(hFind, &fd));
-    FindClose(hFind);
+    // Fallback for old logs without a PID: find the newest by write time.
+    if (!newestW[0]) {
+        HANDLE hFind = FindFirstFileW(patternW, &fd);
+        if (hFind == INVALID_HANDLE_VALUE) return;
+        ULONGLONG newestFt = 0;
+        do {
+            ULONGLONG ft = ((ULONGLONG)fd.ftLastWriteTime.dwHighDateTime << 32)
+                         | fd.ftLastWriteTime.dwLowDateTime;
+            if (ft >= newestFt) {
+                newestFt = ft;
+                swprintf_s(newestW, sizeof(newestW) / sizeof(wchar_t),
+                           L"%s\\%s", dirW, fd.cFileName);
+            }
+        } while (FindNextFileW(hFind, &fd));
+        FindClose(hFind);
+    }
     if (!newestW[0]) return;
 
     // 读尾部（静态缓冲），保留最后 30 行
@@ -236,8 +262,8 @@ LONG WINAPI CrashHandler(PEXCEPTION_POINTERS ep) {
         }
     }
 
-    // Stack addresses - resolve against the release's .map file
-    // (fixed base /DYNAMICBASE:NO makes the addresses stable).
+    // Stack addresses - resolve against the matching release PDB/MAP and
+    // the loaded module base recorded in the minidump.
     void *bt[32];
     int n = (int)RtlCaptureStackBackTrace(0, 32, bt, nullptr);
 

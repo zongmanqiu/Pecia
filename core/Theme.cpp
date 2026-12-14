@@ -221,16 +221,24 @@ std::vector<std::string> Theme::scanExtraThemes() {
     do {
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
 
-        // Convert wide filename to UTF-8
-        char fileName[256];
-        WideCharToMultiByte(CP_UTF8, 0, fd.cFileName, -1, fileName, sizeof(fileName), nullptr, nullptr);
+        // Convert wide filename to a dynamically sized UTF-8 string and
+        // skip names that cannot be represented instead of consuming an
+        // uninitialized fixed stack buffer.
+        const int needed = WideCharToMultiByte(CP_UTF8, 0, fd.cFileName, -1,
+                                               nullptr, 0, nullptr, nullptr);
+        if (needed <= 0) continue;
+        std::string fileName(static_cast<size_t>(needed), '\0');
+        const int converted = WideCharToMultiByte(
+            CP_UTF8, 0, fd.cFileName, -1, &fileName[0], needed, nullptr, nullptr);
+        if (converted <= 0) continue;
+        fileName.resize(static_cast<size_t>(converted - 1));
 
         // Extract stem (remove .ini extension)
-        char *dot = strrchr(fileName, '.');
-        if (dot) *dot = '\0';
+        const size_t dot = fileName.find_last_of('.');
+        if (dot != std::string::npos) fileName.resize(dot);
 
         // Skip the only built-in theme (light); dark is a shipped extra.
-        if (strcmp(fileName, "light") == 0) continue;
+        if (fileName == "light") continue;
 
         themes.push_back(fileName);
     } while (FindNextFileW(hFind, &fd));

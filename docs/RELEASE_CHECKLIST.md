@@ -26,7 +26,7 @@
 ## 二、发行前质量门禁（全部通过才可发行）
 
 1. **全量构建**：双击 `build/full.bat`（它设置 `PECIA_GUI_TESTS=1` 与 `PECIA_MCP_GATE=1`）；
-2. **37 个 ctest 全绿**（完整 GUI 门禁，含真实 MCP 握手；红灯或 `SKIP` 均不可发行）；
+2. **ctest 全绿**：以 `ctest -N` 的实际注册数为准，全部用例必须通过（含无 `gui` 标签的常规门禁；完整发布门禁还需设 `PECIA_GUI_TESTS=1` 跑真实 MCP 等 GUI 用例）。红灯或必需用例的 `SKIP` 均不可发行；`export_e2e` 默认使用本地样例夹具，不依赖外网，只有显式 `--real-network` 巡检才允许在全部图源不可达时跳过，且必须核对跳过原因；
 3. **文档门禁**：`build/test_docs.exe` 输出 `0 failures`
    （改过任何文档/API/目录后必跑）；
 4. **零 C 警告**（`/W4 /WX` 级别，构建日志无 `warning C`）；
@@ -42,11 +42,29 @@
 
 - 把项目根 `build/` 里的产物复制到 `release/<版本>/`，再压成
   **`Pecia_x64_<版本>.zip`**；
-- zip 内容：`exe（Pecia，工具窗已并入主程序）+ lang/ + theme/ +
-  script/ + docs/ + LICENSE + THIRD-PARTY-NOTICES.md + licenses/`。
+- zip 内容：`exe（Pecia，工具窗已并入主程序）+ VC 运行库 DLL + lang/ + theme/ +
+  script/ + docs/ + LICENSE + THIRD-PARTY-NOTICES.md + licenses/`。REL-1 已由 CMake 的
+  `pecia_copy_crt` 从所用 MSVC 的 Redist 目录复制 x64 release CRT DLL；打包前仍须确认实际 `build/`
+  包含 `msvcp140.dll`、`vcruntime140.dll`、`vcruntime140_1.dll` 及当前工具集所需的其他运行库，
+  并在干净 Windows VM 验证。若 configure 阶段警告找不到 Redist 目录，则该次构建未完成随包复制，
+  必须补齐 DLL 或在发布说明中明确要求安装匹配的 VC++ Redistributable，不能声称“无运行库依赖”。
   `docs/` 随 `pecia_copy_docs` 复制到 `build/docs/`，内含
   `使用说明.zh-CN.html`、`使用说明.en.html`、`MCP接入.md`——漏掉会让「帮助」菜单打不开文档。
   `build/` 里还有 `test_*.exe`，那是构建门禁产物，**不要放进发布包**；
+- **符号与崩溃定位（REL-2）**：当前 Pecia 保持 x64 默认 ASLR（`/DYNAMICBASE`），链接生成完整
+  `Pecia.pdb` 与 `Pecia.map`。每次发布必须按“版本 + exe SHA-256”归档对应 PDB/MAP（放内部符号库，
+  不必放进用户 zip），并保存链接日志；`/FORCE:MULTIPLE` 仅用于两个 Rust staticlib 的重复 std 符号，
+  需检查 LNK4006 没有扩大到非预期符号。崩溃 dump 的模块基址必须与该版本匹配后才能可靠反查。
+- **第三方许可（REL-3）**：`licenses/` 收录直接链接的 C/C++ 库文本，并新增
+  `RUST-THIRD-PARTY-NOTICES.txt`（当前锁文件 178 个唯一 crate 的完整版权/许可汇总，源在
+  `main/licenses/`，由 `pecia_copy_licenses` 复制）。发布前确认该文件确实进入 `build/licenses/`
+  和 zip；依赖变化后用 `cargo-about` + `build/cargo-about.toml` 重新生成，不要只更新关键组件表。
+  同时核对 FLTK 归档数（当前 7）、litehtml（当前 25）与 `THIRD-PARTY-NOTICES.md` 一致。
+- **依赖完整性（REL-8，仍有缺口）**：`deps.txt` 的 marker 只证明目录/探针存在，不证明内容或摘要。
+  本次发布仍需人工确认第三方版本/commit 与锁文件、检查下载来源；在 SHA-256 固定与校验落地前，
+  不要把现有缓存机制描述成供应链完整性验证。
+- **无人值守构建（REL-10）**：CI/自动化调用设置 `PECIA_NO_PAUSE=1`（或让 `full.bat` 设置
+  `PECIA_CHAINED=1`），避免失败时停在 `pause`；发布机仍应保留完整退出码与日志。
 - ⚠️ **zip 文件名不可改**：清单里的下载地址由 `gen_update_json.py` 按
   `releases/download/<tag>/Pecia_x64_<tag>.zip` 拼出（程序只读清单，不自己拼名），
   名字对不上清单就指向 404。

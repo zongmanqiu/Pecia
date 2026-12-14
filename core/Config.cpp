@@ -32,7 +32,72 @@
 static const char *SECTION = "Settings";
 static const int MAX_RECENT = 10;
 
+// Keys removed from every new write. Keep this as the single list used by
+// startup cleanup, disk-file merging and in-memory cleanup.
+static constexpr const char *const kDeprecatedConfigKeys[] = {
+    "ui_menu_indent_px", "font_id", "font_size",
+    // m021 decoupled the AI chat window from the Lua console; a user who
+    // once bound the removed button leaves the key behind.
+    "shortcut.win.button.tolua",
+    // m037 deleted the Lua console window: its size and its two button
+    // bindings are nothing to bind any more.
+    "lua_win_w", "lua_win_h",
+    "shortcut.win.button.toai", "shortcut.win.button.saveas",
+    // m037 (M1c): the AI chat is a pane in the right zone - it has no
+    // size of its own to remember.
+    "aichat_win_w", "aichat_win_h",
+    // m040: the chat pane's button row is down to Clear + Send, so the
+    // To-Document and API bindings have nothing left to bind.
+    "shortcut.win.button.todoc", "shortcut.win.button.settings",
+    // the console's help button is gone with it (m037); the action row
+    // stayed in the table until m040, so the dialog offered a binding
+    // that had nothing behind it.
+    "shortcut.win.button.help"
+};
+
+static bool isDeprecatedConfigKey(const std::string &key) {
+    for (const char *deprecated : kDeprecatedConfigKeys) {
+        if (key == deprecated) return true;
+    }
+    return false;
+}
+
 namespace fs = std::filesystem;
+
+namespace {
+
+// settings.ini read-merge-replace transactions must be serialized across
+// all Pecia processes sharing this executable directory. Waiting fails
+// closed: no lock means no write, so m_dirtyKeys survives for a later retry.
+class SettingsTransactionLock {
+public:
+#if defined(_WIN32)
+    SettingsTransactionLock() {
+        m_handle = CreateMutexW(nullptr, FALSE, L"Local\\Pecia.Settings");
+        if (!m_handle) return;
+        const DWORD r = WaitForSingleObject(m_handle, 10000);
+        m_locked = (r == WAIT_OBJECT_0 || r == WAIT_ABANDONED);
+    }
+    ~SettingsTransactionLock() {
+        if (m_handle) {
+            if (m_locked) ReleaseMutex(m_handle);
+            CloseHandle(m_handle);
+        }
+    }
+    bool locked() const { return m_locked; }
+private:
+    HANDLE m_handle = nullptr;
+    bool m_locked = false;
+#else
+    // Pecia's supported multi-process platform is Windows. POSIX test runs
+    // retain the existing single-host behavior; the in-process m_ioMutex
+    // still serializes threads.
+    SettingsTransactionLock() = default;
+    bool locked() const { return true; }
+#endif
+};
+
+} // namespace
 
 static bool backupUnreadableConfig(const fs::path &source, fs::path &backup) {
     static std::atomic<unsigned long> s_backupSeq{0};
@@ -122,10 +187,10 @@ bool Config::loadAll(std::vector<std::pair<std::string, std::string>> &entries) 
     std::vector<std::pair<std::string, std::string>> parsed;
     bool inSection = false;
     bool firstLine = true;
+    bool meaningfulLine = false;
+    bool sawSettingsSection = false;
     std::string line;
     while (std::getline(in, line)) {
-        // Strip trailing \r (in case of CRLF line endings on Windows)
-        if (!line.empty() && line.back() == '\r') line.pop_back();
         if (firstLine) {
             firstLine = false;
             if (line.size() >= 3 && (unsigned char)line[0] == 0xEF &&
@@ -133,57 +198,90 @@ bool Config::loadAll(std::vector<std::pair<std::string, std::string>> &entries) 
                 line.erase(0, 3);   // UTF-8 BOM from a hand-edited file
         }
 
-        // Skip blank lines and comments
-        if (line.empty() || line[0] == ';' || line[0] == '#') continue;
+        // Trim the WHOLE line before recognizing a section. Otherwise
+        // "[Settings] " never reaches the parser and every following key is
+        // ignored while loadAll() still reports a successful empty load.
+        auto isSpace = [](char c) { return c == ' ' || c == '\t' || c == '\r'; };
+        size_t begin = 0;
+        while (begin < line.size() && isSpace(line[begin])) ++begin;
+        size_t end = line.size();
+        while (end > begin && isSpace(line[end - 1])) --end;
+        line = line.substr(begin, end - begin);
 
-        // Section header: compare case-insensitively after trimming, so a
-        // hand-edited "[settings]" or a trailing space does not silently
-        // turn the whole file into "no keys" (every setting back to default).
-        if (line.front() == '[' && line.back() == ']') {
-            std::string sec = line.substr(1, line.size() - 2);
-            while (!sec.empty() && (sec.front() == ' ' || sec.front() == '\t')) sec.erase(sec.begin());
-            while (!sec.empty() && (sec.back() == ' ' || sec.back() == '\t')) sec.pop_back();
-            if (sec.size() == std::string(SECTION).size()) {
-                inSection = true;
-                for (size_t k = 0; k < sec.size(); ++k) {
-                    char a = (char)tolower((unsigned char)sec[k]);
-                    char b = (char)tolower((unsigned char)SECTION[k]);
-                    if (a != b) { inSection = false; break; }
-                }
-            } else {
+        // Skip blank lines and comments (including indented comments).
+        if (line.empty() || line[0] == ';' || line[0] == '#') continue;
+        meaningfulLine = true;
+
+        if (line.front() == '[') {
+            // A section header must end with ']' after whole-line trimming.
+            // Headers other than [Settings] are ignored: Pecia is the only
+            // writer of this file, so unknown sections cannot hold data this
+            // version must preserve. Treating them as unreadable used to reset
+            // every setting just because one stray section was present.
+            if (line.size() < 2 || line.back() != ']') {
                 inSection = false;
+                continue;
+            }
+            std::string sec = line.substr(1, line.size() - 2);
+            size_t sb = 0;
+            while (sb < sec.size() && (sec[sb] == ' ' || sec[sb] == '\t')) ++sb;
+            size_t se = sec.size();
+            while (se > sb && (sec[se - 1] == ' ' || sec[se - 1] == '\t')) --se;
+            sec = sec.substr(sb, se - sb);
+            inSection = sec.size() == std::string(SECTION).size();
+            if (inSection) {
+                for (size_t k = 0; k < sec.size(); ++k) {
+                    const unsigned char a = static_cast<unsigned char>(sec[k]);
+                    const unsigned char b = static_cast<unsigned char>(SECTION[k]);
+                    if (tolower(a) != tolower(b)) { inSection = false; break; }
+                }
+            }
+            if (inSection) {
+                sawSettingsSection = true;
             }
             continue;
         }
 
-        if (!inSection) continue;
+        // Anything outside [Settings] is ignored rather than fatal.
+        if (!inSection) {
+            continue;
+        }
 
-        // key=value
+        // key=value. A malformed non-comment line is skipped for the same
+        // reason: losing one unparsable line is preferable to discarding the
+        // whole configuration into a .failed backup.
         auto eq = line.find('=');
-        if (eq == std::string::npos) continue;
+        if (eq == std::string::npos) {
+            continue;
+        }
         std::string key = line.substr(0, eq);
         std::string value = line.substr(eq + 1);
 
-        // Trim leading/trailing whitespace from key
         while (!key.empty() && (key.back() == ' ' || key.back() == '\t')) key.pop_back();
         size_t ks = 0;
         while (ks < key.size() && (key[ks] == ' ' || key[ks] == '\t')) ++ks;
         key = key.substr(ks);
 
-        // Trim leading/trailing whitespace from value too (hand-edited
-        // INIs often carry a stray space/CR after '=', which would
-        // otherwise become part of e.g. the API key).
         while (!value.empty() && (value.back() == ' ' || value.back() == '\t'))
             value.pop_back();
         size_t vs = 0;
         while (vs < value.size() && (value[vs] == ' ' || value[vs] == '\t')) ++vs;
         value = value.substr(vs);
 
-        if (!key.empty()) {
-            parsed.emplace_back(std::move(key), std::move(value));
+        if (key.empty()) {
+            continue;
         }
+        parsed.emplace_back(std::move(key), std::move(value));
     }
     if (in.bad() || (!in.eof() && in.fail())) return false;
+
+    // A zero-byte/whitespace/comment-only file may be initialized normally.
+    // Non-empty content with no valid [Settings] section at all is not an
+    // empty configuration (likely another program's file): report failure so
+    // the caller backs it up instead of overwriting it with defaults.
+    if (meaningfulLine && !sawSettingsSection)
+        return false;
+
     entries.swap(parsed);
     return true;
 }
@@ -256,9 +354,29 @@ static const char *configKeyDesc(const char *key) {
     return nullptr;
 }
 
+std::string Config::lastSaveError() const {
+    std::lock_guard<std::mutex> lock(m_ioMutex);
+    return m_lastSaveError;
+}
+
+void Config::setLastSaveError(const std::string &error) {
+    m_lastSaveError = error;
+}
+
 void Config::saveAll() {
-    if (m_readOnlyProbe) return;   // 临时只读探测：绝不写 settings.ini
-    if (m_writeBlocked) return;
+    std::lock_guard<std::mutex> lock(m_ioMutex);
+    saveAllLocked();
+}
+
+bool Config::saveAllLocked() {
+    if (m_readOnlyProbe) {
+        setLastSaveError({});
+        return true;   // 临时只读探测：绝不写 settings.ini
+    }
+    if (m_writeBlocked) {
+        setLastSaveError("configuration writes are blocked until the file can be read");
+        return false;
+    }
 
     // Make sure the parent directory exists. On a normal install the
     // exe lives in its own directory which is already there, but for
@@ -274,41 +392,32 @@ void Config::saveAll() {
     // This prevents a stale in-memory snapshot from clobbering settings
     // another process just wrote (e.g. the AI window must never reset
     // the UI language back to English).
-    // Keys scrubbed from memory as deprecated must also be dropped from
-    // the merged on-disk copy, otherwise every save rewrites them back
-    // and the "scrubbed on the next save" promise (Config.h) never holds.
-    static const char *const s_deprecatedKeys[] = {
-        "ui_menu_indent_px", "font_id", "font_size",
-        // m021 decoupled the AI chat window from the Lua console; a user who
-        // once bound the removed button leaves the key behind.
-        "shortcut.win.button.tolua",
-        // m037 deleted the Lua console window: its size and its two button
-        // bindings are nothing to bind any more.
-        "lua_win_w", "lua_win_h",
-        "shortcut.win.button.toai", "shortcut.win.button.saveas",
-        // m037 (M1c): the AI chat is a pane in the right zone - it has no
-        // size of its own to remember.
-        "aichat_win_w", "aichat_win_h",
-        // m040: the chat pane's button row is down to Clear + Send, so the
-        // To-Document and API bindings have nothing left to bind.
-        "shortcut.win.button.todoc", "shortcut.win.button.settings",
-        // the console's help button is gone with it (m037); the action row
-        // stayed in the table until m040, so the dialog offered a binding
-        // that had nothing behind it.
-        "shortcut.win.button.help"
-    };
-    const bool fileExists = fs::exists(m_iniPath);
+    // Deprecated keys are filtered from both disk and m_entries below.
+    SettingsTransactionLock transaction;
+    if (!transaction.locked()) {
+        setLastSaveError("timed out waiting for the settings transaction lock");
+        return false;
+    }
+
+    const bool fileExists = fs::exists(m_iniPath, ec);
+    if (ec) {
+        setLastSaveError("cannot inspect settings.ini: " + ec.message());
+        return false;
+    }
     std::map<std::string, std::string> merged;
     if (fileExists) {
         std::vector<std::pair<std::string, std::string>> disk;
-        if (!loadAll(disk)) return;
+        if (!loadAll(disk)) {
+            setLastSaveError("settings.ini cannot be safely merged; refusing to replace it");
+            return false;
+        }
         for (auto &kv : disk) {
-            if (std::find(std::begin(s_deprecatedKeys), std::end(s_deprecatedKeys),
-                          kv.first) == std::end(s_deprecatedKeys))
+            if (!isDeprecatedConfigKey(kv.first))
                 merged[kv.first] = kv.second;
         }
     }
     for (auto &kv : m_entries) {
+        if (isDeprecatedConfigKey(kv.first)) continue;
         // Write whitelist (AI process): only touch the allowed keys.
         // Ignored when the file does not exist so a full default file
         // is generated from scratch.
@@ -318,9 +427,15 @@ void Config::saveAll() {
             continue;
         }
         const bool dirty = m_dirtyKeys.count(kv.first) != 0;
-        if (dirty) merged[kv.first] = kv.second;
-        else if (merged.find(kv.first) == merged.end())
-            merged[kv.first] = kv.second;   // new key (default fill)
+        if (dirty) {
+            merged[kv.first] = kv.second;
+        } else if (!fileExists && merged.find(kv.first) == merged.end()) {
+            // First creation only: seed the complete default file. Once a
+            // disk file exists, non-dirty memory must never resurrect a key
+            // absent from the freshly merged disk (another process may have
+            // written/removed it after this instance's startup snapshot).
+            merged[kv.first] = kv.second;
+        }
     }
     // NOTE: m_dirtyKeys is cleared only after the file was actually
     // replaced (end of this function). Clearing it here would mark the
@@ -344,8 +459,11 @@ void Config::saveAll() {
 #endif
     fs::path tmpPath = m_iniPath;
     tmpPath += ".tmp." + std::to_string(pid) + "." + std::to_string(seq);
-    std::ofstream out(tmpPath, std::ios::trunc);
-    if (!out.is_open()) return;
+    std::ofstream out(tmpPath, std::ios::binary | std::ios::trunc);
+    if (!out.is_open()) {
+        setLastSaveError("cannot create temporary settings file");
+        return false;
+    }
     out << "[" << SECTION << "]\n";
     for (const auto &kv : merged) {
         if (const char *desc = configKeyDesc(kv.first.c_str()))
@@ -361,52 +479,52 @@ void Config::saveAll() {
         // silently destroy all settings (incl. the API key).
         std::error_code rmEc;
         fs::remove(tmpPath, rmEc);
-        return;
+        setLastSaveError("failed to write the temporary settings file");
+        return false;
     }
 
     bool replaced = false;
+    unsigned long winError = 0;
 #if defined(_WIN32)
-    if (MoveFileExW(tmpPath.wstring().c_str(), m_iniPath.wstring().c_str(),
-                    MOVEFILE_REPLACE_EXISTING))
-        replaced = true;
+    // Readers use ordinary ifstream shares, which can briefly block delete/
+    // rename even though the writer transaction lock is held. Retry only
+    // transient sharing/lock conflicts; never bypass them with a truncate.
+    for (int attempt = 0; attempt < 20; ++attempt) {
+        if (MoveFileExW(tmpPath.wstring().c_str(), m_iniPath.wstring().c_str(),
+                        MOVEFILE_REPLACE_EXISTING)) {
+            replaced = true;
+            break;
+        }
+        winError = ::GetLastError();
+        if ((winError != ERROR_SHARING_VIOLATION &&
+             winError != ERROR_LOCK_VIOLATION) || attempt == 19)
+            break;
+        ::Sleep(25);
+    }
 #else
-    std::error_code ec;
+    ec.clear();
     fs::rename(tmpPath, m_iniPath, ec);
     if (!ec) replaced = true;
 #endif
     if (!replaced) {
-        // Fall back to a direct write if the rename fails (e.g. another
-        // process holds the file open without FILE_SHARE_WRITE).
-        bool directOk = false;
-        {
-            std::ofstream direct(m_iniPath, std::ios::trunc);
-            if (direct.is_open()) {
-                direct << "[" << SECTION << "]\n";
-                for (const auto &kv : merged) {
-                    if (const char *desc = configKeyDesc(kv.first.c_str()))
-                        direct << "# " << desc << "\n";
-                    direct << kv.first << "=" << kv.second << "\n";
-                }
-                direct.flush();
-                directOk = direct.good();
-                direct.close();
-            }
-        }
-        std::error_code ec2;
-        fs::remove(tmpPath, ec2);
-        if (!directOk) {
-            // The direct write failed too: the file on disk still holds the
-            // OLD values, so the pending changes are NOT saved. Clearing the
-            // dirty set here would mark them as saved and the next saveAll()
-            // would overwrite them with the disk values - the same class of
-            // bug the "clear only after the file was replaced" note above
-            // was about, one level deeper.
-            return;
-        }
+        // Never fall back to truncating the real INI in place: that reopens
+        // the partial-write window atomic replacement exists to close.
+        // The original file remains intact and dirty keys stay pending for
+        // the next retry (after the locking process exits, for example).
+        std::error_code rmEc;
+        fs::remove(tmpPath, rmEc);
+        setLastSaveError("atomic settings replace failed (error " +
+                         std::to_string(winError) +
+                         "); pending changes were retained");
+        return false;
     }
 
-    m_dirtyKeys.clear();   // written (renamed or direct fallback): saved
+    m_dirtyKeys.clear();
+    for (const char *deprecated : kDeprecatedConfigKeys)
+        m_entries.erase(deprecated);
+    setLastSaveError({});
     refreshFileTime();
+    return true;
 }
 
 void Config::setWriteWhitelist(std::initializer_list<const char *> keys) {
@@ -418,10 +536,13 @@ void Config::mergeDiskEntries(
     const std::vector<std::pair<std::string, std::string>>& disk) {
     const bool recovering = m_writeBlocked;
     for (const auto &kv : disk) {
+        if (isDeprecatedConfigKey(kv.first)) continue;
         const bool sessionChange = m_dirtyKeys.count(kv.first) &&
                                    !m_defaultDirtyKeys.count(kv.first);
         if (!sessionChange) m_entries[kv.first] = kv.second;
     }
+    for (const char *deprecated : kDeprecatedConfigKeys)
+        m_entries.erase(deprecated);
     if (recovering) {
         m_defaultDirtyKeys.clear();
         m_writeBlocked = false;
@@ -430,6 +551,8 @@ void Config::mergeDiskEntries(
 
 void Config::reloadFromDisk() {
     std::lock_guard<std::mutex> lock(m_ioMutex);
+    SettingsTransactionLock transaction;
+    if (!transaction.locked()) return;
     std::vector<std::pair<std::string, std::string>> disk;
     if (!loadAll(disk)) return;
     mergeDiskEntries(disk);
@@ -473,7 +596,7 @@ void Config::writeInt(const char *key, int value) {
     m_entries[key] = buf;
     m_dirtyKeys.insert(key);
     m_defaultDirtyKeys.erase(key);
-    saveAll();
+    saveAllLocked();
 }
 
 void Config::writeStr(const char *key, const char *value) {
@@ -481,7 +604,7 @@ void Config::writeStr(const char *key, const char *value) {
     m_entries[key] = value ? value : "";
     m_dirtyKeys.insert(key);
     m_defaultDirtyKeys.erase(key);
-    saveAll();
+    saveAllLocked();
 }
 
 bool Config::validateKey(const char *key, int fallback, int minVal, int maxVal) {
@@ -546,6 +669,17 @@ Config::Config(const fs::path &configDir) {
 }
 
 void Config::initFromDisk(bool readOnlyProbe) {
+    // Startup validation and its default repair are also a read-merge-write
+    // transaction. Without the same lock as saveAll(), two processes starting
+    // together could validate against stale snapshots and overwrite each
+    // other's newly written values. Read-only probes never repair/write, but
+    // taking the lock also avoids reading during another writer's replace.
+    SettingsTransactionLock transaction;
+    const bool transactionLocked = transaction.locked();
+    if (!transactionLocked && !readOnlyProbe) {
+        m_writeBlocked = true;
+        m_loadRecovery.failed = true;
+    }
 
     // Step 1: Load existing INI entries from disk.
     std::error_code ec;
@@ -563,7 +697,8 @@ void Config::initFromDisk(bool readOnlyProbe) {
                 m_writeBlocked = true;
             } else {
                 m_loadRecovery.failed = true;
-                if (backupUnreadableConfig(m_iniPath, m_loadRecovery.backupPath)) {
+                if (transactionLocked &&
+                    backupUnreadableConfig(m_iniPath, m_loadRecovery.backupPath)) {
                     m_loadRecovery.backupCreated = true;
                     fileExisted = false;
                 } else {
@@ -587,7 +722,8 @@ void Config::initFromDisk(bool readOnlyProbe) {
     needSave |= validateKey("bar_height",    32,         20, 48);
     needSave |= validateKey("btn_height",    24,         16, 40);
     needSave |= validateKey("text_bar_height", 24,      16, 32);
-    needSave |= validateKey("tab_width",     4,          1,  15);
+    needSave |= validateKey("tab_width",     kDefaultTabWidth,
+                             kMinTabWidth, kMaxTabWidth);
     needSave |= validateKey("auto_indent",   0,          0,  1);
     needSave |= validateKey("show_statusbar",1,          0,  1);
     needSave |= validateKey("multi_tab",     0,          0,  1);
@@ -645,17 +781,15 @@ void Config::initFromDisk(bool readOnlyProbe) {
     }
     needSave |= validateKey("update_source", 0, 0, 1);
 
-    // Remove deprecated keys that should no longer persist.
-    // font_id/font_size: dead legacy keys (no writer ever existed);
-    // font_id sat at its seeded default (4 = FL_COURIER) forever, which
-    // misled users into thinking the font setting was broken. The editor
-    // font's single source of truth is `editor_font`.
-    m_entries.erase("ui_menu_indent_px");
-    m_entries.erase("font_id");
-    m_entries.erase("font_size");
+    // Remove every deprecated key, not just the original font trio. The
+    // save merge filters the same list from disk so a stale value cannot be
+    // reinserted after this in-memory erase.
+    for (const char *deprecated : kDeprecatedConfigKeys) {
+        if (m_entries.erase(deprecated) > 0) needSave = true;
+    }
 
     if (m_writeBlocked) m_defaultDirtyKeys = m_dirtyKeys;
-    if (needSave) saveAll();
+    if (needSave) saveAllLocked();
 
     refreshFileTime();
     recentLoad();
@@ -674,7 +808,7 @@ Config::~Config() {
     // on every write, so this is just a safety net.)
     {
         std::lock_guard<std::mutex> lock(m_ioMutex);
-        if (!m_entries.empty()) saveAll();
+        if (!m_entries.empty()) saveAllLocked();
     }
 }
 
@@ -692,6 +826,8 @@ bool Config::checkChanged() {
 
 void Config::reload() {
     std::lock_guard<std::mutex> lock(m_ioMutex);
+    SettingsTransactionLock transaction;
+    if (!transaction.locked()) return;
     std::vector<std::pair<std::string, std::string>> entries;
     if (!loadAll(entries)) return;
     // Merge, never drop keys: the file-change notification fires while
@@ -855,15 +991,15 @@ void Config::setLineNumbers(bool on) {
 }
 
 int Config::getTabWidth() const {
-    int v = readInt("tab_width", 4);
-    if (v < 1) v = 1;
-    if (v > 16) v = 16;
+    int v = readInt("tab_width", kDefaultTabWidth);
+    if (v < kMinTabWidth) v = kMinTabWidth;
+    if (v > kMaxTabWidth) v = kMaxTabWidth;
     return v;
 }
 
 void Config::setTabWidth(int w) {
-    if (w < 1) w = 1;
-    if (w > 16) w = 16;
+    if (w < kMinTabWidth) w = kMinTabWidth;
+    if (w > kMaxTabWidth) w = kMaxTabWidth;
     writeInt("tab_width", w);
 }
 
@@ -1544,7 +1680,11 @@ void Config::awakeChange(void *data) {
         std::lock_guard<std::mutex> lock(msg->self->m_callbackMutex);
         callback = msg->self->m_changeCallback;
     }
-    if (callback) callback();
+    if (callback) {
+        // Red line 6: this runs as an Fl::awake callback inside the event
+        // loop; an escaping exception would fastfail the whole process.
+        try { callback(); } catch (...) {}
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1573,44 +1713,58 @@ void Config::stopWatcher() {
     }
 }
 
+// Red line 6: a thread entry must swallow its own exceptions, otherwise one
+// escaping throw becomes a 0xC0000409 fastfail that bypasses the crash
+// handler. The change handle is wrapped in RAII so every exit path - normal
+// stop, early return or exception - closes it exactly once.
+struct ChangeHandleGuard {
+    HANDLE h = INVALID_HANDLE_VALUE;
+    ~ChangeHandleGuard() {
+        if (h != INVALID_HANDLE_VALUE) FindCloseChangeNotification(h);
+    }
+};
+
 void Config::watcherThreadFunc() {
-    // Use the wide-char API: the old FindFirstChangeNotificationA mangles
-    // UTF-8/wide paths, so hot-reload silently never fired when Pecia sat
-    // in a directory whose name contains non-ASCII characters.
-    std::wstring dirPath = m_iniPath.parent_path().wstring();
-    HANDLE hChange = FindFirstChangeNotificationW(
-        dirPath.c_str(),
-        FALSE,
-        FILE_NOTIFY_CHANGE_LAST_WRITE
-    );
+    try {
+        // Use the wide-char API: the old FindFirstChangeNotificationA mangles
+        // UTF-8/wide paths, so hot-reload silently never fired when Pecia sat
+        // in a directory whose name contains non-ASCII characters.
+        std::wstring dirPath = m_iniPath.parent_path().wstring();
+        ChangeHandleGuard guard;
+        guard.h = FindFirstChangeNotificationW(
+            dirPath.c_str(),
+            FALSE,
+            FILE_NOTIFY_CHANGE_LAST_WRITE
+        );
 
-    if (hChange == INVALID_HANDLE_VALUE) {
-        return;
-    }
-
-    while (m_watcherRunning.load()) {
-        DWORD waitResult = WaitForSingleObject(hChange, 1000);
-        if (waitResult == WAIT_OBJECT_0) {
-            if (checkChanged()) {
-                reload();
-                reloadFromDisk();   // refresh the in-memory cache too
-                bool hasCallback = false;
-                {
-                    std::lock_guard<std::mutex> lock(m_callbackMutex);
-                    hasCallback = static_cast<bool>(m_changeCallback);
-                }
-                if (hasCallback) {
-                    // Fl::awake() returns 0 once registered, -1 when its
-                    // 1024-entry ring is full - then nobody else frees it.
-                    ChangeMsg *msg = new ChangeMsg{ this, m_alive };
-                    if (Fl::awake(awakeChange, msg) != 0) delete msg;
-                }
-            }
-            FindNextChangeNotification(hChange);
+        if (guard.h == INVALID_HANDLE_VALUE) {
+            return;
         }
-    }
 
-    FindCloseChangeNotification(hChange);
+        while (m_watcherRunning.load()) {
+            DWORD waitResult = WaitForSingleObject(guard.h, 1000);
+            if (waitResult == WAIT_OBJECT_0) {
+                if (checkChanged()) {
+                    reload();
+                    reloadFromDisk();   // refresh the in-memory cache too
+                    bool hasCallback = false;
+                    {
+                        std::lock_guard<std::mutex> lock(m_callbackMutex);
+                        hasCallback = static_cast<bool>(m_changeCallback);
+                    }
+                    if (hasCallback) {
+                        // Fl::awake() returns 0 once registered, -1 when its
+                        // 1024-entry ring is full - then nobody else frees it.
+                        ChangeMsg *msg = new ChangeMsg{ this, m_alive };
+                        if (Fl::awake(awakeChange, msg) != 0) delete msg;
+                    }
+                }
+                FindNextChangeNotification(guard.h);
+            }
+        }
+    } catch (...) {
+        // Never let an exception escape a thread entry (red line 6).
+    }
 }
 
 #else

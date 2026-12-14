@@ -28,7 +28,7 @@ public:
     // register the match ranges on the editor (which repaints them).
     // Returns true if scanning was applied (buffer small enough).
     bool highlightAll(Editor *editor, const char *needle,
-                      int needleLen, bool matchCase);
+                      int needleLen, bool matchCase, bool wholeWord = false);
 
     // Remove the match ranges from the editor (normal drawing resumes).
     void clear(Editor *editor);

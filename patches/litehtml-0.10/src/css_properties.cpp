@@ -579,9 +579,9 @@ std::vector<std::tuple<litehtml::string, litehtml::string>> litehtml::css_proper
 	ret.emplace_back("width", m_css_width.to_string());
 	ret.emplace_back("height", m_css_height.to_string());
 	ret.emplace_back("min_width", m_css_min_width.to_string());
-	ret.emplace_back("min_height", m_css_min_width.to_string());
+	ret.emplace_back("min_height", m_css_min_height.to_string());
 	ret.emplace_back("max_width", m_css_max_width.to_string());
-	ret.emplace_back("max_height", m_css_max_width.to_string());
+	ret.emplace_back("max_height", m_css_max_height.to_string());
 	ret.emplace_back("offsets", m_css_offsets.to_string());
 	ret.emplace_back("text_indent", m_css_text_indent.to_string());
 	ret.emplace_back("line_height", std::to_string(m_line_height.computed_value));

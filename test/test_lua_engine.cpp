@@ -12,8 +12,15 @@
 #include <cstring>
 #include <cstdio>
 #include <chrono>
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <vector>
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
 
 // ---------------------------------------------------------------------------
 // helpers
@@ -54,6 +61,7 @@ static void test_ui_dialogs_use_bridge();
 static void test_output_cap();
 static void test_result_cap();
 static void test_nested_run_guard();
+static void test_host_revalidation_blocks_commit();
 
 // ---------------------------------------------------------------------------
 // standard library availability (industry-standard trust model: all libs
@@ -63,8 +71,34 @@ static void test_nested_run_guard();
 static void test_stdlib_io_ok() {
     Fixture f("hello");
     std::string err;
-    CHECK(runOk(f.engine, f.host, "local f = io.open('_pecia_test_tmp.txt', 'w') if f then f:write('x') f:close() end", nullptr, &err));
+
+    wchar_t tempDir[MAX_PATH];
+    DWORD n = GetTempPathW(MAX_PATH, tempDir);
+    CHECK(n > 0 && n < MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) return;
+    const std::filesystem::path path =
+        std::filesystem::path(tempDir) /
+        ("pecia_lua_io_" + std::to_string(GetCurrentProcessId()) + ".txt");
+    const std::string utf8Path = path.u8string();
+    std::remove(utf8Path.c_str());
+
+    // Assert every Lua operation: open, write and close. The previous test
+    // silently passed when io.open returned nil and never checked contents.
+    const std::string script =
+        "local f, e = io.open([[" + utf8Path + "]], 'w') "
+        "if not f then error('open failed: ' .. tostring(e)) end "
+        "local ok, we = f:write('x') if not ok then f:close() error(we) end "
+        "local cok, ce = f:close() if not cok then error(ce) end";
+    CHECK(runOk(f.engine, f.host, script.c_str(), nullptr, &err));
     if (!err.empty()) fprintf(stderr, "io test err: %s\n", err.c_str());
+
+    std::ifstream in(path, std::ios::binary);
+    std::string contents;
+    if (in) contents.assign(std::istreambuf_iterator<char>(in),
+                            std::istreambuf_iterator<char>());
+    CHECK_EQ(contents, "x");
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
 }
 
 static void test_stdlib_require_ok() {
@@ -237,14 +271,16 @@ static void test_insert_pair_and_place_cursor() {
 
 static void test_replace_with_nul() {
     Fixture f("hello");
-    // text()-based apply (FLTK 1.4.5 undo-safety fix) truncates at the
-    // first NUL, like any C-string buffer API. Embedded NULs in script
-    // output are not preserved - acceptable for a text editor (binary
-    // files are out of scope).
-    CHECK(runOk(f.engine, f.host,
-                "editor:replace_selection('a'..string.char(0)..'b')"));
-    CHECK_EQ(f.buf.length(), 1);   // "a" only; NUL+rest truncated
-    CHECK(strcmp(f.buf.text(), "a") == 0);
+    // Embedded NUL is not supported by the live FLTK editor/undo/layout
+    // paths. The final commit must reject the whole script result rather
+    // than writing a truncated prefix or hanging during the write-back.
+    std::string err;
+    CHECK(!runOk(f.engine, f.host,
+                 "editor:replace_selection('a'..string.char(0)..'b')",
+                 nullptr, &err));
+    CHECK(err.find("NUL") != std::string::npos);
+    CHECK_EQ(f.buf.length(), 5);
+    CHECK(f.text() == "hello");
 }
 
 static void test_get_selection_with_nul() {
@@ -763,7 +799,7 @@ static void test_rex_version() {
     CHECK(runOk(f.engine, f.host,
         "return rex.version()",
         nullptr, &err));
-    // Version should be something like "10.47"
+    // Version should be something like "10.49"
     CHECK(f.text().size() > 0);
     if (!err.empty()) fprintf(stderr, "rex.version test err: %s\n", err.c_str());
 }
@@ -782,6 +818,8 @@ static void test_rex_new_and_methods() {
     if (!err.empty()) fprintf(stderr, "rex.new test err: %s\n", err.c_str());
 }
 
+static void test_invalidated_host_cannot_write();
+
 static void run_all() {
     // m025: engine-facing capabilities
     test_validate_zero_side_effects();
@@ -790,6 +828,8 @@ static void run_all() {
     test_output_cap();
     test_result_cap();
     test_nested_run_guard();
+    test_host_revalidation_blocks_commit();
+    test_invalidated_host_cannot_write();
     // New Textus-compatible API tests
     test_input_global();
     test_input_empty_when_no_selection();
@@ -956,6 +996,79 @@ static void test_ui_dialogs_use_bridge() {
         CHECK(ok);
         CHECK(res.result == "no");
     }
+}
+
+static void test_host_revalidation_blocks_commit() {
+    Fixture f("original");
+    int checks = 0;
+    f.host.validate = [&checks](std::string *) {
+        ++checks;
+        return false;
+    };
+    std::string err;
+    LuaRunResult res;
+    const bool ok = f.engine.run("editor:replace_selection('stale')", f.host,
+                                 nullptr, &err, nullptr, nullptr, &res, nullptr);
+    CHECK(!ok);                         // start gate rejects before snapshot
+    CHECK(checks == 1);
+    CHECK(f.text() == "original");
+    CHECK(!res.applied);
+
+    // Simulate invalidation after the initial gate (the ui.wait boundary):
+    // the final gate must reject without touching the live buffer.
+    Fixture g("original");
+    int gates = 0;
+    // No UI callback in this script, so invalidate after the start check via
+    // a stateful gate: first call succeeds, second (final) fails.
+    g.host.validate = [&gates](std::string *) {
+        ++gates;
+        return gates == 1;
+    };
+    CHECK(!g.engine.run("editor:replace_selection('stale')", g.host,
+                        nullptr, &err, nullptr, nullptr, &res, nullptr));
+    CHECK(gates == 2);
+    CHECK(g.text() == "original");
+    CHECK(!res.applied);
+}
+
+static void test_invalidated_host_cannot_write() {
+    HostRegistry &reg = HostRegistry::instance();
+    reg.removeAll();
+    reg.setWriteGate([](const std::string &) { return true; });
+    int calls = 0;
+    bool externalChange = false;
+    reg.add({"ui.wait", "", {}, OpPerm::Read,
+             [&externalChange](const std::map<std::string, OpValue> &) {
+                 externalChange = true;  // simulate edit during nested wait
+                 return OpOutcome::success(OpValue::makeMap());
+             }});
+    reg.add({"doc.apply_edit", "",
+             {{"old_text", "string", ""}, {"new_text", "string", ""},
+              {"start", "int?", ""}},
+             OpPerm::Write,
+             [&calls](const std::map<std::string, OpValue> &) {
+                 ++calls;
+                 return OpOutcome::success(OpValue::makeMap());
+             }});
+    Fixture f("original");
+    f.host.validate = [&externalChange](std::string *why) {
+        if (!externalChange) return true;
+        if (why) *why = "document_edited_during_wait";
+        return false;
+    };
+    LuaRunResult res;
+    std::string err;
+    const bool ok = f.engine.run(
+        "pecia.ui_wait() "
+        "local v, e = pecia.doc_apply_edit({old_text='x',new_text='y',start=0}) "
+        "if v then error('invalidated write was dispatched') end",
+        f.host, nullptr, &err, nullptr, nullptr, &res, nullptr);
+    CHECK(!ok);  // the final failed guard rejects the run and scratch commit.
+    CHECK(err.find("document_edited_during_wait") != std::string::npos);
+    CHECK(calls == 0);
+    CHECK(f.text() == "original");
+    reg.removeAll();
+    reg.setWriteGate(nullptr);  // restore fail-closed default for later tests
 }
 
 // output cap: print sink clamps at outputCap and flags truncation.

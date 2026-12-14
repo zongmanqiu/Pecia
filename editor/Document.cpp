@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <new>          // std::bad_alloc
 #include <string>
+#include <vector>
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -26,6 +27,31 @@
 
 // Read at most this many bytes when detecting the encoding
 static const int DETECT_BUF = 8192;
+
+// Substitute printf-style placeholders without ever passing a translated
+// INI string to snprintf as its format argument. Only the numeric/string
+// placeholders used by Document messages are understood.
+static std::string documentMessage(const char *key,
+                                   const std::vector<std::string> &values) {
+    std::string text = I18n::get(key);
+    size_t valueIndex = 0;
+    for (size_t pos = 0; pos < text.size() && valueIndex < values.size();) {
+        if (text[pos] != '%' || pos + 1 >= text.size()) { ++pos; continue; }
+        if (text[pos + 1] == '%') { text.erase(pos, 1); pos += 1; continue; }
+        size_t end = pos + 1;
+        while (end < text.size() &&
+               (text[end] == '.' || (text[end] >= '0' && text[end] <= '9') ||
+                text[end] == '-' || text[end] == '+'))
+            ++end;
+        if (end < text.size() && (text[end] == 's' || text[end] == 'f')) {
+            text.replace(pos, end - pos + 1, values[valueIndex++]);
+            pos += values[valueIndex - 1].size();
+        } else {
+            ++pos;
+        }
+    }
+    return text;
+}
 
 // Localized text for a Win32 error code (GetLastError()). The CRT errno is
 // NOT set by Win32 API failures such as MoveFileExW, so strerrorLocalized()
@@ -101,7 +127,10 @@ void Document::modifyCallback(int pos, int nInserted, int nDeleted,
     if (pos == 0 && nInserted == nDeleted && nInserted > 0 &&
         nInserted == self->m_buffer->length() && deletedText) {
         char *cur = self->m_buffer->text();
-        bool same = cur && strcmp(cur, deletedText) == 0;
+        // Compare explicit lengths: strcmp stops at an embedded NUL and can
+        // mistake a changed suffix for an unchanged restyle.
+        bool same = cur && deletedText &&
+            memcmp(cur, deletedText, static_cast<size_t>(nInserted)) == 0;
         free(cur);
         if (same) return;
     }
@@ -201,6 +230,12 @@ const char *Document::encodingName() const {
 // ---------------------------------------------------------------------------
 
 bool Document::loadFile(const char *path) {
+    if (!path || !path[0] || std::strlen(path) >= FL_PATH_MAX) {
+        if (UiBridge *b = uiBridge())
+            b->message(I18n::get("error.title"), I18n::get("error.open_failed"),
+                       I18n::get("dlg.ok"));
+        return false;
+    }
     // Peek at the file to detect encoding. IMPORTANT: the sample must end
     // on a complete UTF-8 character. If DETECT_BUF cuts a multi-byte
     // character in half, isValidUtf8() rejects the trailing truncated
@@ -209,10 +244,9 @@ bool Document::loadFile(const char *path) {
     // partial sequence is trimmed off before detection (see below).
     FILE *fp = fl_fopen(path, "rb");
     if (!fp) {
-        char _msg[512];
-        snprintf(_msg, sizeof(_msg), I18n::get("error.open_failed"), path,
-                 I18n::strerrorLocalized(errno));
-        if (UiBridge *b = uiBridge()) b->message(I18n::get("error.title"), _msg, I18n::get("dlg.ok"));
+        const std::string msg = documentMessage("error.open_failed",
+            {path, I18n::strerrorLocalized(errno)});
+        if (UiBridge *b = uiBridge()) b->message(I18n::get("error.title"), msg.c_str(), I18n::get("dlg.ok"));
         return false;
     }
     unsigned char buf[DETECT_BUF + 8];
@@ -251,19 +285,28 @@ bool Document::loadFile(const char *path) {
     }
     fclose(fp);
 
+    // BOM can be decided from the prefix. For BOM-less files the final
+    // encoding is validated against the COMPLETE file in loadWithEncoding():
+    // an 8 KiB ASCII prefix must not hide GBK/ANSI bytes later in the file.
     m_encoding = detectEncoding(buf, n);
+    if (m_encoding == Encoding::UTF8 && n >= 3 &&
+        (unsigned char)buf[0] == 0xEF && (unsigned char)buf[1] == 0xBB &&
+        (unsigned char)buf[2] == 0xBF)
+        m_encoding = Encoding::UTF8_BOM;
     return loadWithEncoding(path, m_encoding);
 }
+
+static unsigned long long diskContentFingerprint(const unsigned char *data,
+                                                 size_t size);
 
 bool Document::loadWithEncoding(const char *path, Encoding enc) {
     // Read whole file into memory
     FILE *fp = fl_fopen(path, "rb");
     if (!fp) {
-        char _msg[512];
-        snprintf(_msg, sizeof(_msg), I18n::get("error.open_failed"), path,
-                 I18n::strerrorLocalized(errno));
+        const std::string msg = documentMessage("error.open_failed",
+            {path, I18n::strerrorLocalized(errno)});
         if (UiBridge *b = uiBridge())
-            b->message(I18n::get("error.title"), _msg, I18n::get("dlg.ok"));
+            b->message(I18n::get("error.title"), msg.c_str(), I18n::get("dlg.ok"));
         return false;
     }
     // 64-bit file size. A plain long is 32-bit on Windows, so ftell()
@@ -283,11 +326,10 @@ bool Document::loadWithEncoding(const char *path, Encoding enc) {
     if (sz < 0) {
         // Rare: the size could not be determined at all. Report it
         // instead of failing quietly.
-        char _msg[512];
-        snprintf(_msg, sizeof(_msg), I18n::get("error.open_failed"), path,
-                 I18n::strerrorLocalized(errno));
+        const std::string msg = documentMessage("error.open_failed",
+            {path, I18n::strerrorLocalized(errno)});
         if (UiBridge *b = uiBridge())
-            b->message(I18n::get("error.title"), _msg, I18n::get("dlg.ok"));
+            b->message(I18n::get("error.title"), msg.c_str(), I18n::get("dlg.ok"));
         fclose(fp);
         return false;
     }
@@ -299,9 +341,10 @@ bool Document::loadWithEncoding(const char *path, Encoding enc) {
     const long long MAX_FILE_SIZE = 2147483647LL;   // 2 GB - 1 (int position limit)
     if (sz >= MAX_FILE_SIZE) {
         double gb = sz / (1024.0 * 1024.0 * 1024.0);
-        char _msg[512];
-        snprintf(_msg, sizeof(_msg), I18n::get("error.too_large"), gb);
-        if (UiBridge *b = uiBridge()) b->message(I18n::get("error.title"), _msg, I18n::get("dlg.ok"));
+        char num[32];
+        snprintf(num, sizeof(num), "%.2f", gb);
+        const std::string msg = documentMessage("error.too_large", {num});
+        if (UiBridge *b = uiBridge()) b->message(I18n::get("error.title"), msg.c_str(), I18n::get("dlg.ok"));
         fclose(fp);
         return false;
     }
@@ -351,10 +394,10 @@ bool Document::loadWithEncoding(const char *path, Encoding enc) {
     try {
         raw = new char[sz + 1];
     } catch (const std::bad_alloc &) {
-        char _msg[512];
-        snprintf(_msg, sizeof(_msg), I18n::get("error.out_of_memory"),
-                 sz / (1024.0 * 1024.0));
-        if (UiBridge *b = uiBridge()) b->message(I18n::get("error.title"), _msg, I18n::get("dlg.ok"));
+        char num[32];
+        snprintf(num, sizeof(num), "%.0f", sz / (1024.0 * 1024.0));
+        const std::string msg = documentMessage("error.out_of_memory", {num});
+        if (UiBridge *b = uiBridge()) b->message(I18n::get("error.title"), msg.c_str(), I18n::get("dlg.ok"));
         fclose(fp);
         return false;
     }
@@ -371,23 +414,71 @@ bool Document::loadWithEncoding(const char *path, Encoding enc) {
         return false;
     }
     raw[rd] = 0;
+    // Keep the candidate fingerprint local until decoding and buffer loading
+    // have fully succeeded. A failed reload must NOT re-baseline an old
+    // document: otherwise its stale buffer could overwrite the bad/changed
+    // file on the next save.
+    unsigned long long loadedDiskFingerprint = diskContentFingerprint(
+        reinterpret_cast<const unsigned char *>(raw), rd);
+    if (loadedDiskFingerprint == 0) loadedDiskFingerprint = 1;
+
+    // Fl_Text_Buffer::text(const char*) is NUL-terminated. Loading a file
+    // containing U+0000 would therefore expose only the prefix while the
+    // document was marked clean, and saving would destroy the rest. Reject
+    // such input explicitly instead of silently truncating it.
+    auto rejectBinary = [&]() {
+        if (UiBridge *b = uiBridge())
+            b->message(I18n::get("error.title"), I18n::get("error.decode_failed"),
+                       I18n::get("dlg.ok"));
+        delete[] raw;
+        return false;
+    };
+
+    int utf8Start = 0;
+    if (enc == Encoding::UTF8_BOM && rd >= 3 &&
+        (unsigned char)raw[0] == 0xEF && (unsigned char)raw[1] == 0xBB &&
+        (unsigned char)raw[2] == 0xBF)
+        utf8Start = 3;
+
+    // UTF-16 legitimately contains zero high bytes for ASCII characters, so
+    // only byte-oriented encodings use the raw-byte NUL probe. UTF-16 is
+    // checked after decoding below.
+    if ((enc == Encoding::UTF8 || enc == Encoding::UTF8_BOM ||
+         enc == Encoding::ANSI || enc == Encoding::GB18030) &&
+        memchr(raw + utf8Start, 0, (size_t)rd - (size_t)utf8Start) != nullptr)
+        return rejectBinary();
+
+    // The prefix detector is intentionally cheap. Validate BOM-less UTF-8
+    // against the entire file before trusting it; otherwise a GBK sequence
+    // appearing after the first 8 KiB is fed to FLTK as raw non-UTF-8.
+    if (enc == Encoding::UTF8 &&
+        !isValidUtf8(reinterpret_cast<const unsigned char *>(raw), (int)rd)) {
+        enc = isEncodingAvailable(Encoding::GB18030) ? Encoding::GB18030
+                                                     : Encoding::ANSI;
+        m_encoding = enc;
+    }
+    if (enc == Encoding::UTF8_BOM &&
+        !isValidUtf8(reinterpret_cast<const unsigned char *>(raw + utf8Start),
+                     (int)rd - utf8Start)) {
+        if (UiBridge *b = uiBridge())
+            b->message(I18n::get("error.title"), I18n::get("error.decode_failed"),
+                       I18n::get("dlg.ok"));
+        delete[] raw;
+        return false;
+    }
 
     char *utf8 = nullptr; int utf8Len = 0;
 
     switch (enc) {
     case Encoding::UTF8:
-        // Already UTF-8 (or assumed so) - hand directly to Fl_Text_Buffer
         m_buffer->text(raw);
         detectEOL(raw, (int)rd);
         delete[] raw;
         break;
 
     case Encoding::UTF8_BOM: {
-        // Skip the 3-byte BOM
-        int start = (rd >= 3 && (unsigned char)raw[0] == 0xEF &&
-                     (unsigned char)raw[1] == 0xBB && (unsigned char)raw[2] == 0xBF) ? 3 : 0;
-        m_buffer->text(raw + start);
-        detectEOL(raw + start, (int)(rd - start));
+        m_buffer->text(raw + utf8Start);
+        detectEOL(raw + utf8Start, (int)(rd - utf8Start));
         delete[] raw;
         break;
     }
@@ -398,6 +489,10 @@ bool Document::loadWithEncoding(const char *path, Encoding enc) {
         int start = 0;
         if (rd >= 2 && (unsigned char)raw[0] == 0xFF && (unsigned char)raw[1] == 0xFE) start = 2;
         if (rd >= 2 && (unsigned char)raw[0] == 0xFE && (unsigned char)raw[1] == 0xFF) start = 2;
+        // A UTF-16 code unit is exactly two bytes. Silently dropping an odd
+        // tail would load successfully and permanently delete it on save.
+        if (((rd - static_cast<size_t>(start)) & 1u) != 0)
+            return rejectBinary();
         int wlen = (int)(rd - start) / 2;
         wchar_t *w = new wchar_t[wlen + 1];
         const unsigned char *p = reinterpret_cast<const unsigned char *>(raw + start);
@@ -411,7 +506,17 @@ bool Document::loadWithEncoding(const char *path, Encoding enc) {
             }
         }
         w[wlen] = 0;
-        wideToUtf8(w, wlen, &utf8, &utf8Len);
+        const bool converted = wideToUtf8(w, wlen, &utf8, &utf8Len);
+        if (!converted || (utf8Len > 0 && !utf8)) {
+            delete[] w;
+            delete[] utf8;
+            return rejectBinary();
+        }
+        if (utf8 && memchr(utf8, 0, static_cast<size_t>(utf8Len)) != nullptr) {
+            delete[] w;
+            delete[] utf8;
+            return rejectBinary();   // releases raw[] and reports the error
+        }
         m_buffer->text(utf8 ? utf8 : "");
         if (utf8) detectEOL(utf8, utf8Len);
         delete[] w;
@@ -446,6 +551,7 @@ bool Document::loadWithEncoding(const char *path, Encoding enc) {
     }
 
     fl_strlcpy(m_filePath, path, FL_PATH_MAX);
+    m_diskFingerprint = loadedDiskFingerprint;
     // Bump the revision explicitly: m_buffer->text() above does fire the
     // modify callback, but that callback deliberately treats a whole-buffer
     // equal-length replace as "nothing changed" (see the tab_distance guard),
@@ -457,8 +563,157 @@ bool Document::loadWithEncoding(const char *path, Encoding enc) {
 }
 
 // ---------------------------------------------------------------------------
-// File saving with encoding conversion
+// External-change detection (not a cryptographic hash)
 // ---------------------------------------------------------------------------
+
+struct DiskContentHasher {
+    unsigned long long h1 = 1469598103934665603ULL;
+    unsigned long long h2 = 1099511628211ULL;
+    size_t total = 0;
+
+    void append(const unsigned char *data, size_t size)
+    {
+        // Two independent FNV-1a lanes make accidental same-fingerprint
+        // changes negligibly unlikely for an editor change detector. This is
+        // explicitly NOT a security boundary against a malicious collision.
+        for (size_t i = 0; i < size; ++i) {
+            h1 ^= data[i];
+            h1 *= 1099511628211ULL;
+            h2 = (h2 ^ data[i] ^
+                  (static_cast<unsigned long long>(total + i) << 17)) *
+                 1469598103934665603ULL;
+        }
+        total += size;
+    }
+
+    unsigned long long finish() const
+    {
+        return h1 ^ (h2 + 0x9e3779b97f4a7c15ULL + (h1 << 6) + (h1 >> 2));
+    }
+};
+
+static unsigned long long diskContentFingerprint(const unsigned char *data,
+                                                 size_t size)
+{
+    DiskContentHasher hasher;
+    hasher.append(data, size);
+    return hasher.finish();
+}
+
+static bool streamFileFingerprint(const char *path, unsigned long long& out)
+{
+    FILE *fp = fl_fopen(path, "rb");
+    if (!fp) return false;
+    // Hash while reading: materializing the whole file would double peak
+    // memory (hundreds of MB for the large-file samples) just to compare.
+    DiskContentHasher hasher;
+    unsigned char chunk[65536];
+    for (;;) {
+        const size_t n = fread(chunk, 1, sizeof(chunk), fp);
+        if (n > 0) hasher.append(chunk, n);
+        if (n < sizeof(chunk)) {
+            if (ferror(fp)) { fclose(fp); return false; }
+            break;
+        }
+    }
+    fclose(fp);
+    out = hasher.finish();
+    return true;
+}
+
+#if defined(_WIN32)
+struct DiskFileIdentity {
+    unsigned long volume = 0;
+    unsigned long indexHigh = 0;
+    unsigned long indexLow = 0;
+};
+
+static bool queryDiskFileIdentity(const char *path, DiskFileIdentity& id)
+{
+    if (!path || !path[0]) return false;
+    const int n = MultiByteToWideChar(CP_UTF8, 0, path, -1, nullptr, 0);
+    if (n <= 0) return false;
+    std::wstring wide(static_cast<size_t>(n), L'\0');
+    if (MultiByteToWideChar(CP_UTF8, 0, path, -1, &wide[0], n) != n)
+        return false;
+    while (!wide.empty() && wide.back() == L'\0') wide.pop_back();
+    HANDLE h = CreateFileW(wide.c_str(), FILE_READ_ATTRIBUTES,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING,
+                           FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    BY_HANDLE_FILE_INFORMATION info{};
+    const bool ok = GetFileInformationByHandle(h, &info) != 0;
+    CloseHandle(h);
+    if (!ok) return false;
+    id.volume = info.dwVolumeSerialNumber;
+    id.indexHigh = info.nFileIndexHigh;
+    id.indexLow = info.nFileIndexLow;
+    return true;
+}
+
+static bool absolutePathKey(const char *path, std::wstring& key)
+{
+    const int n = MultiByteToWideChar(CP_UTF8, 0, path, -1, nullptr, 0);
+    if (n <= 0) return false;
+    std::wstring wide(static_cast<size_t>(n), L'\0');
+    if (MultiByteToWideChar(CP_UTF8, 0, path, -1, &wide[0], n) != n)
+        return false;
+    while (!wide.empty() && wide.back() == L'\0') wide.pop_back();
+
+    const DWORD capacity = GetFullPathNameW(wide.c_str(), 0, nullptr, nullptr);
+    if (capacity == 0) return false;
+    std::vector<wchar_t> full(capacity, L'\0');
+    if (GetFullPathNameW(wide.c_str(), capacity, full.data(), nullptr) == 0)
+        return false;
+    key.assign(full.data());
+    return true;
+}
+
+static bool sameTrackedFilePath(const char *path, const char *trackedPath)
+{
+    if (std::strcmp(path, trackedPath) == 0) return true;
+
+    // Compare the absolute spelling first: if the directory entry itself
+    // matches, a replaced file (and therefore a new File ID) must still be
+    // treated as the tracked path so its content fingerprint is checked.
+    std::wstring fullA, fullB;
+    const bool haveAbsolute = absolutePathKey(path, fullA) &&
+                              absolutePathKey(trackedPath, fullB);
+    if (haveAbsolute &&
+        CompareStringOrdinal(fullA.c_str(), -1, fullB.c_str(), -1, TRUE) ==
+            CSTR_EQUAL)
+        return true;
+
+    // File IDs additionally cover 8.3 names, hard links and (for CreateFile's
+    // default follow behaviour) symbolic links.
+    DiskFileIdentity a{}, b{};
+    if (queryDiskFileIdentity(path, a) && queryDiskFileIdentity(trackedPath, b))
+        return a.volume == b.volume && a.indexHigh == b.indexHigh &&
+               a.indexLow == b.indexLow;
+    return false;
+}
+#else
+static bool sameTrackedFilePath(const char *path, const char *trackedPath)
+{
+    return std::strcmp(path, trackedPath) == 0;
+}
+#endif
+
+bool Document::verifyUnchangedDiskVersion(const char *path)
+{
+    if (!path || !path[0] || !m_filePath[0])
+        return true;  // New document or Save As: no prior version to protect.
+    if (!sameTrackedFilePath(path, m_filePath))
+        return true;  // Save As to a different file, not the tracked version.
+    // A tracked path with an unknown baseline cannot be proven unchanged.
+    // Fail closed instead of treating the zero sentinel as "no protection".
+    if (m_diskFingerprint == 0) return false;
+    unsigned long long current = 0;
+    // An unreadable tracked file must not be treated as unchanged either.
+    if (!streamFileFingerprint(path, current)) return false;
+    return current == m_diskFingerprint;
+}
 
 bool Document::saveFile(const char *path) {
     return saveWithEncoding(path, m_encoding);
@@ -470,8 +725,30 @@ bool Document::saveFile() {
 }
 
 bool Document::saveWithEncoding(const char *path, Encoding enc) {
-    const char *text = m_buffer->text();
-    int textLen = (int)strlen(text);
+    if (!path || !path[0] || std::strlen(path) >= FL_PATH_MAX) {
+        if (UiBridge *b = uiBridge())
+            b->message(I18n::get("error.title"), I18n::get("error.save_failed"),
+                       I18n::get("dlg.ok"));
+        return false;
+    }
+    if (!verifyUnchangedDiskVersion(path)) {
+        const std::string msg = documentMessage("error.save_failed",
+            {path, "the file was changed by another program; reload it before saving"});
+        if (UiBridge *b = uiBridge())
+            b->message(I18n::get("error.title"), msg.c_str(), I18n::get("dlg.ok"));
+        return false;
+    }
+    const int bufferLen = m_buffer->length();
+    char *bufferText = m_buffer->text_range(0, bufferLen);
+    const char *text = bufferText;
+    int textLen = bufferLen;
+    if (!bufferText || memchr(bufferText, 0, (size_t)bufferLen) != nullptr) {
+        if (UiBridge *b = uiBridge())
+            b->message(I18n::get("error.title"), I18n::get("error.encode_failed"),
+                       I18n::get("dlg.ok"));
+        free(bufferText);
+        return false;
+    }
 
     // Save-time formatting pipeline: copy the text, then apply (in order)
     // per-line trailing trim -> leading blank trim -> ending blank trim
@@ -497,18 +774,34 @@ bool Document::saveWithEncoding(const char *path, Encoding enc) {
     // Tab expansion (grows the buffer, so it needs its own allocation).
     char *expanded = nullptr;
     int expandedLen = 0;
-    if (m_expandTabs) {
-        expandTabsToSpaces(src, srcLen, m_tabWidth, &expanded, &expandedLen);
-        if (expanded) {
-            src = expanded;
-            srcLen = expandedLen;
-        }
+    if (m_expandTabs &&
+        !expandTabsToSpaces(src, srcLen, m_tabWidth, &expanded, &expandedLen)) {
+        if (UiBridge *b = uiBridge())
+            b->message(I18n::get("error.title"), I18n::get("error.encode_failed"),
+                       I18n::get("dlg.ok"));
+        free(bufferText);
+        delete[] trimBuf;
+        return false;
+    }
+    if (expanded) {
+        src = expanded;
+        srcLen = expandedLen;
     }
 
-    // Normalize line endings before encoding conversion
+    // Normalize line endings before encoding conversion. A failed growth
+    // calculation must abort the save rather than silently skip the requested
+    // conversion and write the original bytes under a different EOL setting.
     char *normalized = nullptr;
     int normalizedLen = 0;
-    normalizeLineEndings(src, srcLen, m_eol, &normalized, &normalizedLen);
+    if (!normalizeLineEndings(src, srcLen, m_eol, &normalized, &normalizedLen)) {
+        if (UiBridge *b = uiBridge())
+            b->message(I18n::get("error.title"), I18n::get("error.encode_failed"),
+                       I18n::get("dlg.ok"));
+        free(bufferText);
+        delete[] expanded;
+        delete[] trimBuf;
+        return false;
+    }
 
     const char *writeData = normalized ? normalized : src;
     int writeLen = normalized ? normalizedLen : srcLen;
@@ -519,16 +812,24 @@ bool Document::saveWithEncoding(const char *path, Encoding enc) {
     // instead of a truncated half-written one (the old direct "wb" write
     // destroyed the user's copy). Same directory => same volume => the
     // rename is atomic on every platform.
-    const std::string tmpPath = std::string(path) + ".pecia_tmp";
+    static unsigned long saveSequence = 0;
+    const unsigned long pid =
+#if defined(_WIN32)
+        (unsigned long)GetCurrentProcessId();
+#else
+        0;
+#endif
+    const std::string tmpPath = std::string(path) + ".pecia_tmp." +
+                                std::to_string(pid) + "." +
+                                std::to_string(++saveSequence);
 
     FILE *fp = fl_fopen(tmpPath.c_str(), "wb");
     if (!fp) {
-        char _msg[512];
-        snprintf(_msg, sizeof(_msg), I18n::get("error.save_failed"), path,
-                 I18n::strerrorLocalized(errno));
+        const std::string msg = documentMessage("error.save_failed",
+            {path, I18n::strerrorLocalized(errno)});
         if (UiBridge *b = uiBridge())
-            b->message(I18n::get("error.title"), _msg, I18n::get("dlg.ok"));
-        ::free((void*)text);
+            b->message(I18n::get("error.title"), msg.c_str(), I18n::get("dlg.ok"));
+        ::free((void*)bufferText);
         delete[] expanded;
         delete[] normalized;
         delete[] trimBuf;
@@ -537,9 +838,14 @@ bool Document::saveWithEncoding(const char *path, Encoding enc) {
 
     // Check every write: on disk-full / device errors fwrite silently
     // succeeds-or-short-writes; without checking we would mark the file
-    // clean and lose the user's data on the next close.
+    // clean and lose the user's data on the next close. Hash exactly the
+    // bytes successfully handed to the stream so a successful save can set
+    // its baseline without another privileged/risky read of the target.
+    DiskContentHasher writtenContent;
     auto writeAll = [&](const void *buf, size_t n) -> bool {
-        return fp != nullptr && fwrite(buf, 1, n, fp) == n;
+        if (fp == nullptr || fwrite(buf, 1, n, fp) != n) return false;
+        writtenContent.append(static_cast<const unsigned char *>(buf), n);
+        return true;
     };
 
     bool ok = true;
@@ -642,11 +948,10 @@ bool Document::saveWithEncoding(const char *path, Encoding enc) {
                 // look like a successful one: the document stays dirty and
                 // the user never learns why. Report it, exactly like the
                 // temp-file failure above.
-                char _msg[512];
-                snprintf(_msg, sizeof(_msg), I18n::get("error.save_failed"),
-                         path, win32ErrorText().c_str());
+                const std::string msg = documentMessage("error.save_failed",
+                    {path, win32ErrorText()});
                 if (UiBridge *b = uiBridge())
-                    b->message(I18n::get("error.title"), _msg, I18n::get("dlg.ok"));
+                    b->message(I18n::get("error.title"), msg.c_str(), I18n::get("dlg.ok"));
             }
         }
         ok = renamed;
@@ -660,13 +965,15 @@ bool Document::saveWithEncoding(const char *path, Encoding enc) {
         remove(tmpPath.c_str());
     }
 
-    ::free((void*)text);
+    ::free((void*)bufferText);
     delete[] expanded;
     delete[] normalized;
     delete[] trimBuf;
 
     if (ok) {
         fl_strlcpy(m_filePath, path, FL_PATH_MAX);
+        m_diskFingerprint = writtenContent.finish();
+        if (m_diskFingerprint == 0) m_diskFingerprint = 1;
         markClean();
     }
     return ok;

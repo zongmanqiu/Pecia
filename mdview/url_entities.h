@@ -1,0 +1,82 @@
+#pragma once
+
+#include <cctype>
+#include <string>
+
+namespace pecia_url {
+
+inline int hexDigit(char c)
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+// HTML entity decoding for URL attributes. It covers the ASCII characters
+// relevant to scheme/path handling and the HTML5 omitted-semicolon rules
+// already used by the browser sanitizer. Non-ASCII/out-of-range references
+// become an opaque non-NUL marker; this is not a general HTML5 entity table.
+inline std::string decodeEntities(const std::string& s)
+{
+    std::string out;
+    out.reserve(s.size());
+    auto named = [](const std::string& e) -> int {
+        if (e == "amp") return '&';
+        if (e == "lt") return '<';
+        if (e == "gt") return '>';
+        if (e == "quot") return '"';
+        if (e == "apos") return '\'';
+        if (e == "colon") return ':';
+        if (e == "sol") return '/';
+        if (e == "Tab") return '\t';
+        if (e == "NewLine") return '\n';
+        return -1;
+    };
+    for (size_t i = 0; i < s.size();) {
+        if (s[i] != '&' || i + 1 >= s.size()) { out += s[i++]; continue; }
+
+        if (s[i + 1] == '#') {
+            const bool isHex = i + 2 < s.size() && (s[i + 2] == 'x' || s[i + 2] == 'X');
+            const size_t st = i + (isHex ? 3 : 2);
+            size_t p = st;
+            unsigned long v = 0;
+            bool any = false, overflow = false;
+            while (p < s.size()) {
+                const int d = isHex ? hexDigit(s[p])
+                                    : (s[p] >= '0' && s[p] <= '9' ? s[p] - '0' : -1);
+                if (d < 0) break;
+                any = true;
+                if (!overflow) {
+                    if (v > 0x10FFFFUL) overflow = true;
+                    else {
+                        v = v * (isHex ? 16UL : 10UL) + (unsigned)d;
+                        if (v > 0x10FFFFUL) overflow = true;
+                    }
+                }
+                ++p;
+            }
+            const bool hasSemi = p < s.size() && s[p] == ';';
+            const unsigned char next = p < s.size() ? (unsigned char)s[p] : 0;
+            const bool allowedNoSemi = hasSemi ||
+                !(std::isalnum(next) || next == '=');
+            if (any && allowedNoSemi) {
+                int cp = 1;
+                if (!overflow && v <= 0x7f) cp = (v == 0 ? 1 : (int)v);
+                out += (char)cp;
+                i = p + (hasSemi ? 1 : 0);
+                continue;
+            }
+        }
+
+        size_t semi = s.find(';', i + 1);
+        if (semi != std::string::npos && semi - i <= 12) {
+            const int cp = named(s.substr(i + 1, semi - i - 1));
+            if (cp >= 0) { out += (char)cp; i = semi + 1; continue; }
+        }
+        out += s[i++];
+    }
+    return out;
+}
+
+} // namespace pecia_url

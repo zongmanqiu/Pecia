@@ -193,4 +193,5 @@ main/build/FLTK_PATCHES.md"）——现补上这条真实声明。
 `FL/Fl_Text_Display.H` 早已声明 `mVScrollAppliedLimit`，本次无需改动该头文件。
 
 **修改文件：** `src/Fl_Text_Display.cxx`
-**待验证：** 由主审统一构建，并回归 `test_vscroll_reach` / `test_vscroll_geom`（本次未跑构建）。
+**验证记录（2026-12-11 审计基线）：** 全量构建成功，`vscroll_reach` 与
+`vscroll_geom` 回归通过；后续以本轮全量 CTest 结果为最终证据。

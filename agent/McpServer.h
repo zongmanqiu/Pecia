@@ -20,8 +20,9 @@
 //     that applies the edit twice;
 //   * notifications (a request without an id) are consumed and NEVER
 //     answered - every method, initialize included. A tools/call sent as a
-//     notification is EXECUTED (the tool really runs) and still not
-//     answered; a peer sending a RESPONSE is not answered either.
+//     notification is NOT EXECUTED (P2-17: no response/error channel, and
+//     writes must not be fire-and-forget); a peer sending a RESPONSE is not
+//     answered either.
 //
 // Threading: runStdioLoop() executes on a detached reader thread created
 // by main(). It keeps reading while a dedicated dispatch worker marshals

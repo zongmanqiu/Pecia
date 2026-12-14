@@ -1,4 +1,6 @@
 #include "preprocess.h"
+#include "image_export.h"
+#include "url_entities.h"
 #include <md4c.h>
 #include <md4c-html.h>
 #include <chrono>
@@ -7,16 +9,20 @@
 #include <cerrno>
 #include <cstdint>
 #include <cctype>
+#include <filesystem>
+#include <fstream>
 #include <sstream>
 #include <string>
 #include <vector>
 #include <algorithm>
 #include <atomic>
+#include <set>
 #include <thread>
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include "core/PathUtils.h"
 #include "mmdr_ffi.h"
 #include "ratex_ffi.h"
 #define STB_IMAGE_WRITE_IMPLEMENTATION
@@ -57,6 +63,20 @@ void PpProf::mark(const char* tag) const
 
 /* UTF-8 -> UTF-16：本文件内所有落盘/拷贝都经它转宽，路径源字符串
    （exe 目录、文档目录）在 UI 层已按 UTF-8 生成，中文路径安全。 */
+// Export/preview policy diagnostics. preprocess.cpp is also linked by the
+// standalone export_e2e target without core/OpLog.cpp, so keep this sink
+// self-contained. It records only a fixed reason/code, never paths or bodies.
+static void imagePolicyLog(const char* reason)
+{
+    if (!reason) return;
+    static const bool enabled = [] {
+        const char* v = getenv("PECIA_IMAGE_POLICY_LOG");
+        return v && *v && *v != '0';
+    }();
+    if (!enabled) return;
+    std::fprintf(stderr, "[image-policy] %s\n", reason);
+}
+
 static std::wstring widen(const std::string& utf8)
 {
     if (utf8.empty()) return std::wstring();
@@ -275,46 +295,11 @@ static void stripEventHandlers(std::string& html)
     }
 }
 
-// URL 属性里的 HTML 实体解码（只需覆盖 scheme 判断用到的 ASCII 范围）。
-// 数值实体（&#106; / &#x6a;）与 amp/lt/gt/quot/apos/colon/sol 都还原成字节；
-// 非 ASCII 保持原样，scheme 判定只看 ASCII。
+// 与图片本地化共用同一套 URL 实体解码，避免 sanitizer 与下载器对同一属性
+// 得出不同的 scheme/文件名结论。
 static std::string decode_url_entities(const std::string& s)
 {
-    std::string out;
-    out.reserve(s.size());
-    for (size_t i = 0; i < s.size();) {
-        if (s[i] != '&' || i + 1 >= s.size()) { out += s[i++]; continue; }
-        size_t semi = s.find(';', i + 1);
-        if (semi == std::string::npos || semi - i > 12) { out += s[i++]; continue; }
-        std::string e = s.substr(i + 1, semi - i - 1);
-        int cp = -1;
-        if (!e.empty() && e[0] == '#') {
-            const bool isHex = e.size() > 2 && (e[1] == 'x' || e[1] == 'X');
-            const size_t st = isHex ? 2 : 1;
-            long v = 0;
-            bool good = st < e.size();
-            for (size_t k = st; k < e.size() && good; ++k) {
-                int d = isHex ? hex_digit(e[k])
-                              : (e[k] >= '0' && e[k] <= '9' ? e[k] - '0' : -1);
-                if (d < 0) good = false;
-                else v = v * (isHex ? 16 : 10) + d;
-            }
-            if (good && v <= 0x7f) cp = (int)v;
-        } else if (e == "amp") cp = '&';
-        else if (e == "lt") cp = '<';
-        else if (e == "gt") cp = '>';
-        else if (e == "quot") cp = '"';
-        else if (e == "apos") cp = '\'';
-        else if (e == "colon") cp = ':';
-        else if (e == "sol") cp = '/';
-        // HTML5 命名控制字符：浏览器解码后 scheme 判定会去掉 TAB/LF，
-        // java&Tab;script: 等价于 javascript:，必须在归一化阶段就还原。
-        else if (e == "Tab") cp = '\t';
-        else if (e == "NewLine") cp = '\n';
-        if (cp >= 0) { out += (char)cp; i = semi + 1; continue; }
-        out += s[i++];
-    }
-    return out;
+    return pecia_url::decodeEntities(s);
 }
 
 // 归一化只用于 scheme 判定：丢空白/控制字符、解 %XX。判定结果只决定要不要
@@ -352,18 +337,47 @@ static std::string url_scheme_of(const std::string& u)
     return s;
 }
 
-static bool safe_url_scheme(const std::string& u)
+static std::string lower_ascii(std::string s)
+{
+    for (char& c : s) c = (char)tolower((unsigned char)c);
+    return s;
+}
+
+enum class UrlContext { Navigation, Image, Form };
+
+static bool safe_url_scheme(const std::string& u, UrlContext context)
 {
     std::string s = url_scheme_of(u);
     if (s.empty()) return true;                   // 相对路径 / 锚点 / 无 scheme
-    if (s == "http" || s == "https" || s == "mailto" || s == "tel" ||
-        s == "about")                              // about:blank 是中和后的值
-        return true;
-    if (s == "data") {                            // 只放行图片，不放行 text/html
-        size_t colon = u.find(':');
-        return colon != std::string::npos && ieq(u, colon + 1, "image/");
+    if (s == "http" || s == "https") return true;
+    if (s == "about" && u.rfind("about:blank", 0) == 0) return true;
+    if (context != UrlContext::Image) {
+        // Navigation and form submission have no reason to accept data:.
+        // mailto/tel remain valid only for user-initiated links, not forms.
+        if (context == UrlContext::Navigation && (s == "mailto" || s == "tel"))
+            return true;
+        return false;
     }
-    return false;                                 // javascript: / vbscript: / file: / 未知协议
+    if (s == "data") {
+        const size_t colon = u.find(':');
+        if (colon == std::string::npos || !ieq(u, colon + 1, "image/"))
+            return false;
+        // Active SVG is not accepted as a data image. Raster MIME types only;
+        // URL-encoded SVG ("image/svg+xml") must not bypass this check.
+        std::string mime = lower_ascii(u.substr(colon + 1));
+        const size_t semi = mime.find(';');
+        if (semi != std::string::npos) mime.resize(semi);
+        static const char* const kRaster[] = {
+            "image/png", "image/jpeg", "image/gif", "image/webp",
+            "image/bmp", "image/x-icon", "image/vnd.microsoft.icon",
+            "image/avif"
+        };
+        for (const char* allowed : kRaster)
+            if (mime == allowed) return true;
+        return false;
+    }
+    // mailto/tel/file and unknown protocols never load as image resources.
+    return false;
 }
 
 static bool is_url_attr(const std::string& name)
@@ -372,6 +386,17 @@ static bool is_url_attr(const std::string& name)
            name == "formaction" || name == "poster" || name == "background" ||
            name == "cite" || name == "longdesc" || name == "data" ||
            name == "xlink:href";
+}
+
+static UrlContext url_context_for_attr(const std::string& tag, const std::string& name)
+{
+    if (name == "action" || name == "formaction") return UrlContext::Form;
+    if (name == "src" || name == "poster" || name == "background")
+        return UrlContext::Image;
+    // <a href>, <area href>, <link href> etc. are navigation. For <link> the
+    // rel=stylesheet path is removed separately; data: is still unnecessary.
+    (void)tag;
+    return UrlContext::Navigation;
 }
 
 // Neutralize script-bearing URLs in href/src/... (scheme whitelist after
@@ -385,6 +410,10 @@ static void neutralizeScriptUrls(std::string& html)
         size_t gt = tag_end(html, lt);
         if (gt == std::string::npos) break;
         size_t p = lt + 1;
+        const size_t tagNs = p;
+        while (p < gt && (isalnum((unsigned char)html[p]) || html[p] == '_' ||
+                          html[p] == '-' || html[p] == ':')) ++p;
+        const std::string tagName = lower_ascii(html.substr(tagNs, p - tagNs));
         bool changed = false;
         while (p < gt) {
             const size_t ns = html_attr_name_begin(html, p, gt);
@@ -414,7 +443,7 @@ static void neutralizeScriptUrls(std::string& html)
             }
             if (is_url_attr(name)) {
                 std::string norm = normalize_url_for_scheme(html.substr(vs, ve - vs));
-                if (!safe_url_scheme(norm)) {
+                if (!safe_url_scheme(norm, url_context_for_attr(tagName, name))) {
                     const size_t oldLen = ve - vs;
                     html.replace(vs, oldLen, "about:blank");
                     gt = gt - oldLen + 11;         // 替换后标签尾随长度缩短
@@ -428,24 +457,6 @@ static void neutralizeScriptUrls(std::string& html)
         if (changed) continue;      // 边界变了，从当前标签重新扫
         i = gt + 1;
     }
-}
-
-// Reject relative references with ".." path segments: they could escape
-// the document folder and copy arbitrary local files into the build dir.
-static bool isSafeRelative(const std::string &rel)
-{
-    size_t segStart = 0;
-    while (segStart <= rel.size()) {
-        size_t segEnd = rel.find_first_of("/\\", segStart);
-        std::string seg = rel.substr(segStart,
-                                     segEnd == std::string::npos
-                                         ? rel.size() - segStart
-                                         : segEnd - segStart);
-        if (seg == "..") return false;
-        if (segEnd == std::string::npos) break;
-        segStart = segEnd + 1;
-    }
-    return true;
 }
 
 /* URL 百分号解码（与 container.cpp 的 url_decode 同语义）：
@@ -494,10 +505,107 @@ static size_t find_html_tag(const std::string& html, const char* tag, size_t fro
     return std::string::npos;
 }
 
-static std::string lower_ascii(std::string s)
+struct HtmlImageSource {
+    size_t lt = 0;
+    size_t srcBegin = 0;
+    size_t srcEnd = 0;
+    std::string raw;
+};
+
+// Walk actual IMG attributes instead of searching for "<img" then the next
+// literal src=": alt="src=..." and other tags' text cannot be mistaken for it.
+static std::vector<HtmlImageSource> collect_img_sources(const std::string& html)
 {
-    for (char& c : s) c = (char)tolower((unsigned char)c);
-    return s;
+    std::vector<HtmlImageSource> out;
+    size_t from = 0;
+    while (true) {
+        const size_t lt = find_html_tag(html, "img", from);
+        if (lt == std::string::npos) break;
+        const size_t gt = tag_end(html, lt);
+        if (gt == std::string::npos) break;
+        size_t p = lt + 4;
+        while (p < gt) {
+            const size_t ns = html_attr_name_begin(html, p, gt);
+            if (ns == std::string::npos) { ++p; continue; }
+            size_t ne = ns;
+            while (ne < gt && (isalnum((unsigned char)html[ne]) || html[ne] == '_' ||
+                               html[ne] == '-' || html[ne] == ':')) ++ne;
+            if (ne == ns) { ++p; continue; }
+            const bool isSrc = lower_ascii(html.substr(ns, ne - ns)) == "src";
+            size_t eq = ne;
+            while (eq < gt && html_attr_sep((unsigned char)html[eq])) ++eq;
+            if (eq >= gt || html[eq] != '=') { p = ne; continue; }
+            size_t v = eq + 1;
+            while (v < gt && html_attr_sep((unsigned char)html[v])) ++v;
+            if (v >= gt) break;
+            const char quote = (html[v] == '"' || html[v] == '\'') ? html[v] : 0;
+            const size_t vs = quote ? v + 1 : v;
+            size_t ve = vs;
+            if (quote) {
+                while (ve < gt && html[ve] != quote) ++ve;
+                if (ve >= gt) break;
+                p = ve + 1;
+            } else {
+                while (ve < gt && !html_attr_sep((unsigned char)html[ve]) &&
+                       html[ve] != '>') ++ve;
+                p = ve;
+            }
+            if (isSrc && ve > vs)
+                out.push_back({lt, vs, ve, html.substr(vs, ve - vs)});
+        }
+        from = gt + 1;
+    }
+    return out;
+}
+
+static bool local_image_extension(const std::string& path)
+{
+    const size_t slash = path.find_last_of("/\\");
+    const size_t dot = path.find_last_of('.');
+    if (dot == std::string::npos || (slash != std::string::npos && dot < slash))
+        return false;
+    std::string ext = lower_ascii(path.substr(dot));
+    return ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".gif" ||
+           ext == ".webp" || ext == ".bmp" || ext == ".ico" || ext == ".avif" ||
+           ext == ".svg";
+}
+
+// Verify a few unambiguous signatures so a predictable .env renamed to .png
+// is not copied merely because its extension looks like an image. SVG is XML
+// text and gets a separate conservative marker check.
+static bool looks_like_image_file(const std::wstring& path, const std::string& ext)
+{
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ,
+                              nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    unsigned char buf[512]{};
+    DWORD got = 0;
+    const bool read = ReadFile(file, buf, sizeof(buf), &got, nullptr) != 0;
+    CloseHandle(file);
+    if (!read || got < 4) return false;
+    auto bytes = [&](std::initializer_list<unsigned char> sig, size_t off = 0) {
+        if (off + sig.size() > got) return false;
+        size_t i = 0;
+        for (unsigned char c : sig) if (buf[off + i++] != c) return false;
+        return true;
+    };
+    if (ext == ".png") return bytes({0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a});
+    if (ext == ".jpg" || ext == ".jpeg") return bytes({0xff, 0xd8, 0xff});
+    if (ext == ".gif") return bytes({'G', 'I', 'F', '8', '7', 'a'}) ||
+                              bytes({'G', 'I', 'F', '8', '9', 'a'});
+    if (ext == ".webp") return bytes({'R', 'I', 'F', 'F'}) &&
+                              got >= 12 && bytes({'W', 'E', 'B', 'P'}, 8);
+    if (ext == ".bmp") return bytes({'B', 'M'});
+    if (ext == ".ico") return bytes({0, 0, 1, 0});
+    if (ext == ".avif") return got >= 12 && bytes({'f', 't', 'y', 'p'}, 4);
+    if (ext == ".svg") {
+        std::string head((const char*)buf, got);
+        for (char& c : head) c = (char)tolower((unsigned char)c);
+        return head.find("<svg") != std::string::npos ||
+               (head.find("<?xml") != std::string::npos &&
+                head.find("<svg") != std::string::npos);
+    }
+    return false;
 }
 
 static std::string trim_ascii(std::string s)
@@ -577,8 +685,12 @@ static void remove_meta_refresh(std::string& html)
         const size_t gt = tag_end(html, lt);
         if (gt == std::string::npos) return;
         std::string equiv;
-        if (get_html_tag_attribute(html, lt, gt, "http-equiv", equiv) &&
-            lower_ascii(trim_ascii(equiv)) == "refresh") {
+        if (get_html_tag_attribute(html, lt, gt, "http-equiv", equiv)) {
+            equiv = decode_url_entities(equiv);
+            for (char& c : equiv)
+                if (html_attr_sep((unsigned char)c)) c = ' ';
+        }
+        if (lower_ascii(trim_ascii(equiv)) == "refresh") {
             html.erase(lt, gt - lt + 1);
             p = lt;
         } else {
@@ -1005,23 +1117,57 @@ static std::string replace_emoji(const std::string& text,
     }
     return result;
 }
+static std::atomic<unsigned long long> g_fileSeq{0};
+
 /* 把 RGBA 位图写入 PNG 文件（stb_image_write，stride 须为 w*4）。
-   stb 内部走 ANSI fopen，中文路径会失败：改用宽字符 FILE* 打开，
-   stbi_write_png_to_func 只负责 PNG 编码。 */
+   stbi_write_png_to_func 编码到宽字符 HANDLE；先写唯一 staging，再原子替换。 */
 static bool write_png_file(const char* path, const unsigned char* pixels, int w, int h, int stride)
 {
     std::wstring wpath = widen(path);
     if (wpath.empty()) return false;
-    FILE* fp = _wfopen(wpath.c_str(), L"wb");
-    if (!fp) return false;
-    struct Ctx { FILE* fp; bool ok; } ctx{fp, true};
+    // Unique staging name: identical formulas can be rendered by more than
+    // one preview/export concurrently. Never truncate the final PNG directly.
+    const std::wstring staging = wpath + L".tmp-" +
+        std::to_wstring(GetCurrentProcessId()) + L"-" +
+        std::to_wstring(g_fileSeq.fetch_add(1));
+    HANDLE file = CreateFileW(staging.c_str(), GENERIC_WRITE, 0, nullptr,
+                              CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    struct Ctx { HANDLE file; bool ok; } ctx{file, true};
     auto writer = [](void *context, void *data, int size) {
         Ctx *c = static_cast<Ctx*>(context);
-        if (c->ok && fwrite(data, 1, size, c->fp) != (size_t)size) c->ok = false;
+        if (!c->ok || size <= 0) return;
+        const DWORD want = (DWORD)size;
+        DWORD written = 0;
+        if (!WriteFile(c->file, data, want, &written, nullptr) || written != want)
+            c->ok = false;
     };
     bool ok = stbi_write_png_to_func(writer, &ctx, w, h, 4, pixels, stride) != 0 && ctx.ok;
-    fclose(fp);
+    if (ok && !FlushFileBuffers(file)) ok = false;
+    if (!CloseHandle(file)) ok = false;
+    if (ok && !MoveFileExW(staging.c_str(), wpath.c_str(),
+                           MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+        ok = false;
+    if (!ok) DeleteFileW(staging.c_str());
     return ok;
+}
+
+static bool publish_empty_file_atomic(const std::string& path)
+{
+    const std::wstring target = widen(path);
+    if (target.empty()) return false;
+    const std::wstring staging = target + L".tmp-" +
+        std::to_wstring(GetCurrentProcessId()) + L"-" +
+        std::to_wstring(g_fileSeq.fetch_add(1));
+    HANDLE file = CreateFileW(staging.c_str(), GENERIC_WRITE, 0, nullptr,
+                              CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    const bool flushed = FlushFileBuffers(file) != 0;
+    const bool closed = CloseHandle(file) != 0;
+    bool moved = flushed && closed && MoveFileExW(staging.c_str(), target.c_str(),
+                           MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+    if (!moved) DeleteFileW(staging.c_str());
+    return moved;
 }
 
 /* FNV-1a 64：公式/mermaid 内容哈希 → PNG 缓存文件名 */
@@ -1069,6 +1215,7 @@ static bool render_formulas(const std::vector<FormulaItem>& formulas,
     // 哈希含模式前缀（d:/i:）：同一公式块级/行内渲染参数不同，缓存须区分。
     struct Task { std::string key; bool display; uint64_t hash; };
     std::vector<Task> tasks;
+    std::set<uint64_t> scheduled;
     hashes.resize(formulas.size());
     for (size_t i = 0; i < formulas.size(); i++) {
         std::string single_line = formulas[i].text;
@@ -1086,6 +1233,7 @@ static bool render_formulas(const std::vector<FormulaItem>& formulas,
         if (GetFileAttributesW(widen(out_path).c_str()) != INVALID_FILE_ATTRIBUTES) continue;
         snprintf(fail_path, sizeof(fail_path), "%s\\%016llx.fail", out_dir.c_str(), (unsigned long long)h);
         if (GetFileAttributesW(widen(fail_path).c_str()) != INVALID_FILE_ATTRIBUTES) continue;
+        if (!scheduled.insert(h).second) continue;   // same content: one owner
         tasks.push_back({std::move(single_line), formulas[i].display, h});
     }
     if (tasks.empty()) return true;
@@ -1118,14 +1266,11 @@ static bool render_formulas(const std::vector<FormulaItem>& formulas,
         if (!ok) {
             char fail_path[MAX_PATH];
             snprintf(fail_path, sizeof(fail_path), "%s\\%016llx.fail", out_dir.c_str(), (unsigned long long)tk.hash);
-            FILE* f = _wfopen(widen(fail_path).c_str(), L"wb");
-            if (f) fclose(f);
+            publish_empty_file_atomic(fail_path);
         }
     });
     return true;
 }
-
-static std::atomic<unsigned long long> g_fileSeq{0};
 
 static std::wstring stagingPath(const std::wstring& target)
 {
@@ -1506,6 +1651,7 @@ std::string md_to_html(const std::string& markdown, const std::string& build_dir
         create_dirs_recursive(mermaid_dir);
         struct MTask { std::string key; uint64_t hash; };
         std::vector<MTask> mtasks;
+        std::set<uint64_t> scheduledMermaid;
         mermaid_hashes.resize(mermaid_blocks.size());
         for (size_t i = 0; i < mermaid_blocks.size(); i++) {
             uint64_t h = fnv64(mermaid_blocks[i]);
@@ -1515,6 +1661,7 @@ std::string md_to_html(const std::string& markdown, const std::string& build_dir
             if (GetFileAttributesW(widen(out_path).c_str()) != INVALID_FILE_ATTRIBUTES) continue;
             snprintf(fail_path, sizeof(fail_path), "%s\\%016llx.fail", mermaid_dir.c_str(), (unsigned long long)h);
             if (GetFileAttributesW(widen(fail_path).c_str()) != INVALID_FILE_ATTRIBUTES) continue;
+            if (!scheduledMermaid.insert(h).second) continue;
             mtasks.push_back({mermaid_blocks[i], h});
         }
         run_parallel(mtasks.size(), [&](size_t idx) {
@@ -1533,8 +1680,7 @@ std::string md_to_html(const std::string& markdown, const std::string& build_dir
             if (!ok) {
                 char fail_path[MAX_PATH];
                 snprintf(fail_path, sizeof(fail_path), "%s\\%016llx.fail", mermaid_dir.c_str(), (unsigned long long)tk.hash);
-                FILE* f = _wfopen(widen(fail_path).c_str(), L"wb");
-                if (f) fclose(f);
+                publish_empty_file_atomic(fail_path);
             }
         });
     }
@@ -1789,32 +1935,88 @@ std::string md_to_html(const std::string& markdown, const std::string& build_dir
             docBase += '\\';                    // 形态 B：原样保留目录名
         }
 
-        std::string hay = html_str;
-        size_t imgPos = 0;
-        while ((imgPos = hay.find("<img", imgPos)) != std::string::npos) {
-            size_t srcPos = hay.find("src=\"", imgPos);
-            if (srcPos == std::string::npos) break;
-            size_t srcEnd = hay.find('"', srcPos + 5);
-            if (srcEnd == std::string::npos) break;
-            std::string src = hay.substr(srcPos + 5, srcEnd - srcPos - 5);
-            imgPos = srcEnd + 1;
-            // 跳过 URL / data: 引用（远程不落盘拷贝）
-            if (src.find("://") != std::string::npos ||
-                src.find("data:") != std::string::npos) {
+        namespace fs = std::filesystem;
+        std::error_code baseEc;
+        const fs::path docRoot = fs::weakly_canonical(pathutil::fromUtf8(docBase), baseEc);
+        if (baseEc) {
+            if (overwrite_local_images && asset_error) *asset_error = true;
+            imagePolicyLog("denied: invalid document directory");
+        }
+        auto withinDirectory = [](const fs::path& candidate, const fs::path& root) {
+            auto ci = candidate.begin(), ri = root.begin();
+            for (; ri != root.end(); ++ri, ++ci) {
+                if (ci == candidate.end()) return false;
+                std::string a = ci->u8string(), b = ri->u8string();
+                for (char& c : a) c = (char)tolower((unsigned char)c);
+                for (char& c : b) c = (char)tolower((unsigned char)c);
+                if (a != b) return false;
+            }
+            return true;
+        };
+
+        std::set<std::string> copied;
+        for (const HtmlImageSource& image : collect_img_sources(html_str)) {
+            std::string src = image.raw;
+            const std::string srcLower = lower_ascii(src);
+            if (srcLower.find("://") != std::string::npos ||
+                srcLower.compare(0, 5, "data:") == 0) continue;
+            src = url_decode(src);
+            if (src.empty()) continue;
+            std::error_code ec;
+            fs::path source;
+            bool generated = false;
+            if (src.size() >= 2 && src[1] == ':' &&
+                (src[0] == '\\' || src[0] == '/') == false) {
+                // Absolute generated formula/mermaid paths were injected by
+                // this same function. Do not copy them again; just ensure
+                // they stay inside their dedicated build subdirectory.
+                for (const char* leaf : {"formulas", "mermaid"}) {
+                    const fs::path generatedRoot = fs::weakly_canonical(
+                        pathutil::fromUtf8(build_dir + "\\" + leaf), ec);
+                    const fs::path candidate = fs::weakly_canonical(
+                        pathutil::fromUtf8(src), ec);
+                    if (!ec && withinDirectory(candidate, generatedRoot)) {
+                        generated = true;
+                        break;
+                    }
+                }
+                if (generated) continue;
+            }
+            if (src.compare(0, 2, "\\\\") == 0 || src.compare(0, 2, "//") == 0 ||
+                src[0] == '/' || src[0] == '\\' ||
+                (src.size() >= 2 && src[1] == ':')) {
+                imagePolicyLog("denied: absolute/UNC path");
+                if (overwrite_local_images && asset_error) *asset_error = true;
                 continue;
             }
-            // md4c-html 对 src 里的中文/空格等输出 %XX（NEED_URL_ESC），
-            // 磁盘文件名是解码后的原文：先解码再判绝对路径/拷贝。
-            src = url_decode(src);
-            // 跳过绝对路径引用（/ 或盘符）
-            if (!src.empty() && (src[0] == '/' || src[0] == '\\')) continue;
-            if (src.size() > 2 && src[1] == ':') continue;
-            std::string rel = src;
-            if (!isSafeRelative(rel)) continue;   // ".." escape: skip
-            for (auto& c : rel) if (c == '/') c = '\\';
-            std::string srcPath = docBase + rel;
-            DWORD attr = GetFileAttributesW(widen(srcPath).c_str());
-            if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY)) {
+            if (!local_image_extension(src)) {
+                imagePolicyLog("denied: non-image extension");
+                continue;
+            }
+
+            source = fs::weakly_canonical(pathutil::fromUtf8(docBase + src), ec);
+            if (!ec) source = source.lexically_normal();
+            if (ec || baseEc || !withinDirectory(source, docRoot)) {
+                imagePolicyLog("denied: outside document directory");
+                if (overwrite_local_images && asset_error) *asset_error = true;
+                continue;
+            }
+            bool hidden = false;
+            auto rootIt = docRoot.begin();
+            auto sourceIt = source.begin();
+            for (; rootIt != docRoot.end(); ++rootIt, ++sourceIt) {}
+            for (; sourceIt != source.end(); ++sourceIt) {
+                const std::string part = sourceIt->filename().string();
+                if (!part.empty() && part[0] == '.') hidden = true;
+            }
+            const DWORD sourceAttrs = GetFileAttributesW(source.wstring().c_str());
+            if (sourceAttrs != INVALID_FILE_ATTRIBUTES &&
+                (sourceAttrs & FILE_ATTRIBUTE_HIDDEN)) hidden = true;
+            if (hidden) {
+                imagePolicyLog("denied: hidden path component");
+                continue;
+            }
+            if (!fs::is_regular_file(source, ec)) {
                 // 导出契约（既有测试钉死）：素材缺失要报 asset_error，宁可
                 // 不出残缺页面，也不能静默产出一个断图页面覆盖旧产物。
                 if (overwrite_local_images) {
@@ -1823,35 +2025,56 @@ std::string md_to_html(const std::string& markdown, const std::string& build_dir
                 }
                 continue;
             }
-            // 目标目录（可能含子目录，如 images/）
-            std::string dstPath = build_dir + "\\" + rel;
-            auto slash = dstPath.find_last_of("\\");
-            if (slash != std::string::npos) {
-            std::string sub = dstPath.substr(0, slash);
-            create_dirs_recursive(sub);
-            }
-            if (overwrite_local_images) {
-                if (!copyFileAtomic(srcPath, dstPath) && asset_error)
-                    *asset_error = true;
+            std::string ext = lower_ascii(source.extension().string());
+            if (!looks_like_image_file(source.wstring(), ext)) {
+                imagePolicyLog("denied: content does not match image type");
+                if (overwrite_local_images && asset_error) *asset_error = true;
                 continue;
             }
-            // 目标已存在且大小相同 → 跳过复制（刷新不再重复拷贝未变化的图片）
-            DWORD da = GetFileAttributesW(widen(dstPath).c_str());
-            if (da != INVALID_FILE_ATTRIBUTES && !(da & FILE_ATTRIBUTE_DIRECTORY)) {
-                HANDLE hs = CreateFileW(widen(srcPath).c_str(), GENERIC_READ, FILE_SHARE_READ,
-                                        NULL, OPEN_EXISTING, 0, NULL);
-                HANDLE hd = CreateFileW(widen(dstPath).c_str(), GENERIC_READ, FILE_SHARE_READ,
-                                        NULL, OPEN_EXISTING, 0, NULL);
-                if (hs != INVALID_HANDLE_VALUE && hd != INVALID_HANDLE_VALUE) {
-                    LARGE_INTEGER szs, szd;
-                    GetFileSizeEx(hs, &szs);
-                    GetFileSizeEx(hd, &szd);
-                    CloseHandle(hs);
-                    CloseHandle(hd);
-                    if (szs.QuadPart == szd.QuadPart) continue;
-                }
+
+            std::string rel = src;
+            for (char& c : rel) if (c == '/') c = '\\';
+            // Validate the DESTINATION, not just the source: src may contain
+            // img/../../outside.png while still resolving inside docRoot in
+            // one direction and escaping build_dir in the other. Lexical
+            // normalization retains legal in-root forms such as img/../logo.png.
+            fs::path buildRoot = fs::weakly_canonical(
+                pathutil::fromUtf8(build_dir), ec);
+            if (ec || baseEc) {
+                if (overwrite_local_images && asset_error) *asset_error = true;
+                continue;
             }
-            CopyFileW(widen(srcPath).c_str(), widen(dstPath).c_str(), FALSE);
+            const fs::path dstPathFs = (buildRoot / pathutil::fromUtf8(rel)).lexically_normal();
+            if (!withinDirectory(dstPathFs, buildRoot)) {
+                imagePolicyLog("denied: destination outside build directory");
+                if (overwrite_local_images && asset_error) *asset_error = true;
+                continue;
+            }
+            const std::string dstPath = dstPathFs.u8string();
+            auto slash = dstPath.find_last_of("\\");
+            if (slash != std::string::npos)
+                create_dirs_recursive(dstPath.substr(0, slash));
+
+            if (copied.insert(rel).second) {
+                bool copyOk = true;
+                if (overwrite_local_images) {
+                    copyOk = copyFileAtomic(source.u8string(), dstPath);
+                } else {
+                    // Preview refresh: same bytes/size reuse; otherwise use the
+                    // same atomic replacement as export to avoid partial files.
+                    bool sameSize = false;
+                    std::error_code srcSizeEc, dstSizeEc;
+                    const auto ss = fs::file_size(source, srcSizeEc);
+                    const auto ds = fs::file_size(pathutil::fromUtf8(dstPath), dstSizeEc);
+                    if (!srcSizeEc && !dstSizeEc && ss == ds) sameSize = true;
+                    if (!sameSize) copyOk = copyFileAtomic(source.u8string(), dstPath);
+                }
+                if (!copyOk) {
+                    if (asset_error) *asset_error = true;
+                    continue;
+                }
+                imagePolicyLog("copied local image");
+            }
         }
     }
 

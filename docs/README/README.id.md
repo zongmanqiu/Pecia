@@ -5,8 +5,8 @@
 
 ---
 
-**⬇️ Unduh 1.3.0: [Gitee](https://gitee.com/qiuzongman/pecia/releases/download/1.3.0/Pecia_x64_1.3.0.zip)**
- ｜ **[GitHub](https://github.com/zongmanqiu/Pecia/releases/download/1.3.0/Pecia_x64_1.3.0.zip)**
+**⬇️ Unduh 1.3.1: [Gitee](https://gitee.com/qiuzongman/pecia/releases/download/1.3.1/Pecia_x64_1.3.1.zip)**
+ ｜ **[GitHub](https://github.com/zongmanqiu/Pecia/releases/download/1.3.1/Pecia_x64_1.3.1.zip)**
 
 > Repo: [Gitee](https://gitee.com/qiuzongman/pecia) | [GitHub](https://github.com/zongmanqiu/Pecia)
 
@@ -44,10 +44,10 @@
 ### Build (Disarankan: klik dua kali sekali)
 
 ```bat
-FTER mengunduh source code, cukup klik dua kali script ini.
+REM Setelah mengunduh source code, cukup klik dua kali script ini.
 REM Ini menjalankan secara berurutan: 1 pengecekan toolchain → 2 mengunduh 6 pustaka pihak ketiga → 3 menerapkan patch →
-REM 4 cargo fetch + mengkompilasi dua Rust FFI → 5 mengkompilasi FLTK + CMake Pecia tiga paket →
-REM default: 33 pemeriksaan tanpa jendela; PECIA_GUI_TESTS=1 menjalankan 37 pemeriksaan (GUI + MCP nyata).
+REM 4 cargo fetch + mengkompilasi dua Rust FFI → 5 mengkompilasi FLTK + CMake mengkompilasi Pecia →
+REM default: pemeriksaan tanpa jendela; PECIA_GUI_TESTS=1 menjalankan rangkaian lengkap (GUI + MCP nyata).
 REM Waktu pertama bergantung pada kecepatan internet dan komputer; setelah itu menggunakan cache, kompilasi increment + test sekitar 1-2 menit.
 build\full.bat
 ```
@@ -61,13 +61,14 @@ main/
 ├── CMakeLists.txt      Aturan build (entry point CMake)
 ├── main.cpp            Entry point program
 ├── README.md           Dokumen ini (pengenalan proyek/unduh/antarmuka/entri build)
-├── docs/               Versi README dalam bahasa lain (README.<lang>.md) + tangkapan layar antarmuka + intro.pptx
+├── docs/               Versi README dalam bahasa lain (README.<lang>.md) + tangkapan layar antarmuka
 ├── 目录结构说明.md      Spesifikasi direktori dan modul (wajib baca untuk penerus)
 ├── 开发指南.md         Alur pengembangan/rilis, ikhtisar arsitektur dan daftar periksa pra-commit
 ├── AGENTS.md           Konvensi rekayasa (kontributor/aturan AI)
 ├── HISTORY.md          Riwayat versi (saat rilis, tambahkan bagian versi baru di atas; biarkan konten lama tidak berubah)
 ├── LICENSE             Teks resmi AGPL-3.0 apa adanya (UTF-8, tanpa BOM; ketentuan tidak boleh diubah)
 ├── THIRD-PARTY-NOTICES.md  Pemberitahuan pustaka pihak ketiga (nama/versi/lisensi/jumlah patch)
+├── licenses/           Teks lisensi pihak ketiga (termasuk crate Rust)
 ├── .gitignore          Aturan abaikan kontrol versi
 ├── .gitattributes      Aturan akhir baris dan atribut teks
 ├── core/               Logika inti murni (tanpa UI)
@@ -94,12 +95,12 @@ main/
 | C++ | C++17 | — |
 | FLTK | 1.4.5 | https://github.com/fltk/fltk |
 | Lua | 5.5.1 | https://github.com/lua/lua |
-| PCRE2 | 10.47 | https://github.com/PCRE2Project/pcre2 |
-| md4c | 2026-09-11 (10fa4f44) | https://github.com/mity/md4c |
+| PCRE2 | 10.49 | https://github.com/PCRE2Project/pcre2 |
+| md4c | 2026-10-19 (f9e5eb23) | https://github.com/mity/md4c |
 | litehtml | 0.10 | https://github.com/litehtml/litehtml |
-| stb | 2026-08-02 (2c980bb5) | https://github.com/nothings/stb |
+| stb | 2026-12-11 (21866938) | https://github.com/nothings/stb |
 | mmdr (mermaid-rs-renderer) | 0.3.1 | crates.io (cargo) |
-| RaTeX (render rumus, bawaan) | 0.1.14 | crates.io (cargo) |
+| RaTeX (render rumus, bawaan) | 0.1.16 | crates.io (cargo) |
 | Rust | ≥ 1.85 | https://rustup.rs |
 | Build | CMake + NMake Makefiles + MSVC | — |
 

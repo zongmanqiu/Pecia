@@ -88,15 +88,17 @@ bool isContextEditKey(const char *key)
                    strcmp(key, "menu.edit.sendai") == 0);
 }
 
-// 只读：只保留"不改原文"的动作（复制 / 全选 + 查找三项）。替换一律置灰；
-// 跳转行（Ctrl+G）不在白名单里，因此同样保持灰色（2026-11-01 用户定）。
+// 只读：只保留"不改原文"的动作（复制 / 全选 + 查找三项）。替换一律置灰。
+// 跳转行是否可用取决于只读类型：普通只读大文件允许导航，仅预览禁用；
+// syncEditMenuReadOnly() 在调用后按 canGoToLine() 单独修正这一项。
 bool isReadOnlyAllowedKey(const char *key)
 {
     return key && (strcmp(key, "menu.edit.copy") == 0 ||
                    strcmp(key, "menu.edit.selectall") == 0 ||
                    strcmp(key, "menu.edit.find") == 0 ||
                    strcmp(key, "menu.edit.findnext") == 0 ||
-                   strcmp(key, "menu.edit.findprev") == 0);
+                   strcmp(key, "menu.edit.findprev") == 0 ||
+                   strcmp(key, "menu.edit.goto") == 0);
 }
 
 }  // namespace
@@ -193,6 +195,10 @@ void MainWindow::syncEditMenuReadOnly()
         const char *key = menuKeyForItem(it);
         if (readOnly && !isReadOnlyAllowedKey(key)) it->deactivate();
         else it->activate();
+        if (key && strcmp(key, "menu.edit.goto") == 0) {
+            if (canGoToLine()) it->activate();
+            else it->deactivate();
+        }
     }
 
     // (m037) Tools > Lua Script... is gone with the console window, so only the
@@ -730,6 +736,51 @@ void Editor::rebuildStyleRange(int start, int end)
     m_styleBuf->replace(start, end, out.c_str(), static_cast<int>(out.size()));
 }
 
+void Editor::ensureStyleBufferLength(int pos, int nInserted, int nDeleted)
+{
+    if (!buffer() || !m_styleBuf) return;
+    const int newLen = buffer()->length();
+    if (newLen > kStyleBufLimitBytes) {
+        highlight_data(nullptr, nullptr, 0, 'A', 0, 0);
+        delete m_styleBuf;
+        m_styleBuf = nullptr;
+        m_highlightDataSet = false;
+        m_lastLineStart = m_lastLineEnd = -1;
+        return;
+    }
+    const int oldLen = m_styleBuf->length();
+    if (oldLen == newLen) return;
+
+    // Normal edit notifications carry valid coordinates. Preserve existing
+    // styles outside the edited span instead of wiping the whole file.
+    if (pos >= 0 && nInserted >= 0 && nDeleted >= 0 &&
+        oldLen == newLen - nInserted + nDeleted &&
+        pos <= oldLen && nDeleted <= oldLen - pos) {
+        std::string inserted(static_cast<size_t>(nInserted), 'A');
+        m_styleWork.filledBytes += static_cast<unsigned long long>(nInserted);
+        m_styleBuf->replace(pos, pos + nDeleted,
+                            nInserted > 0 ? inserted.c_str() : "", nInserted);
+    } else {
+        // Undo/redo and direct buffer replacement can report coordinates
+        // that do not describe a simple splice. Reset to the exact length.
+        std::string fill(static_cast<size_t>(newLen), 'A');
+        m_styleWork.filledBytes += static_cast<unsigned long long>(newLen);
+        if (newLen > 0) m_styleBuf->text(fill.c_str());
+        else m_styleBuf->text("");
+        m_lastLineStart = m_lastLineEnd = -1;
+    }
+
+    if (m_styleBuf->length() != newLen) {
+        // Defensive fallback for FLTK replace() edge cases (NUL-containing
+        // style data is not involved: style bytes are ASCII, but explicit
+        // verification keeps the invariant unconditional).
+        std::string fill(static_cast<size_t>(newLen), 'A');
+        if (newLen > 0) m_styleBuf->text(fill.c_str());
+        else m_styleBuf->text("");
+        m_lastLineStart = m_lastLineEnd = -1;
+    }
+}
+
 bool Editor::applyIncrementalStyleEdit(int pos, int nInserted, int nDeleted)
 {
     if (!buffer() || !m_styleBuf || !m_highlightDataSet || pos < 0 ||
@@ -784,6 +835,10 @@ bool Editor::applyIncrementalStyleEdit(int pos, int nInserted, int nDeleted)
 
 void Editor::updateUrlHighlight() {
     if (!buffer()) return;
+    // Any edit fallback can land here. Align an existing style buffer before
+    // every early return (URLs disabled / file over the scan limit / empty),
+    // otherwise the text and style lengths silently diverge.
+    ensureStyleBufferLength();
     // Respect user preference. When detection is turned OFF, scrub any
     // leftover 'C' styles so no stale underlines remain.
     if (m_settings && !m_settings->getDetectUrls()) {
@@ -1094,21 +1149,21 @@ void Editor::setLineHighlight(bool on) {
     if (on) {
         applyLineHighlight();
     } else {
-        // Keep the style mechanism alive (6-style table + highlight_data)
-        // so URL underlines still show; only the current-line 'B' style
-        // disappears. Without this, turning the line highlight off would
-        // also kill URL underlines until the next full rebuild.
+        // Keep the style mechanism alive (9-style table + highlight_data)
+        // so URL/match styles still show; only the current-line 'B' style
+        // disappears. Reset through the same length guard as every edit.
         if (m_styleBuf && buffer()) {
-            int len = buffer()->length();
-            if (len > 0) {
-                std::string fill(len, 'A');
-                m_styleBuf->text(fill.c_str());
+            ensureStyleBufferLength();
+            if (m_styleBuf) {
+                const int len = buffer()->length();
+                std::string fill(static_cast<size_t>(len), 'A');
+                if (len > 0) m_styleBuf->text(fill.c_str());
+                reapplyHighlightData();
+                m_lastLineStart = -1;
+                m_lastLineEnd = -1;
+                updateUrlHighlight();
             }
-            reapplyHighlightData();
-            m_lastLineStart = -1;
-            m_lastLineEnd = -1;
-            updateUrlHighlight();
-        } else {
+        } else if (!m_styleBuf) {
             highlight_data(nullptr, nullptr, 0, 'A', 0, 0);
             m_highlightDataSet = false;
         }
@@ -1119,6 +1174,7 @@ void Editor::setLineHighlight(bool on) {
 
 void Editor::refreshUrlHighlight(int pos, int nInserted, int nDeleted) {
     if (pos >= 0 && applyIncrementalStyleEdit(pos, nInserted, nDeleted)) return;
+    ensureStyleBufferLength(pos, nInserted, nDeleted);
     updateUrlHighlight();
 }
 
@@ -1194,8 +1250,10 @@ bool Editor::updateLineHighlight() {
 }
 
 void Editor::syncLineHighlightBuffer(int pos, int nInserted, int nDeleted) {
-    if (!m_lineHighlightOn || !buffer()) return;
+    if (!buffer()) return;
     if (pos >= 0 && applyIncrementalStyleEdit(pos, nInserted, nDeleted)) return;
+    ensureStyleBufferLength(pos, nInserted, nDeleted);
+    if (!m_lineHighlightOn) return;
     m_lastLineStart = -1;
     m_lastLineEnd = -1;
     applyLineHighlight();
@@ -1513,15 +1571,13 @@ int Editor::handle(int event) {
         if (win && !win->nativeEditorShortcutAllowed(key, state))
             return win->hasShortcutBinding(key, state) ? 0 : 1;
 
-        // 不可编辑（只读文件 / 仅预览编辑锁）：拦下一切会改文本的按键。
-        // 导航/复制/全选/查找照常放行 —— 仅预览下查找是刚需（2026-11-01 用户定）。
-        // 仅预览还必须拦回车：编辑区不可见，插进去的换行没人看得见；只读文件
-        // 保持历来的行为（回车放行）。
+        // 不可编辑（只读文件 / 仅预览编辑锁）：拦下一切会改文本的按键，
+        // 包括 Enter/小键盘 Enter。导航/复制/全选/查找照常放行 —— 仅预览下
+        // 查找是刚需（2026-11-01 用户定；只读语义对两种不可编辑状态一致）。
         if (m_doc && !m_doc->isEditable()) {
             bool allow = false;
             if (key == FL_Left || key == FL_Right || key == FL_Up || key == FL_Down ||
                 key == FL_Home || key == FL_End || key == FL_Page_Up || key == FL_Page_Down) allow = true;
-            else if ((key == FL_Enter || key == FL_KP_Enter) && !m_doc->isEditLocked()) allow = true;
             else if (key == 'c' && (state & FL_CTRL)) allow = true;
             else if (key == 'a' && (state & FL_CTRL)) allow = true;
             // Viewing shortcuts: open the find/replace/go-to bars (all
@@ -1599,8 +1655,11 @@ int Editor::handle(int event) {
             return 1;
         }
 
-        // Enter ??auto-indent
-        if ((key == FL_Enter || key == FL_KP_Enter) && state == 0) {
+        // Enter: auto-indent. Keep a second capability check here for any
+        // future early-dispatch change: this branch performs direct buffer
+        // mutations and must never run for read-only/edit-locked documents.
+        if ((key == FL_Enter || key == FL_KP_Enter) && state == 0 &&
+            (!m_doc || m_doc->isEditable())) {
             bool autoIndent = m_settings ? m_settings->getAutoIndent() : true;
             if (autoIndent) {
                 Fl_Text_Buffer *buf = buffer();
@@ -1668,8 +1727,9 @@ int Editor::handle(int event) {
 // 用户第二天只会发现盘满了。超限时只插一条指向原位置的链接。
 static const unsigned long long kMaxCopyBytes = 20ull << 20;   // 20 MB
 
-// 目录里已有同名文件时的去重：同大小视为同一份素材（同一张图粘两次），
-// 直接复用；否则依次试 name-1 / name-2 …。返回空串 = 100 个都撞上了。
+// 目录里已有同名文件时的去重：只有逐字节内容一致才视为同一份素材（同一张
+// 图粘两次）并复用；同大小不同内容必须尝试 name-1 / name-2 …。返回空串 =
+// 100 个候选都撞上了。
 static std::string uniqueCopyName(const std::string &dir, const std::string &base,
                                   const std::string &ext, const std::wstring &src) {
     const std::wstring wdir = image_attach::widen(dir);
@@ -1678,22 +1738,7 @@ static std::string uniqueCopyName(const std::string &dir, const std::string &bas
             seq == 0 ? base + ext : base + "-" + std::to_string(seq) + ext;
         const std::wstring wp = wdir + L"\\" + image_attach::widen(cand);
         if (GetFileAttributesW(wp.c_str()) == INVALID_FILE_ATTRIBUTES) return cand;
-
-        HANDLE a = CreateFileW(wp.c_str(), GENERIC_READ,
-                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                               nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-        HANDLE b = CreateFileW(src.c_str(), GENERIC_READ,
-                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                               nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-        bool sameSize = false;
-        if (a != INVALID_HANDLE_VALUE && b != INVALID_HANDLE_VALUE) {
-            LARGE_INTEGER sa{}, sb{};
-            if (GetFileSizeEx(a, &sa) && GetFileSizeEx(b, &sb))
-                sameSize = sa.QuadPart == sb.QuadPart;
-        }
-        if (a != INVALID_HANDLE_VALUE) CloseHandle(a);
-        if (b != INVALID_HANDLE_VALUE) CloseHandle(b);
-        if (sameSize) return cand;
+        if (image_attach::filesHaveIdenticalContent(wp, src)) return cand;
     }
     return std::string();
 }

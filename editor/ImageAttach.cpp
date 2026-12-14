@@ -310,4 +310,37 @@ std::string narrow(const std::wstring &wide) {
     return out;
 }
 
+bool filesHaveIdenticalContent(const std::wstring &a, const std::wstring &b) {
+    HANDLE ha = CreateFileW(a.c_str(), GENERIC_READ,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (ha == INVALID_HANDLE_VALUE) return false;
+    HANDLE hb = CreateFileW(b.c_str(), GENERIC_READ,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hb == INVALID_HANDLE_VALUE) { CloseHandle(ha); return false; }
+
+    bool same = true;
+    LARGE_INTEGER sa{}, sb{};
+    if (!GetFileSizeEx(ha, &sa) || !GetFileSizeEx(hb, &sb) ||
+        sa.QuadPart != sb.QuadPart) {
+        same = false;
+    } else {
+        constexpr DWORD kChunk = 64 * 1024;
+        unsigned char bufA[kChunk];
+        unsigned char bufB[kChunk];
+        for (;;) {
+            DWORD na = 0, nb = 0;
+            const bool okA = ReadFile(ha, bufA, kChunk, &na, nullptr) != 0;
+            const bool okB = ReadFile(hb, bufB, kChunk, &nb, nullptr) != 0;
+            if (!okA || !okB || na != nb) { same = false; break; }
+            if (na == 0) break;   // both reached EOF with identical lengths
+            if (std::memcmp(bufA, bufB, na) != 0) { same = false; break; }
+        }
+    }
+    CloseHandle(ha);
+    CloseHandle(hb);
+    return same;
+}
+
 } // namespace image_attach

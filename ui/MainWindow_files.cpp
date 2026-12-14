@@ -100,16 +100,18 @@ void MainWindow::newFile() {
     // Single-tab mode: replace the current document with a fresh empty
     // one. If the current document has unsaved changes, prompt first.
     int i = activeTabIndex();
-    if (i >= 0) {
-        if (!checkSaveBeforeClose(i)) return;  // user cancelled
-    }
+    if (i >= 0 && !checkSaveBeforeClose(i))
+        return;  // user cancelled, save failed, or draft deletion failed
     // Close the current tab in-place (without re-prompting): erase it
     // from m_tabsList, remove its page from Fl_Tabs, and delete the doc.
     // We do NOT call closeCurrentTab() here because that helper would
     // recursively call newFile() when m_tabsList becomes empty.
     if (i >= 0) {
         Tab t = m_tabsList[i];
+        retireTabLiveness(t);
+        detachTabBars();
         m_tabsList.erase(m_tabsList.begin() + i);
+        ++m_tabGeneration;
         // Detach the editor from its buffer and destroy the page BEFORE
         // deleting the document (matches openFile): the editor may still be
         // focused and would touch the freed buffer on the next FL_UNFOCUS,
@@ -118,7 +120,9 @@ void MainWindow::newFile() {
         m_tabs->remove(t.page);
         delete t.page;
         delete t.doc;
-        retireDraft(t);
+        // checkSaveBeforeClose already retired the draft before replacement.
+        // Do not retry after the Tab copy's id was cleared; failure there
+        // would have aborted before any object was destroyed.
     }
     // Create a fresh empty document in place of the old one.
     Document *doc = new Document();
@@ -139,7 +143,9 @@ bool MainWindow::closeCurrentTab() {
     // left, closing it (via Ctrl+W, middle-click, or the tab ✕ button)
     // closes the whole window instead of leaving an empty editor.
     if (m_tabsList.size() <= 1) {
-        retireDraft(m_tabsList[i]);
+        if (!retireDraft(m_tabsList[i])) return false;
+        retireTabLiveness(m_tabsList[i]);
+        detachTabBars();
         // Hide the window; Fl::hide_all_windows() will be picked up by
         // the FLTK main loop and the app will exit. Destructor cleans
         // up the remaining tab storage.
@@ -148,7 +154,10 @@ bool MainWindow::closeCurrentTab() {
     }
 
     Tab t = m_tabsList[i];
+    retireTabLiveness(t);
+    detachTabBars();
     m_tabsList.erase(m_tabsList.begin() + i);
+    ++m_tabGeneration;
 
     // Detach the editor from its buffer and destroy the page BEFORE
     // deleting the document (matches openFile). m_tabs->remove() only
@@ -177,13 +186,18 @@ void MainWindow::closeTab(int index) {
     if (!checkSaveBeforeClose(index)) return;
 
     if (m_tabsList.size() <= 1) {
-        retireDraft(m_tabsList[index]);
+        if (!retireDraft(m_tabsList[index])) return;
+        retireTabLiveness(m_tabsList[index]);
+        detachTabBars();
         hide();
         return;
     }
 
     Tab t = m_tabsList[index];
+    retireTabLiveness(t);
+    detachTabBars();
     m_tabsList.erase(m_tabsList.begin() + index);
+    ++m_tabGeneration;
     // Same detach + destroy-page-before-doc ordering as openFile (see the
     // closeCurrentTab comment): avoid UAF and the page/editor leak.
     t.editor->buffer(nullptr);
@@ -261,6 +275,11 @@ void MainWindow::openFile(const char *path) {
     int existing = findTabByPath(path);
     if (existing >= 0) {
         switchToTab(existing);
+        // Reuse means one buffer per file identity. Do not reload over
+        // possibly unsaved edits here, and never open a duplicate. External
+        // changes are detected by Document::verifyUnchangedDiskVersion() at
+        // save time (fingerprint compare, refuses to overwrite a changed
+        // file); there is currently no proactive file watcher / reload prompt.
         return;
     }
 
@@ -405,8 +424,17 @@ bool MainWindow::replaceActiveTabWithFile(const char *path) {
     }
     int i = activeTabIndex();
     if (i >= 0) {
+        // If the caller did not go through checkSaveBeforeClose(), still
+        // honor a draft-removal failure before destroying the old tab.
+        if (!retireDraft(m_tabsList[i])) {
+            delete doc;
+            return false;
+        }
         Tab t = m_tabsList[i];
+        retireTabLiveness(t);
+        detachTabBars();
         m_tabsList.erase(m_tabsList.begin() + i);
+        ++m_tabGeneration;
         m_tabs->remove(t.page);
         // Detach the old editor from its buffer and destroy the page
         // BEFORE deleting the document: the old editor may still be the
@@ -438,14 +466,19 @@ bool MainWindow::addFileAsNewTab(const char *path) {
         Document *d0 = t0.doc;
         if (!d0->isDirty() && !d0->filePath()[0] &&
             d0->buffer() && d0->buffer()->length() == 0) {
-            // Switch to the new tab first, then remove index 0.
-            switchToTab((int)m_tabsList.size() - 1);
+            // Switch to the new tab first, then remove index 0. The bars
+            // now belong to the new tab, so do not clear/detach them via
+            // the outgoing blank page; only cancel any stale count.
+            if (m_findBar) m_findBar->setEditor(m_tabsList.back().editor);
+            if (m_goToBar) m_goToBar->setEditor(m_tabsList.back().editor);
+            retireTabLiveness(t0);
             m_tabs->remove(t0.page);
             t0.editor->buffer(nullptr);
             delete t0.page;
             delete t0.doc;
             retireDraft(t0);
             m_tabsList.erase(m_tabsList.begin());
+            ++m_tabGeneration;
             layoutTabs();
             syncTitleBar();
         }
@@ -576,9 +609,14 @@ bool MainWindow::detachExtraTabsToNewWindows() {
     for (const auto &item : toLaunch)
         if (item.launched) allRemove.push_back(item.tabIndex);
     std::sort(allRemove.rbegin(), allRemove.rend());
+    // These tabs leave this window permanently. Detach shared bars before
+    // any page/document deletion and invalidate nested Lua ui.wait guards.
+    detachTabBars();
     for (int idx : allRemove) {
         Tab t = m_tabsList[idx];
+        retireTabLiveness(t);
         m_tabsList.erase(m_tabsList.begin() + idx);
+        ++m_tabGeneration;
         // Same ordering as the other tab-close paths (see closeCurrentTab):
         // detach editor from buffer and free the page before deleting the
         // document, so a still-focused editor can't touch a freed buffer and
@@ -669,10 +707,17 @@ void MainWindow::updateStatusBar() {
     // (usually a few MB between search matches - tens of ms).
     int line;
     int lineStart;
-    if (pos == m_statPos) {
+    // line_start() only scans back to the previous newline, so it is cheap
+    // enough to run unconditionally. If it disagrees with the cached anchor,
+    // a bulk edit moved line boundaries before the cursor: the cached line
+    // number is stale and even a zero-length delta would keep it stale, so
+    // fall through to a full recount.
+    const int freshStart = buf->line_start(pos);
+    const bool anchorValid = pos == m_statPos && freshStart == m_statLineStart;
+    if (anchorValid) {
         line = m_statLine;
         lineStart = m_statLineStart;
-    } else if (m_statPos >= 0 &&
+    } else if (m_statPos >= 0 && pos != m_statPos &&
                buf->length() > kStatLineIncrementalLimitBytes) {
         if (pos >= m_statPos) {
             line = m_statLine + buf->count_lines(m_statPos, pos);
@@ -680,10 +725,10 @@ void MainWindow::updateStatusBar() {
             line = m_statLine - buf->count_lines(pos, m_statPos);
         }
         if (line < 1) line = 1;
-        lineStart = buf->line_start(pos);
+        lineStart = freshStart;
     } else {
         line = buf->count_lines(0, pos) + 1;
-        lineStart = buf->line_start(pos);
+        lineStart = freshStart;
     }
     m_statPos = pos;
     m_statLine = line;
@@ -804,7 +849,24 @@ std::string MainWindow::renderNotice(const StatusNotice &n) const {
 void MainWindow::tick() {
     // Light-weight refresh - just the status bar. Title is updated via
     // cbModify when the buffer changes.
+    if (m_cfg && !m_cfg->lastSaveError().empty())
+        reportConfigSaveFailure();
     updateStatusBar();
+}
+
+void MainWindow::reportConfigSaveFailure() {
+    if (!m_cfg) return;
+    const std::string error = m_cfg->lastSaveError();
+    if (error.empty()) return;
+    // Do not flood the operation log on every status refresh.
+    static std::string s_lastReported;
+    if (error != s_lastReported) {
+        opLog("settings save failed: %s", error.c_str());
+        s_lastReported = error;
+    }
+    m_scriptNotice.key = "status.configsavefailed";
+    m_scriptNotice.arg = 0;
+    m_scriptNotice.hasArg = false;
 }
 
 // --------------------------------------------------------------------------
@@ -931,11 +993,19 @@ bool MainWindow::restoreCrashDrafts()
             }
         }
         if (index < 0) continue;
+        if (entry.second.text.find('\0') != std::string::npos) {
+            // Never turn a length-delimited binary draft into a clean text
+            // document that could later be saved over its original file.
+            opLog("draft recovery skipped: embedded NUL in %s", entry.second.id.c_str());
+            // Leave the freshly created/blank tab harmless; its draft id was
+            // never assigned, and the original draft file remains untouched.
+            continue;
+        }
         Tab &tab = m_tabsList[index];
         tab.draftId = entry.second.id;
         doc->setEncoding(entry.second.encoding);
         doc->setEol(entry.second.eol);
-        doc->buffer()->text(entry.second.text.data());
+        doc->buffer()->text(entry.second.text.c_str());
         tab.draftContentRev = doc->contentRev();
         tab.draftSavePending = false;
     }
@@ -1159,8 +1229,23 @@ bool MainWindow::doSaveAs(int tabIndex) {
     bool ok = false;
     hr = psiResult->GetDisplayName(SIGDN_FILESYSPATH, &pszPath);
     if (SUCCEEDED(hr) && pszPath) {
-        char chosen[FL_PATH_MAX];
-        WideCharToMultiByte(CP_UTF8, 0, pszPath, -1, chosen, FL_PATH_MAX, nullptr, nullptr);
+        // Convert with dynamic length and explicit termination: a fixed
+        // FL_PATH_MAX output can truncate without NUL and must never be
+        // passed to strlen/strcmp as a C string.
+        const int pathChars = lstrlenW(pszPath);
+        char *chosenRaw = nullptr;
+        int chosenLen = 0;
+        if (pathChars <= 0 ||
+            !wideToUtf8(pszPath, pathChars, &chosenRaw, &chosenLen) || !chosenRaw) {
+            CoTaskMemFree(pszPath);
+            psiResult->Release();
+            pfd->Release();
+            return false;
+        }
+        std::string chosen(chosenRaw, chosenLen > 0 && chosenRaw[chosenLen - 1] == '\0'
+                                      ? static_cast<size_t>(chosenLen - 1)
+                                      : static_cast<size_t>(chosenLen));
+        delete[] chosenRaw;
         CoTaskMemFree(pszPath);
 
         // Auto-append the extension of the selected file type when the
@@ -1168,7 +1253,7 @@ bool MainWindow::doSaveAs(int tabIndex) {
         // becomes "abc.txt". The common file dialog does not do this by
         // default unless the filter shows "*.txt" and the user includes
         // it, so we fix it up here.
-        if (!fl_filename_ext(chosen)[0] && strcmp(chosen, ".") != 0) {
+        if (!fl_filename_ext(chosen.c_str())[0] && chosen != ".") {
             UINT selIdx = 1;
             pfd->GetFileTypeIndex(&selIdx);
             const wchar_t *extW = nullptr;
@@ -1178,15 +1263,20 @@ bool MainWindow::doSaveAs(int tabIndex) {
             }
             // Type 3 is "*.*": never append there, or a deliberate
             // extensionless name would silently become "name.txt".
-            if (extW && (selIdx <= 2)) {
-                size_t len = strlen(chosen);
-                if (len + 5 < FL_PATH_MAX) {
-                    // extW already includes the leading dot (".txt"); do NOT
-                    // prepend another "." or the result is "z..txt".
-                    WideCharToMultiByte(CP_UTF8, 0, extW, -1,
-                                        chosen + strlen(chosen), FL_PATH_MAX - (int)len - 1,
-                                        nullptr, nullptr);
+            if (extW && selIdx <= 2) {
+                // extW already includes the leading dot (".txt"). Convert to
+                // UTF-8 first and append to the dynamic std::string; never
+                // write past a fixed stack buffer.
+                char *extRaw = nullptr;
+                int extLen = 0;
+                const int extChars = lstrlenW(extW);
+                if (extChars > 0 &&
+                    wideToUtf8(extW, extChars, &extRaw, &extLen) && extRaw) {
+                    chosen.append(extRaw, extLen > 0 && extRaw[extLen - 1] == '\0'
+                                              ? static_cast<size_t>(extLen - 1)
+                                              : static_cast<size_t>(extLen));
                 }
+                delete[] extRaw;
             }
         }
 
@@ -1196,14 +1286,16 @@ bool MainWindow::doSaveAs(int tabIndex) {
             return false;
         }
         doc->setEncoding(chosenEnc);
-        ok = doc->saveFile(chosen);
+        ok = doc->saveFile(chosen.c_str());
         if (ok) {
-            char dirBuf[FL_PATH_MAX];
-            fl_strlcpy(dirBuf, chosen, FL_PATH_MAX);
-            const char *p = fl_filename_name(dirBuf);
-            if (p) { dirBuf[p - dirBuf] = 0; m_cfg->setLastDir(dirBuf); }
-            m_cfg->recentAdd(chosen);
-            notifyRecentDocs(chosen);
+            std::string dirBuf = chosen;
+            const char *p = fl_filename_name(dirBuf.c_str());
+            if (p) {
+                dirBuf.resize(static_cast<size_t>(p - dirBuf.c_str()));
+                m_cfg->setLastDir(dirBuf.c_str());
+            }
+            m_cfg->recentAdd(chosen.c_str());
+            notifyRecentDocs(chosen.c_str());
             refreshRecentMenu();
             updateTabLabel(tabIndex);
             updateTitle();

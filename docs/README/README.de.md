@@ -5,8 +5,8 @@
 
 ---
 
-**⬇️ herunterladen 1.3.0: [Gitee](https://gitee.com/qiuzongman/pecia/releases/download/1.3.0/Pecia_x64_1.3.0.zip)**
- ｜ **[GitHub](https://github.com/zongmanqiu/Pecia/releases/download/1.3.0/Pecia_x64_1.3.0.zip)**
+**⬇️ herunterladen 1.3.1: [Gitee](https://gitee.com/qiuzongman/pecia/releases/download/1.3.1/Pecia_x64_1.3.1.zip)**
+ ｜ **[GitHub](https://github.com/zongmanqiu/Pecia/releases/download/1.3.1/Pecia_x64_1.3.1.zip)**
 
 > Repo: [Gitee](https://gitee.com/qiuzongman/pecia) | [GitHub](https://github.com/zongmanqiu/Pecia)
 
@@ -46,7 +46,7 @@
 REM Nach dem Herunterladen des Quellcodes einfach dieses eine Skript doppelklicken.
 REM Es führt der Reihe nach aus: 1 Toolchain-Check → 2 Herunterladen von 6 Drittanbieter-Bibliotheken → 3 Anwenden von Patches →
 REM 4 cargo fetch + Kompilieren zweier Rust-FFIs → 5 Kompilieren von FLTK + CMake-Kompilierung von Pecia →
-REM Standard: 33 Tests ohne Fenster; PECIA_GUI_TESTS=1 führt alle 37 aus (GUI + echtes MCP).
+REM Standard: Tests ohne Fenster; PECIA_GUI_TESTS=1 führt die vollständige Prüfung mit GUI und echtem MCP aus.
 REM Die Dauer des ersten Builds hängt von Netzwerk und Hardware ab; danach wird Cache wiederverwendet, inkrementelle Kompilierung + Test dauert ca. 1-2 Minuten.
 build\full.bat
 ```
@@ -60,13 +60,14 @@ main/
 ├── CMakeLists.txt      Build-Regeln (CMake-Einstiegspunkt)
 ├── main.cpp            Programmeinstieg
 ├── README.md           Dieses Dokument (Projektvorstellung/Download/Oberfläche/Build-Einstieg)
-├── docs/               README in anderen Sprachen (README.<lang>.md) + Schnittstellen-Screenshots + intro.pptx
+├── docs/               README in anderen Sprachen (README.<lang>.md) + Schnittstellen-Screenshots
 ├── 目录结构说明.md      Verzeichnis- und Modulspezifikationen (Pflichtlektüre für neue Entwickler)
 ├── 开发指南.md         Entwicklungs-/Release-Ablauf, Architekturüberblick und Pre-Commit-Checkliste
 ├── AGENTS.md           Engineering-Konventionen (Mitwirkende/KI-Regeln)
 ├── HISTORY.md          Versionshistorie (bei Release oben neuen Versionsabschnitt anfügen; alten Inhalt unverändert lassen)
 ├── LICENSE             Wörtlicher offizieller AGPL-3.0-Text (UTF-8, kein BOM; Bedingungen dürfen nicht geändert werden)
 ├── THIRD-PARTY-NOTICES.md  Hinweise zu Drittanbieter-Bibliotheken (Name/Version/Lizenz/Anzahl Patches)
+├── licenses/           Lizenztexte Dritter (inkl. Rust-Crates)
 ├── .gitignore          Ignorierregeln der Versionsverwaltung
 ├── .gitattributes      Regeln für Zeilenenden und Textattribute
 ├── core/               Kernlogik (kein UI)
@@ -93,12 +94,12 @@ main/
 | C++ | C++17 | — |
 | FLTK | 1.4.5 | https://github.com/fltk/fltk |
 | Lua | 5.5.1 | https://github.com/lua/lua |
-| PCRE2 | 10.47 | https://github.com/PCRE2Project/pcre2 |
-| md4c | 2026-09-11 (10fa4f44) | https://github.com/mity/md4c |
+| PCRE2 | 10.49 | https://github.com/PCRE2Project/pcre2 |
+| md4c | 2026-10-19 (f9e5eb23) | https://github.com/mity/md4c |
 | litehtml | 0.10 | https://github.com/litehtml/litehtml |
-| stb | 2026-08-02 (2c980bb5) | https://github.com/nothings/stb |
+| stb | 2026-12-11 (21866938) | https://github.com/nothings/stb |
 | mmdr (mermaid-rs-renderer) | 0.3.1 | crates.io (cargo) |
-| RaTeX (Formel-Rendering, integriert) | 0.1.14 | crates.io (cargo) |
+| RaTeX (Formel-Rendering, integriert) | 0.1.16 | crates.io (cargo) |
 | Rust | ≥ 1.85 | https://rustup.rs |
 | Build | CMake + NMake Makefiles + MSVC | — |
 

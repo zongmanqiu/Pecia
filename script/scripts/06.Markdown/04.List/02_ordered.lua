@@ -60,9 +60,10 @@ for line in (input:gsub("\r\n", "\n") .. "\n"):gmatch("(.-)\n") do
         end
         table.insert(out, outLine)
     else
-        outLine = line:gsub("^([ \t]*)%d+%.[ \t]*", "%1")   -- 移除旧编号（保留缩进）
+        local indent, rest = line:match("^([ \t]*)(.*)$")
+        rest = rest:gsub("^%d+%.[ \t]*", "")   -- 移除旧编号，保留前导缩进
         n = n + 1
-        table.insert(out, n .. ". " .. outLine)
+        table.insert(out, indent .. n .. ". " .. rest)
         changed = changed + 1
     end
 end

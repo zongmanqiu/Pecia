@@ -1,6 +1,7 @@
 // Updater.cpp - self-update support for Pecia (Windows x64).
 // See Updater.h for the high-level flow. FLTK-free on purpose.
 #include "Updater.h"
+#include "UpdateUrl.h"
 
 #include <windows.h>
 #include <winhttp.h>
@@ -131,22 +132,11 @@ bool findJsonString(const std::string &body, const char *key, std::string &out) 
     }
 }
 
-// Parse "v1.2.3" / "1.2" into up to three ints.
+// Parse "v1.2.3" / "1.2" into up to three ints. Range-checked parsing lives
+// in UpdateUrl.h so it can be unit-tested without linking this whole TU; an
+// arbitrarily long digit run can no longer overflow a signed int (UB).
 void parseVersion(const std::string &v, int &maj, int &min, int &pat) {
-    maj = min = pat = 0;
-    std::string s = v;
-    if (!s.empty() && (s[0] == 'v' || s[0] == 'V')) s = s.substr(1);
-    int *dst[3] = { &maj, &min, &pat };
-    size_t i = 0;
-    int part = 0;
-    while (i < s.size() && part < 3) {
-        int val = 0;
-        bool any = false;
-        while (i < s.size() && s[i] >= '0' && s[i] <= '9') { val = val * 10 + (s[i] - '0'); any = true; ++i; }
-        if (any) *dst[part] = val;
-        ++part;
-        if (i < s.size() && s[i] == '.') ++i; else break;
-    }
+    pecia_update::parseVersionSafe(v, maj, min, pat);
 }
 
 // The manifest's `version` is concatenated into a download/落盘 file name by
@@ -222,29 +212,15 @@ long long fileAgeSeconds(const std::string &pathUtf8) {
     return age;
 }
 
-// Parse [http|https]://host[:port]/path.
+// Parse [http|https]://host[:port]/path. The shared parser resets the port for
+// every URL, including redirect Location targets without an explicit port.
 bool splitUrl(const std::string &url, std::string &host, std::string &path,
               bool &tls, INTERNET_PORT &port) {
-    std::string u = url;
-    if (u.rfind("https://", 0) == 0)      { tls = true;  u = u.substr(8); }
-    else if (u.rfind("http://", 0) == 0)  { tls = false; u = u.substr(7); }
-    else                                  { tls = true; }
-    size_t colon = u.find(':');
-    size_t slash = u.find('/');
-    bool explicitPort = false;
-    if (colon != std::string::npos && (slash == std::string::npos || colon < slash)) {
-        long p = atol(u.c_str() + colon + 1);
-        if (p > 0 && p <= 65535) { port = (INTERNET_PORT)p; explicitPort = true; }
-        u = u.substr(0, colon) + (slash != std::string::npos ? u.substr(slash) : std::string());
-        slash = u.find('/');
-    }
-    if (slash != std::string::npos) { host = u.substr(0, slash); path = u.substr(slash); }
-    else                           { host = u; path = "/"; }
-    // Only normalize the DEFAULTS (an unset port arrives as 443). A port the
-    // user typed explicitly must survive, even http://host:443.
-    if (!tls && !explicitPort && port == INTERNET_DEFAULT_HTTPS_PORT)
-        port = INTERNET_DEFAULT_HTTP_PORT;
-    return !host.empty();
+    int parsedPort = static_cast<int>(port);
+    if (!pecia_update::splitHttpUrl(url, host, path, tls, parsedPort))
+        return false;
+    port = static_cast<INTERNET_PORT>(parsedPort);
+    return true;
 }
 
 // Follow up to `maxRedirects` HTTP 3xx redirects by re-issuing the request to
@@ -261,20 +237,31 @@ static std::wstring headerString(const wchar_t *buf, DWORD byteLen) {
     return std::wstring(buf, n);
 }
 
-bool followRedirect(const std::wstring &wloc, std::string &host, std::string &path,
+bool followRedirect(const std::wstring &wloc, const std::string &currentUrl,
+                    std::string &host, std::string &path,
                     bool &tls, INTERNET_PORT &port) {
-    // Location may be relative ("/x/y") or absolute ("https://...").
     std::string loc;
     int n = WideCharToMultiByte(CP_UTF8, 0, wloc.c_str(), -1, nullptr, 0, nullptr, nullptr);
     if (n <= 0) return false;
     loc.resize(n - 1);
-    WideCharToMultiByte(CP_UTF8, 0, wloc.c_str(), -1, &loc[0], n, nullptr, nullptr);
+    if (WideCharToMultiByte(CP_UTF8, 0, wloc.c_str(), -1, &loc[0], n,
+                            nullptr, nullptr) != n)
+        return false;
     if (loc.empty()) return false;
-    if (loc[0] == '/') {
-        path = loc;                       // same host, just a new path
-        return true;
+
+    if (pecia_update::detail::startsWithAsciiCi(loc, "http://") ||
+        pecia_update::detail::startsWithAsciiCi(loc, "https://"))
+        return splitUrl(loc, host, path, tls, port);
+    if (loc.rfind("//", 0) == 0) {
+        const std::string scheme = tls ? "https:" : "http:";
+        return splitUrl(scheme + loc, host, path, tls, port);
     }
-    return splitUrl(loc, host, path, tls, port);
+
+    const std::string resolved = pecia_update::resolveRedirect(currentUrl, loc);
+    if (resolved.empty() ||
+        !splitUrl(resolved, host, path, tls, port))
+        return false;
+    return true;
 }
 
 // GET `url`, body into `out`. Synchronous, blocking. Manually follows
@@ -283,7 +270,7 @@ bool followRedirect(const std::wstring &wloc, std::string &host, std::string &pa
 // is not a manifest, and saving one as "update.zip" would only be caught later
 // by the hash check with a far less useful message.
 bool httpGetBody(const std::string &url, int timeoutMs, std::string &out, std::string &err,
-                 DWORD *outStatus = nullptr) {
+                 DWORD *outStatus = nullptr, size_t maxBytes = 1024 * 1024) {
     std::string cur = url;
     for (int hop = 0; hop <= 8; ++hop) {
         std::string host, path; bool tls; INTERNET_PORT port = INTERNET_DEFAULT_HTTPS_PORT;
@@ -317,7 +304,7 @@ bool httpGetBody(const std::string &url, int timeoutMs, std::string &out, std::s
                 wchar_t loc[4096]; DWORD lsz = sizeof(loc);
                 if (WinHttpQueryHeaders(hR, WINHTTP_QUERY_LOCATION, WINHTTP_HEADER_NAME_BY_INDEX,
                                         loc, &lsz, nullptr) &&
-                    followRedirect(headerString(loc, lsz),
+                    followRedirect(headerString(loc, lsz), cur,
                                    host, path, tls, port)) {
                     // Rebuild an absolute URL for the next hop.
                     std::string scheme = tls ? "https://" : "http://";
@@ -347,10 +334,18 @@ bool httpGetBody(const std::string &url, int timeoutMs, std::string &out, std::s
             // handed to the JSON parser as if it were complete.
             if (!WinHttpReadData(hR, buf, sizeof(buf), &chunk)) { readOk = false; break; }
             if (chunk == 0) break;
+            if (out.size() + chunk > maxBytes) {
+                err = "update manifest exceeds size limit";
+                readOk = false;
+                break;
+            }
             out.append(buf, chunk);
         }
         WinHttpCloseHandle(hR); WinHttpCloseHandle(hC); WinHttpCloseHandle(hS);
-        if (!readOk) { err = "download interrupted"; return false; }
+        if (!readOk) {
+            if (err.empty()) err = "download interrupted";
+            return false;
+        }
         return true;
     }
     err = "too many redirects";
@@ -361,7 +356,8 @@ bool httpGetBody(const std::string &url, int timeoutMs, std::string &out, std::s
 // Manually follows redirects like httpGetBody.
 bool httpDownload(const std::string &url, const std::wstring &savePathW,
                   int timeoutMs, std::string &err,
-                  const DownloadProgress &progress) {
+                  const DownloadProgress &progress,
+                  const std::atomic<bool> *cancelFlag = nullptr) {
     std::string cur = url;
     for (int hop = 0; hop <= 8; ++hop) {
         std::string host, path; bool tls; INTERNET_PORT port = INTERNET_DEFAULT_HTTPS_PORT;
@@ -378,7 +374,16 @@ bool httpDownload(const std::string &url, const std::wstring &savePathW,
                                           tls ? WINHTTP_FLAG_SECURE : 0);
         if (!hR) { err = "WinHttpOpenRequest failed"; WinHttpCloseHandle(hC); WinHttpCloseHandle(hS); return false; }
 
+        // Keep original network timeouts so slow but valid mirrors are not
+        // rejected just because cancellation support is present. The cancel
+        // flag is checked before the request and during the body read loop.
         WinHttpSetTimeouts(hR, timeoutMs, timeoutMs, timeoutMs, timeoutMs);
+        if (cancelFlag && cancelFlag->load()) {
+            err = "cancelled";
+            WinHttpCloseHandle(hR); WinHttpCloseHandle(hC); WinHttpCloseHandle(hS);
+            DeleteFileW(savePathW.c_str());
+            return false;
+        }
 
         if (!WinHttpSendRequest(hR, WINHTTP_NO_ADDITIONAL_HEADERS, 0, nullptr, 0, 0, 0)) {
             err = "WinHttpSendRequest failed (timeout or network)";
@@ -395,7 +400,7 @@ bool httpDownload(const std::string &url, const std::wstring &savePathW,
                 wchar_t loc[4096]; DWORD lsz = sizeof(loc);
                 if (WinHttpQueryHeaders(hR, WINHTTP_QUERY_LOCATION, WINHTTP_HEADER_NAME_BY_INDEX,
                                         loc, &lsz, nullptr) &&
-                    followRedirect(headerString(loc, lsz),
+                    followRedirect(headerString(loc, lsz), cur,
                                    host, path, tls, port)) {
                     std::string scheme = tls ? "https://" : "http://";
                     int p = (tls && port == INTERNET_DEFAULT_HTTPS_PORT) ? -1
@@ -436,18 +441,36 @@ bool httpDownload(const std::string &url, const std::wstring &savePathW,
         bool good = true;
         bool readOk = true;
         if (progress) progress(received, total);
+        ULONGLONG lastProgressTick = GetTickCount64();
         for (;;) {
+            if (cancelFlag && cancelFlag->load()) {
+                good = false;
+                err = "cancelled";
+                break;
+            }
+            // timeoutMs is an inactivity timeout for the body phase, not an
+            // absolute cap on a large but continuously advancing download.
+            if (GetTickCount64() - lastProgressTick > static_cast<ULONGLONG>(timeoutMs)) {
+                readOk = false;
+                err = "download timed out (no data received)";
+                break;
+            }
             DWORD chunk = 0;
             // TRUE + 0 bytes = the body ended normally. FALSE = the link broke;
             // the old loop treated that as success, so a half-downloaded zip
             // reached the updater and the UI claimed "download complete".
-            if (!WinHttpReadData(hR, buf, sizeof(buf), &chunk)) { readOk = false; break; }
+            if (!WinHttpReadData(hR, buf, sizeof(buf), &chunk)) {
+                if (cancelFlag && cancelFlag->load()) err = "cancelled";
+                readOk = false;
+                break;
+            }
             if (chunk == 0) break;
             if (!WriteFile(hf, buf, chunk, &written, nullptr) || written != chunk) {
                 good = false;
                 break;
             }
             received += chunk;
+            lastProgressTick = GetTickCount64();
             if (progress) progress(received, total);
         }
         CloseHandle(hf);
@@ -484,19 +507,29 @@ bool httpDownload(const std::string &url, const std::wstring &savePathW,
 // ---------------------------------------------------------------------------
 
 std::string getExeDirUtf8() {
-    wchar_t exe[MAX_PATH];
-    if (GetModuleFileNameW(nullptr, exe, MAX_PATH) == 0) return std::string();
-    wchar_t *slash = wcsrchr(exe, L'\\');
-    if (slash) *(slash + 1) = 0;   // keep trailing backslash
-    char buf[8192];
-    // UTF-8 of a long CJK path needs up to 3 bytes per wchar; a fixed
-    // MAX_PATH*2 char buffer could silently fail and hand callers an empty
-    // exe dir (cache/zip/bat would then land in the working directory).
-    int n = WideCharToMultiByte(CP_UTF8, 0, exe, -1, nullptr, 0, nullptr, nullptr);
-    if (n <= 0 || n > (int)sizeof(buf)) return std::string();
-    if (WideCharToMultiByte(CP_UTF8, 0, exe, -1, buf, n, nullptr, nullptr) <= 0)
+    std::wstring exe(32768, L'\0');
+    DWORD n = 0;
+    for (;;) {
+        n = GetModuleFileNameW(nullptr, exe.data(),
+                               static_cast<DWORD>(exe.size()));
+        if (n == 0) return std::string();
+        if (n < exe.size()) break;  // NUL-terminated and not truncated.
+        if (exe.size() >= 32768) return std::string();
+        exe.resize(exe.size() * 2);
+    }
+    exe.resize(n);
+    const size_t slash = exe.find_last_of(L"\\/");
+    if (slash == std::wstring::npos) return std::string();
+    exe.resize(slash + 1);  // keep trailing separator
+    const int utf8Len = WideCharToMultiByte(CP_UTF8, 0, exe.data(),
+        static_cast<int>(exe.size()), nullptr, 0, nullptr, nullptr);
+    if (utf8Len <= 0) return std::string();
+    std::string result(static_cast<size_t>(utf8Len), '\0');
+    if (WideCharToMultiByte(CP_UTF8, 0, exe.data(),
+                            static_cast<int>(exe.size()), result.data(),
+                            utf8Len, nullptr, nullptr) != utf8Len)
         return std::string();
-    return std::string(buf);
+    return result;
 }
 
 int compareVersions(const std::string &cur, const std::string &latest) {
@@ -576,10 +609,13 @@ UpdateCheckResult checkUpdate(const std::string &currentVersion,
 }
 
 bool downloadFile(const std::string &url, const std::string &savePathUtf8,
-                  DownloadProgress progress) {
+                  DownloadProgress progress, const std::atomic<bool> *cancelFlag,
+                  std::string *error) {
     std::wstring wpath = utf8ToWide(savePathUtf8);
     std::string err;
-    return httpDownload(url, wpath, 60000, err, progress);
+    const bool ok = httpDownload(url, wpath, 300000, err, progress, cancelFlag);
+    if (error) *error = err;
+    return ok;
 }
 
 // Generates the updater batch script. Modeled on CurSeen's proven recipe,
@@ -608,16 +644,33 @@ bool writeUpdateBat(const std::string &exeDirUtf8, const std::string &zipPathUtf
 
     // cmd requires CRLF; keep every line terminated that way.
     auto L = [](const std::string &s) { return s + "\r\n"; };
-
+    // Literal directory text in a SET command must not expand %VAR% or be
+    // consumed by delayed expansion. %% yields one literal percent during
+    // batch parsing; ^! protects ! while delayed expansion is enabled.
+    auto cmdLiteral = [](std::string value) {
+        std::string out;
+        out.reserve(value.size() + 8);
+        for (char c : value) {
+            if (c == '%') out += "%%";
+            else if (c == '!') out += "^!";
+            else out += c;
+        }
+        return out;
+    };
     std::string b;
     b += L("@echo off");
     b += L("chcp 65001 >nul");
     b += L("setlocal enabledelayedexpansion");
-    b += L("set \"APP=" + app + "\"");
-    b += L("set \"APPD=" + appNoSlash + "\"");
-    b += L("set \"ZIP=" + zip + "\"");
-    b += L("set \"EXT=" + app + "pecia_update_tmp\"");
-    b += L("set \"LOG=" + app + "pecia_update.log\"");
+    b += L("set \"APP=" + cmdLiteral(app) + "\"");
+    b += L("set \"APPD=" + cmdLiteral(appNoSlash) + "\"");
+    b += L("set \"ZIP=" + cmdLiteral(zip) + "\"");
+    b += L("set \"EXT=" + cmdLiteral(app + "pecia_update_tmp") + "\"");
+    b += L("set \"LOG=" + cmdLiteral(app + "pecia_update.log") + "\"");
+    // Pass paths through the environment, not PowerShell single-quoted script
+    // text: apostrophes and other special characters then need no command-
+    // line/script quoting at all.
+    b += L("set \"PECIA_ZIP=!ZIP!\"");
+    b += L("set \"PECIA_EXT=!EXT!\"");
     b += L("set \"FAIL=0\"");
     b += L(">>\"!LOG!\" echo =============================================");
     b += L(">>\"!LOG!\" echo Pecia Updater %DATE% %TIME%");
@@ -651,7 +704,7 @@ bool writeUpdateBat(const std::string &exeDirUtf8, const std::string &zipPathUtf
     b += L(">>\"!LOG!\" echo [2/6] extracting");
     b += L("if exist \"!EXT!\" rmdir /s /q \"!EXT!\" 2>nul");
     b += L("mkdir \"!EXT!\" 2>nul");
-    b += L("powershell -NoProfile -Command \"Expand-Archive -LiteralPath '!ZIP!' -DestinationPath '!EXT!' -Force\" >>\"!LOG!\" 2>&1");
+    b += L("powershell -NoProfile -Command \"$zip=$env:PECIA_ZIP; $ext=$env:PECIA_EXT; Expand-Archive -LiteralPath $zip -DestinationPath $ext -Force\" >>\"!LOG!\" 2>&1");
     b += L("if errorlevel 1 set \"FAIL=1\"");
     b += L(">>\"!LOG!\" echo expand-error=!ERRORLEVEL!");
 
@@ -673,6 +726,11 @@ bool writeUpdateBat(const std::string &exeDirUtf8, const std::string &zipPathUtf
     b += L(">>\"!LOG!\" echo SRC=!SRC!");
     b += L("if not exist \"!SRC!\\Pecia.exe\" set \"FAIL=1\"");
 
+    // Never overwrite a working installation after process shutdown,
+    // extraction or payload discovery failed. Keep the package for retry
+    // and do not auto-start a possibly half-updated copy.
+    b += L("if not \"!FAIL!\"==\"0\" goto update_failed");
+
     // 5b. overwrite the install directory
     b += L("echo [4/6] Copying files...");
     b += L(">>\"!LOG!\" echo [4/6] robocopy");
@@ -685,6 +743,8 @@ bool writeUpdateBat(const std::string &exeDirUtf8, const std::string &zipPathUtf
     b += L("  copy /y \"!SRC!\\Pecia.exe\" \"!APP!Pecia.exe\" >>\"!LOG!\" 2>&1");
     b += L("  if errorlevel 1 set \"FAIL=1\"");
     b += L(")");
+    b += L("if not exist \"!APP!Pecia.exe\" set \"FAIL=1\"");
+    b += L("if not \"!FAIL!\"==\"0\" goto update_failed");
 
     // 6. clean up ONLY on success. Deleting the zip unconditionally (what this
     // script used to do) throws away the one artefact a retry needs: a failed
@@ -709,7 +769,12 @@ bool writeUpdateBat(const std::string &exeDirUtf8, const std::string &zipPathUtf
     // keep the log only when something went wrong
     b += L("if \"!FAIL!\"==\"0\" del /q \"!LOG!\" 2>nul");
     b += L("del \"%~f0\"");
-    b += L("exit");
+    b += L("exit /b !FAIL!");
+    b += L(":update_failed");
+    b += L(">>\"!LOG!\" echo update aborted before restart; FAIL=!FAIL!");
+    b += L("echo Update failed. Pecia was not restarted; see pecia_update.log.");
+    b += L("del \"%~f0\"");
+    b += L("exit /b 1");
 
     // UTF-8 with an explicit BOM so Chinese paths survive chcp 65001.
     std::string out = "\xEF\xBB\xBF" + b;

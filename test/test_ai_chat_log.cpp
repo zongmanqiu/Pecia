@@ -10,6 +10,11 @@
 #include <string>
 #include <vector>
 
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
 #include "AIChat/AiChatLog.h"
 #include "test/test_assert.h"
 
@@ -119,6 +124,11 @@ void test_history_truncation_notice() {
     CHECK_EQ(ai_chat_log::recentHistoryStart(50, 50), (size_t)0);
     CHECK_EQ(ai_chat_log::recentHistoryStart(51, 50), (size_t)1);
     CHECK_EQ(ai_chat_log::recentHistoryStart(101, 100), (size_t)1);
+    // A 100-turn setting means 200 messages (turns*2). Both the request
+    // builder and history replay use this same cap, so 200 entries are kept
+    // in full - no "visible 100 / requested 200" split.
+    CHECK_EQ(ai_chat_log::recentHistoryStart(200, 200), (size_t)0);
+    CHECK_EQ(ai_chat_log::recentHistoryStart(201, 200), (size_t)1);
 
     const std::string base = "system prompt";
     CHECK(ai_chat_log::withHistoryTruncationNotice(base, 0) == base);
@@ -141,7 +151,9 @@ void test_history_omission_accumulates() {
 void test_legacy_name_migration() {
     namespace fs = std::filesystem;
     std::error_code ec;
-    const fs::path dir = fs::temp_directory_path(ec) / "pecia_ai_chat_migrate";
+    const fs::path dir = fs::temp_directory_path(ec) /
+        ("pecia_ai_chat_migrate_" + std::to_string(GetCurrentProcessId()) +
+         "_" + std::to_string(GetTickCount64()));
     if (ec) { CHECK(false); return; }
     fs::remove_all(dir, ec);
     fs::create_directories(dir, ec);
@@ -181,6 +193,45 @@ void test_legacy_name_migration() {
     fs::remove_all(dir, ec);
 }
 
+void test_user_turn_identity() {
+    using ai_chat_log::sameUserTurnIdentity;
+    CHECK(sameUserTurnIdentity(12, "abc", 12, "abc"));
+    CHECK(!sameUserTurnIdentity(12, "abc", 13, "abc")); // later identical question
+    CHECK(!sameUserTurnIdentity(12, "abc", 12, "abd")); // edited/reused offset
+    CHECK(!sameUserTurnIdentity(-1, "", 0, ""));        // never requested
+    CHECK(!sameUserTurnIdentity(12, "abc", 12, "abcd"));
+}
+
+void test_reply_after() {
+    // A log with two Q&A pairs; fileOffset is the marker byte position from
+    // the real parser, so this test exercises the exact offsets ai.get uses.
+    const std::string log =
+        "[user 2026-01-01 00:00:00]\nfirst question\n\n"
+        "[assistant]\nold reply\n\n"
+        "[user 2026-01-01 00:00:01]\nsecond question\n\n"
+        "[assistant]\nnew reply\n\n";
+    const auto entries = ai_chat_log::parseChatLog(log);
+    CHECK(entries.size() == 4);
+
+    // Legacy: no `after` -> last assistant reply.
+    CHECK(ai_chat_log::replyAfter(entries, -1) == "new reply");
+
+    const long long firstUserOffset = (long long)entries[0].fileOffset;
+    const long long secondUserOffset = (long long)entries[2].fileOffset;
+
+    // after the first question -> first reply (NOT the stale latest one).
+    CHECK(ai_chat_log::replyAfter(entries, firstUserOffset) == "old reply");
+    // after the second question -> second reply.
+    CHECK(ai_chat_log::replyAfter(entries, secondUserOffset) == "new reply");
+    // after a user turn with no reply yet -> empty (client keeps polling).
+    const std::string pending = log +
+        "[user 2026-01-01 00:00:02]\nthird question\n\n";
+    const auto pendingEntries = ai_chat_log::parseChatLog(pending);
+    CHECK(pendingEntries.size() == 5);
+    const long long thirdUserOffset = (long long)pendingEntries[4].fileOffset;
+    CHECK(ai_chat_log::replyAfter(pendingEntries, thirdUserOffset).empty());
+}
+
 } // namespace
 
 int main() {
@@ -193,6 +244,8 @@ int main() {
     test_history_truncation_notice();
     test_history_omission_accumulates();
     test_legacy_name_migration();
+    test_user_turn_identity();
+    test_reply_after();
 
     const int fails = test::failCount();
     std::fprintf(stderr, "%d checks, %d failures\n", test::checkCount(), fails);

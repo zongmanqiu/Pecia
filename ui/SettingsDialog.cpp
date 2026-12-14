@@ -7,7 +7,9 @@
 #include "ui/SettingsNav.h"
 #include "ui/ThemeWidgets.h"
 #include "ui/SmokeTest.h"
+#include "ui/ConfirmDialog.h"
 #include "core/Config.h"
+#include "core/AiApiClient.h"   // aiIsLoopbackHost: shared loopback authority
 
 #include <FL/Fl.H>
 #include <FL/Fl_Choice.H>
@@ -24,6 +26,7 @@
 #include <string.h>
 #include <string>
 #include <vector>
+#include <cctype>
 #include <shlobj.h>    // SHChangeNotify
 
 #if defined(_WIN32)
@@ -53,6 +56,38 @@ static const wchar_t *kAssocExts[] = {
     L".tex", L".srt"
 };
 static const int kAssocExtCount = sizeof(kAssocExts) / sizeof(kAssocExts[0]);
+
+// AI endpoints may be plain HTTP only for an explicitly trusted local server.
+// Loopback detection is shared with the AI client (aiIsLoopbackHost in
+// core/AiApiClient.h) - one authoritative copy so the settings warning and the
+// client's empty-key allowance can never disagree about what "local" means.
+// userinfo, fragments and non-HTTP schemes are still rejected below before
+// the consent prompt.
+
+static bool aiEndpointNeedsHttpWarning(const std::string &url) {
+    if (url.size() < 7) return false;
+    std::string scheme = url.substr(0, 7);
+    for (char &c : scheme)
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (scheme != "http://") return false; // https/other handled by client
+    size_t begin = 7;
+    size_t end = url.find_first_of("/?#", begin);
+    if (end == std::string::npos) end = url.size();
+    std::string authority = url.substr(begin, end - begin);
+    if (authority.empty() || authority.find('@') != std::string::npos)
+        return true;
+    // Strip an optional port. IPv6 literals use brackets.
+    std::string host = authority;
+    if (!host.empty() && host.front() == '[') {
+        size_t close = host.find(']');
+        if (close == std::string::npos) return true;
+        host = host.substr(0, close + 1);
+    } else {
+        size_t colon = host.rfind(':');
+        if (colon != std::string::npos) host.resize(colon);
+    }
+    return !aiIsLoopbackHost(host);
+}
 
 // Split a comma-separated extension list into individual entries.
 // Each entry is returned as a std::wstring including the leading dot.
@@ -85,21 +120,63 @@ static std::wstring joinExts(const std::vector<std::wstring> &exts) {
     return out;
 }
 
-static std::wstring getExePathW() {
-    wchar_t buf[MAX_PATH];
-    GetModuleFileNameW(nullptr, buf, MAX_PATH);
-    return std::wstring(L"\"") + buf + L"\" \"%1\"";
+static bool moduleFilePathW(std::wstring &path) {
+    DWORD capacity = MAX_PATH;
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        std::vector<wchar_t> buf(capacity, L'\0');
+        DWORD n = GetModuleFileNameW(nullptr, buf.data(), capacity);
+        if (n == 0) return false;
+        if (n < capacity) {
+            path.assign(buf.data(), n);
+            return !path.empty();
+        }
+        if (capacity >= 32768) return false;
+        capacity *= 2;
+    }
+    return false;
 }
 
-// Returns the bare executable path without arguments, e.g. "C:\path\Pecia.exe"
+static std::wstring getExePathW() {
+    std::wstring path;
+    if (!moduleFilePathW(path)) return {};
+    return L"\"" + path + L"\" \"%1\"";
+}
 
 // Returns just the exe file name, e.g. "Pecia.exe".
 static std::wstring getExeNameW() {
-    wchar_t buf[MAX_PATH];
-    GetModuleFileNameW(nullptr, buf, MAX_PATH);
-    std::wstring path(buf);
+    std::wstring path;
+    if (!moduleFilePathW(path)) return {};
     size_t pos = path.find_last_of(L"\\/");
     return (pos != std::wstring::npos) ? path.substr(pos + 1) : path;
+}
+
+// Registry values are untrusted, dynamically sized data. Query the required
+// size, verify type and actual byte count, then NUL-terminate the result.
+static bool queryRegString(HKEY hk, const wchar_t *name, std::wstring &out,
+                           DWORD expectedType = REG_SZ) {
+    out.clear();
+    DWORD type = 0, size = 0;
+    LONG rc = RegQueryValueExW(hk, name, nullptr, &type, nullptr, &size);
+    if (rc == ERROR_FILE_NOT_FOUND) return true;   // absent = empty
+    if ((rc != ERROR_SUCCESS && rc != ERROR_MORE_DATA) ||
+        type != expectedType) return false;
+    if (size > 64u << 20) return false;            // defend against absurd data
+    std::vector<BYTE> bytes(size + sizeof(wchar_t), 0);
+    DWORD got = size;
+    rc = RegQueryValueExW(hk, name, nullptr, &type,
+                          size ? bytes.data() : nullptr, &got);
+    if (rc == ERROR_MORE_DATA && got > size && got <= (64u << 20)) {
+        size = got;
+        bytes.assign(static_cast<size_t>(size) + sizeof(wchar_t), 0);
+        got = size;
+        rc = RegQueryValueExW(hk, name, nullptr, &type, bytes.data(), &got);
+    }
+    if (rc != ERROR_SUCCESS || type != expectedType || got > size) return false;
+    const size_t units = got / sizeof(wchar_t);
+    out.assign(reinterpret_cast<const wchar_t *>(bytes.data()), units);
+    while (!out.empty() && out.back() == L'\0') out.pop_back();
+    // A partial trailing WCHAR is malformed; do not expose it to callers.
+    return (got % sizeof(wchar_t)) == 0;
 }
 
 // --- Explorer OpenWithList (first-level "Open with" submenu) ---
@@ -127,22 +204,27 @@ static void addToOpenWithList(const std::wstring &ext, const std::wstring &exeNa
     // letters, and read the current MRUList.
     bool used[26] = {};
     wchar_t existingLetter = 0;
-    wchar_t mruList[64] = {};
-    DWORD mruSz = sizeof(mruList);
-    RegQueryValueExW(hk, L"MRUList", nullptr, nullptr, (LPBYTE)mruList, &mruSz);
+    std::wstring mruList;
+    // An unreadable/oversized/wrong-typed MRUList must not be replaced based
+    // on an empty buffer. Preserve it and only add the exe value itself.
+    const bool mruUsable = queryRegString(hk, L"MRUList", mruList, REG_SZ);
 
     wchar_t nameBuf[64]; DWORD nameSz;
-    wchar_t valBuf[MAX_PATH]; DWORD valSz; DWORD type;
+    std::vector<BYTE> valBuf(32768); DWORD valSz; DWORD type;
     for (int i = 0; ; ++i) {
-        nameSz = sizeof(nameBuf) / sizeof(nameBuf[0]); valSz = sizeof(valBuf);
+        nameSz = sizeof(nameBuf) / sizeof(nameBuf[0]);
+        valSz = static_cast<DWORD>(valBuf.size());
         LONG rc = RegEnumValueW(hk, i, nameBuf, &nameSz, nullptr, &type,
-                                (LPBYTE)valBuf, &valSz);
+                                valBuf.data(), &valSz);
         if (rc == ERROR_MORE_DATA) continue;   // 别人的长值名：跳过，别中断扫描
         if (rc != ERROR_SUCCESS) break;
-        if (nameSz != 1) continue;             // 只认单字母值名（MRUList 等不算）
+        if (nameSz != 1 || valSz % sizeof(wchar_t) != 0) continue;
+        const wchar_t *value = reinterpret_cast<const wchar_t *>(valBuf.data());
+        const size_t units = valSz / sizeof(wchar_t);
+        if (units == 0 || value[units - 1] != L'\0') continue;
         wchar_t ch = nameBuf[0];
         if (ch >= L'a' && ch <= L'z') used[ch - L'a'] = true;
-        if (_wcsicmp(valBuf, exeName.c_str()) == 0) existingLetter = ch;
+        if (_wcsicmp(value, exeName.c_str()) == 0) existingLetter = ch;
     }
 
     // If not listed yet, assign the next free letter and write the value.
@@ -158,8 +240,9 @@ static void addToOpenWithList(const std::wstring &ext, const std::wstring &exeNa
         }
     }
 
-    // Ensure the letter appears in MRUList so Explorer shows it.
-    if (letter && !wcschr(mruList, letter)) {
+    // Ensure the letter appears in MRUList so Explorer shows it. Never rewrite
+    // an unreadable MRUList from an assumed-empty value.
+    if (letter && mruUsable && mruList.find(letter) == std::wstring::npos) {
         std::wstring newMru(mruList);
         newMru += letter;
         RegSetValueExW(hk, L"MRUList", 0, REG_SZ, (const BYTE*)newMru.c_str(),
@@ -173,82 +256,130 @@ static bool regKeyExists(HKEY hive, const wchar_t *subKey, const wchar_t *value 
     LONG ret = RegOpenKeyExW(hive, subKey, 0, KEY_READ | KEY_WOW64_64KEY, &hk);
     if (ret != ERROR_SUCCESS) return false;
     if (!value) { RegCloseKey(hk); return true; }
-    wchar_t buf[2] = { 0 };
-    DWORD sz = sizeof(buf);
-    ret = RegQueryValueExW(hk, value, nullptr, nullptr, (LPBYTE)buf, &sz);
+    DWORD type = 0, sz = 0;
+    ret = RegQueryValueExW(hk, value, nullptr, &type, nullptr, &sz);
     RegCloseKey(hk);
-    return ret == ERROR_SUCCESS;
+    // Existence, not content: any successfully queried value (including an
+    // empty REG_SZ or a large value) is present. ERROR_MORE_DATA also proves
+    // existence; the old fixed 2-byte buffer reported it as missing.
+    return ret == ERROR_SUCCESS || ret == ERROR_MORE_DATA;
 }
 
 // Apply / remove the "New > Text Document" shell entry.
+//
+// Ownership rule (audit P2-36): a pre-existing NullFile or FriendlyTypeName
+// cannot be attributed to Pecia. Enabling must not overwrite them; disabling
+// must not delete them. New installations write a companion marker and only
+// remove values whose data still matches what Pecia wrote. We never touch
+// .txt's default ProgID: forcing "txtfile" can steal a real association.
+static const wchar_t *kShellNewOwnerValue = L"PeciaOwner";
+static const wchar_t *kFriendlyValue = L"Text Document";
+static const wchar_t *kFriendlyOwnerValue = L"Pecia.TextDocument.v1";
+
 static void applyNewTxtRegistry(bool doNewTxt) {
     auto regWrite = [&](DWORD sam) {
         if (doNewTxt) {
-            HKEY hk;
-
-            // Keep .txt ProgID as txtfile (don't override with Pecia.txt)
-            if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Classes\\.txt", 0, nullptr,
-                                REG_OPTION_NON_VOLATILE, KEY_WRITE | sam, nullptr, &hk, nullptr) == ERROR_SUCCESS) {
-                RegSetValueExW(hk, nullptr, 0, REG_SZ, (const BYTE*)L"txtfile",
-                               sizeof(L"txtfile"));  // includes null terminator, in bytes
+            HKEY hk = nullptr;
+            const wchar_t *shellNewPath = L"Software\\Classes\\.txt\\ShellNew";
+            if (RegCreateKeyExW(HKEY_CURRENT_USER, shellNewPath, 0, nullptr,
+                                REG_OPTION_NON_VOLATILE, KEY_READ | KEY_WRITE | sam,
+                                nullptr, &hk, nullptr) == ERROR_SUCCESS) {
+                // Only create NullFile when it is absent. If another owner's
+                // value exists or its type/content cannot be read, leave it
+                // and its ownership untouched.
+                std::wstring existing;
+                DWORD type = 0, size = 0;
+                LONG rc = RegQueryValueExW(hk, L"NullFile", nullptr, &type,
+                                           nullptr, &size);
+                const bool absent = rc == ERROR_FILE_NOT_FOUND;
+                std::wstring owner;
+                const bool oursAlready = queryRegString(
+                    hk, kShellNewOwnerValue, owner) && owner == L"Pecia.v1";
+                const bool readableEmpty = rc == ERROR_SUCCESS &&
+                    queryRegString(hk, L"NullFile", existing, REG_SZ) &&
+                    existing.empty();
+                if (absent) {
+                    RegSetValueExW(hk, L"NullFile", 0, REG_SZ,
+                                   reinterpret_cast<const BYTE *>(L""),
+                                   sizeof(wchar_t));
+                    RegSetValueExW(hk, kShellNewOwnerValue, 0, REG_SZ,
+                                   reinterpret_cast<const BYTE *>(L"Pecia.v1"),
+                                   sizeof(L"Pecia.v1"));
+                } else if (readableEmpty && oursAlready) {
+                    // Repair only our own missing/damaged marker state.
+                    RegSetValueExW(hk, kShellNewOwnerValue, 0, REG_SZ,
+                                   reinterpret_cast<const BYTE *>(L"Pecia.v1"),
+                                   sizeof(L"Pecia.v1"));
+                }
+                // A pre-existing unmarked NullFile belongs to another owner:
+                // neither overwrite it nor claim ownership.
                 RegCloseKey(hk);
             }
-            // Add ShellNew\NullFile (standard way, Command causes issues)
-            if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Classes\\.txt\\ShellNew", 0, nullptr,
-                                REG_OPTION_NON_VOLATILE, KEY_WRITE | sam, nullptr, &hk, nullptr) == ERROR_SUCCESS) {
-                RegSetValueExW(hk, L"NullFile", 0, REG_SZ, (const BYTE*)L"", 2);
-                RegCloseKey(hk);
-            }
 
-            // Update the ShellNew cache so Explorer picks up the change immediately.
+            // Update Explorer's disposable ShellNew class cache only after a
+            // successful read. An unreadable value is left alone.
             if (RegCreateKeyExW(HKEY_CURRENT_USER,
                     L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Discardable\\PostSetup\\ShellNew",
-                    0, nullptr, REG_OPTION_NON_VOLATILE, KEY_WRITE | sam, nullptr, &hk, nullptr) == ERROR_SUCCESS) {
-                // Read existing Classes value, append ".txt"
-                wchar_t buf[4096] = {};
-                DWORD sz = sizeof(buf);
-                RegQueryValueExW(hk, L"Classes", nullptr, nullptr, (LPBYTE)buf, &sz);
-                std::wstring classes(buf, sz / 2);
-                // Remove trailing nulls
-                while (!classes.empty() && classes.back() == L'\0') classes.pop_back();
-                if (classes.find(L".txt") == std::wstring::npos) {
+                    0, nullptr, REG_OPTION_NON_VOLATILE, KEY_READ | KEY_WRITE | sam,
+                    nullptr, &hk, nullptr) == ERROR_SUCCESS) {
+                std::wstring classes;
+                if (queryRegString(hk, L"Classes", classes, REG_SZ) &&
+                    classes.find(L".txt") == std::wstring::npos) {
                     if (!classes.empty()) classes += L" ";
                     classes += L".txt";
+                    RegSetValueExW(hk, L"Classes", 0, REG_SZ,
+                                   reinterpret_cast<const BYTE *>(classes.c_str()),
+                                   static_cast<DWORD>((classes.size() + 1) * sizeof(wchar_t)));
                 }
-                RegSetValueExW(hk, L"Classes", 0, REG_SZ, (const BYTE*)classes.c_str(),
-                               (DWORD)((classes.size() + 1) * sizeof(wchar_t)));
                 RegCloseKey(hk);
             }
 
-            // Override txtfile's FriendlyTypeName. HKLM has a malformed value
-            // "txt.file" (set by some other app) which makes new files named
-            // "新建 txt.file.txt". HKCU overrides HKLM, but the override
-            // value must NOT be empty - an empty FriendlyTypeName makes
-            // Explorer silently drop the "New" menu entry. Use a plain
-            // ASCII string so the new file name is "新建 Text Document.txt"
-            // regardless of system language (resource strings like
-            // "@notepad.exe,-123" can render as garbled text on some systems).
-            if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Classes\\txtfile", 0, nullptr,
-                                REG_OPTION_NON_VOLATILE, KEY_WRITE | sam, nullptr, &hk, nullptr) == ERROR_SUCCESS) {
-                const wchar_t *kFriendly = L"Text Document";
-                RegSetValueExW(hk, L"FriendlyTypeName", 0, REG_SZ,
-                               (const BYTE*)kFriendly,
-                               (DWORD)((wcslen(kFriendly) + 1) * sizeof(wchar_t)));
+            if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Classes\\txtfile",
+                                0, nullptr, REG_OPTION_NON_VOLATILE,
+                                KEY_READ | KEY_WRITE | sam, nullptr, &hk,
+                                nullptr) == ERROR_SUCCESS) {
+                DWORD type = 0, size = 0;
+                LONG rc = RegQueryValueExW(hk, L"FriendlyTypeName", nullptr,
+                                           &type, nullptr, &size);
+                if (rc == ERROR_FILE_NOT_FOUND) {
+                    RegSetValueExW(hk, L"FriendlyTypeName", 0, REG_SZ,
+                                   reinterpret_cast<const BYTE *>(kFriendlyValue),
+                                   static_cast<DWORD>((wcslen(kFriendlyValue) + 1) * sizeof(wchar_t)));
+                    RegSetValueExW(hk, kFriendlyOwnerValue, 0, REG_SZ,
+                                   reinterpret_cast<const BYTE *>(L"1"),
+                                   sizeof(wchar_t) * 2);
+                }
                 RegCloseKey(hk);
             }
         } else {
-            // Cleanup: remove only our own ShellNew\NullFile value; the key
-            // and any values from other apps must survive (they may own the
-            // "New" entry for .txt too).
-            RegDeleteKeyValueW(HKEY_CURRENT_USER, L"Software\\Classes\\.txt\\ShellNew", L"NullFile");
-            HKEY hk;
-            if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Classes\\.txt", 0, KEY_SET_VALUE | sam, &hk) == ERROR_SUCCESS) {
-                RegSetValueExW(hk, nullptr, 0, REG_SZ, (const BYTE*)L"txtfile",
-                               sizeof(L"txtfile"));  // includes null terminator, in bytes
+            HKEY hk = nullptr;
+            if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Classes\\.txt\\ShellNew",
+                              0, KEY_READ | KEY_SET_VALUE | sam, &hk) == ERROR_SUCCESS) {
+                std::wstring owner, nullFile;
+                const bool owned = queryRegString(hk, kShellNewOwnerValue, owner) &&
+                                   owner == L"Pecia.v1";
+                const bool knownNull = queryRegString(hk, L"NullFile", nullFile) &&
+                                       nullFile.empty();
+                if (owned && knownNull) {
+                    RegDeleteValueW(hk, L"NullFile");
+                    RegDeleteValueW(hk, kShellNewOwnerValue);
+                }
                 RegCloseKey(hk);
             }
-            // Remove our FriendlyTypeName override so HKLM's value is used again.
-            RegDeleteKeyValueW(HKEY_CURRENT_USER, L"Software\\Classes\\txtfile", L"FriendlyTypeName");
+            if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Classes\\txtfile",
+                              0, KEY_READ | KEY_SET_VALUE | sam, &hk) == ERROR_SUCCESS) {
+                DWORD ownerType = 0, ownerSize = 0;
+                LONG ownerRc = RegQueryValueExW(hk, kFriendlyOwnerValue, nullptr,
+                                                &ownerType, nullptr, &ownerSize);
+                std::wstring friendly;
+                if (ownerRc == ERROR_SUCCESS && ownerType == REG_SZ &&
+                    queryRegString(hk, L"FriendlyTypeName", friendly) &&
+                    friendly == kFriendlyValue) {
+                    RegDeleteValueW(hk, L"FriendlyTypeName");
+                    RegDeleteValueW(hk, kFriendlyOwnerValue);
+                }
+                RegCloseKey(hk);
+            }
         }
     };
 
@@ -275,6 +406,8 @@ static void applyNewTxtRegistry(bool doNewTxt) {
 static void applyOpenWithRegistry(const std::wstring &openWithExts) {
     std::wstring exeCmd = getExePathW();
     std::wstring exeName = getExeNameW();
+    // Never register an empty/truncated command after module-path failure.
+    if (exeCmd.empty() || exeName.empty()) return;
     std::vector<std::wstring> exts = splitExts(openWithExts);
 
     auto regWrite = [&](DWORD sam) {
@@ -613,7 +746,23 @@ SettingsDialog::SettingsDialog(int w, int h, const char *title, const Theme *the
     y += rowH + 6;
 
     new Fl_Box(FL_NO_BOX, rowMargin, y, labelW, rowH, I18n::get("ai.key"));
-    m_aiKey = new ThemedInput(rowMargin + labelW, y, ctrlW, rowH, inkTone);
+    const int showKeyW = 64;
+    const int keyGap = 6;
+    m_aiKey = new ThemedInput(rowMargin + labelW, y,
+                              ctrlW - showKeyW - keyGap, rowH, inkTone);
+    m_aiKey->type(FL_SECRET_INPUT);
+    m_aiKeyShow = new HoverButton(rowMargin + labelW + m_aiKey->w() + keyGap,
+                                  y, showKeyW, rowH,
+                                  I18n::get("ai.show"));
+    // Match the other HoverButtons (OK/Cancel): same themed face, hover and
+    // press feedback. Previously it kept FLTK's default grey, standing out.
+    m_aiKeyShow->color(theme ? theme->colors().background2 : FL_BACKGROUND2_COLOR);
+    m_aiKeyShow->selection_color(theme ? theme->colors().highlight1 : FL_SELECTION_COLOR);
+    if (auto *hb = dynamic_cast<HoverButton *>(m_aiKeyShow))
+        hb->setPressColor(theme ? theme->colors().highlight2 : 0);
+    m_aiKeyShow->callback(cbToggleAiKeyVisible, this);
+    m_aiKeyShow->labelsize(uiFontSize);
+    m_aiKeyShow->labelcolor(theme ? theme->colors().text1 : FL_BLACK);
     y += rowH + 6;
 
     // Context depth (r042d): in conversation turns; the chat pane converts
@@ -804,6 +953,8 @@ void SettingsDialog::loadFrom(const Config &cfg) {
     char aiBuf[512];
     cfg.getAiEndpoint(aiBuf, sizeof(aiBuf), "");
     m_aiEndpoint->value(aiBuf);
+    m_aiHttpAcceptedEndpoint = aiEndpointNeedsHttpWarning(aiBuf)
+        ? aiBuf : "";
     cfg.getAiModel(aiBuf, sizeof(aiBuf), "");
     m_aiModel->value(aiBuf);
     cfg.getAiKey(aiBuf, sizeof(aiBuf), "");
@@ -814,7 +965,64 @@ void SettingsDialog::loadFrom(const Config &cfg) {
     m_aiContext->value(ctxBuf);
 }
 
-bool SettingsDialog::saveTo(Config &cfg) const {
+bool SettingsDialog::confirmAiHttpIfNeeded() {
+    const std::string ep = m_aiEndpoint && m_aiEndpoint->value()
+        ? m_aiEndpoint->value() : "";
+    if (!aiEndpointNeedsHttpWarning(ep)) return true;
+    if (m_aiHttpAcceptedEndpoint == ep) return true;
+    if (ui::g_smokeMode) {
+        m_aiHttpAcceptedEndpoint = ep;
+        return true;
+    }
+    const bool chinese = strncmp(I18n::currentCode(), "zh", 2) == 0;
+    const char *title = chinese ? "不安全的 AI 连接" : "Insecure AI connection";
+    const char *message = chinese
+        ? "该 API 地址不是本机回环地址，却使用明文 HTTP。\nAPI Key 和对话内容可能被网络中的其他方读取或篡改。\n\n仍要保存并使用吗？"
+        : "This non-loopback API endpoint uses plain HTTP.\nThe API key and conversation may be read or modified on the network.\n\nSave and use it anyway?";
+    const char *yes = chinese ? "仍然使用" : "Use anyway";
+    const char *no = chinese ? "返回修改" : "Go back";
+    ConfirmDialog confirm(title, message, yes, no, nullptr,
+                          m_theme, m_uiFontSize);
+    if (confirm.run() != 0) return false;
+    m_aiHttpAcceptedEndpoint = ep;
+    return true;
+}
+
+bool SettingsDialog::confirmShellNewIfNeeded() {
+    const bool requested = m_integNewTxt && m_integNewTxt->value() != 0;
+    if (requested == m_initialNewTxt || m_shellNewAccepted) return true;
+    HKEY hk = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER,
+                      L"Software\\Classes\\.txt\\ShellNew", 0,
+                      KEY_READ | KEY_WOW64_64KEY, &hk) != ERROR_SUCCESS)
+        return true; // absent: Pecia may create its own marked values
+    std::wstring owner;
+    const bool ours = queryRegString(hk, kShellNewOwnerValue, owner) &&
+                      owner == L"Pecia.v1";
+    RegCloseKey(hk);
+    const bool hasNull = regKeyExists(
+        HKEY_CURRENT_USER, L"Software\\Classes\\.txt\\ShellNew", L"NullFile");
+    if (ours || !hasNull) return true;
+
+    if (ui::g_smokeMode) {
+        m_shellNewAccepted = true;
+        return true;
+    }
+    const bool chinese = strncmp(I18n::currentCode(), "zh", 2) == 0;
+    ConfirmDialog confirm(
+        chinese ? "新建文本文档" : "New Text Document",
+        chinese
+            ? "系统中已存在其他程序创建的 .txt 新建菜单值。\nPecia 不会覆盖或删除这些值；继续也只会保留它们。\n\n是否继续？"
+            : "An existing .txt New-menu value belongs to another program.\nPecia will not overwrite or remove it; continuing leaves it unchanged.\n\nContinue anyway?",
+        chinese ? "继续" : "Continue",
+        chinese ? "取消" : "Cancel", nullptr, m_theme, m_uiFontSize);
+    if (confirm.run() != 0) return false;
+    m_shellNewAccepted = true;
+    return true;
+}
+
+bool SettingsDialog::saveTo(Config &cfg) {
+    if (!confirmAiHttpIfNeeded() || !confirmShellNewIfNeeded()) return false;
     bool changed = false;
 
     // Tab width: 2 / 4 / 8 only. We always write back the chosen value
@@ -906,6 +1114,7 @@ bool SettingsDialog::saveTo(Config &cfg) const {
     // and forcing .txt back to txtfile even when nothing was edited.
     if (newTxt != m_initialNewTxt) {
         applyNewTxtRegistry(newTxt);
+        m_initialNewTxt = newTxt;
         // Mark changed so the caller refreshes things even if only the
         // registry was updated (the INI value itself is unchanged).
         changed = true;
@@ -962,7 +1171,10 @@ bool SettingsDialog::saveTo(Config &cfg) const {
         char aiCur[512];
         const std::string ep = trim(m_aiEndpoint->value());
         cfg.getAiEndpoint(aiCur, sizeof(aiCur), "");
-        if (ep != aiCur) { cfg.setAiEndpoint(ep.c_str()); changed = true; }
+        if (ep != aiCur) {
+            cfg.setAiEndpoint(ep.c_str());
+            changed = true;
+        }
         const std::string md = trim(m_aiModel->value());
         cfg.getAiModel(aiCur, sizeof(aiCur), "");
         if (md != aiCur) { cfg.setAiModel(md.c_str()); changed = true; }
@@ -1031,7 +1243,10 @@ bool SettingsDialog::runModal() {
 void SettingsDialog::cbOk(Fl_Widget * /*w*/, void *data) {
     SettingsDialog *self = static_cast<SettingsDialog *>(data);
     if (!self) return;
-    // Stash a "true" flag so runModal() knows we accepted.
+    // Confirm before hiding: "Go back"/Cancel must leave the options dialog
+    // open and saveTo() must not write a partially accepted settings page.
+    if (!self->confirmAiHttpIfNeeded() ||
+        !self->confirmShellNewIfNeeded()) return;
     self->user_data(reinterpret_cast<void *>((intptr_t)1));
     self->hide();
 }
@@ -1041,6 +1256,18 @@ void SettingsDialog::cbCancel(Fl_Widget * /*w*/, void *data) {
     if (!self) return;
     self->user_data(reinterpret_cast<void *>((intptr_t)0));
     self->hide();
+}
+
+void SettingsDialog::cbToggleAiKeyVisible(Fl_Widget *, void *data) {
+    auto *self = static_cast<SettingsDialog *>(data);
+    if (!self || !self->m_aiKey || !self->m_aiKeyShow) return;
+    const bool reveal = self->m_aiKey->type() == FL_SECRET_INPUT;
+    self->m_aiKey->type(reveal ? FL_NORMAL_INPUT : FL_SECRET_INPUT);
+    self->m_aiKeyShow->copy_label(reveal
+        ? I18n::get("ai.hide")
+        : I18n::get("ai.show"));
+    self->m_aiKey->redraw();
+    self->m_aiKeyShow->redraw();
 }
 
 // ---------------------------------------------------------------------------

@@ -9,6 +9,7 @@
 #include "ui/NativeSubclass.h"
 #include "ui/Layout.h"
 #include "ToolChrome.h"
+#include "core/OpLog.h"
 
 #include <FL/Fl.H>
 #include <FL/fl_draw.H>
@@ -35,40 +36,52 @@ namespace {
 // shows up late".
 static LRESULT WINAPI dialogShadowProc(HWND hwnd, UINT msg, WPARAM wp,
                                        LPARAM lp) {
-    switch (msg) {
-    case WM_WINDOWPOSCHANGED:
-    case WM_SHOWWINDOW: {
-        LRESULT ret = nativeSubclass::forward(hwnd, dialogShadowProc, msg, wp, lp);
-        windowShadow::sync(fl_find(hwnd));
-        return ret;
-    }
-    case WM_NCACTIVATE:
-        // 激活变化也同步一次阴影:tool/main 窗口都有各自的 NCACTIVATE 处理,
-        // modal 原本没有——首次打开若 attach 期 z 序/显示竞态输给了 DWM,
-        // 这里是事件驱动的自愈点(不依赖用户点击)。
-        windowShadow::sync(fl_find(hwnd));
-        break;
-    case WM_DESTROY:
-    case WM_NCDESTROY:
-        windowShadow::detachHwnd(reinterpret_cast<void *>(hwnd));
-        nativeSubclass::detachAll(hwnd);
-        break;
+    try {
+        switch (msg) {
+        case WM_WINDOWPOSCHANGED:
+        case WM_SHOWWINDOW: {
+            LRESULT ret = nativeSubclass::forward(hwnd, dialogShadowProc, msg, wp, lp);
+            windowShadow::sync(fl_find(hwnd));
+            return ret;
+        }
+        case WM_NCACTIVATE:
+            // 激活变化也同步一次阴影:tool/main 窗口都有各自的 NCACTIVATE 处理,
+            // modal 原本没有——首次打开若 attach 期 z 序/显示竞态输给了 DWM,
+            // 这里是事件驱动的自愈点(不依赖用户点击)。
+            windowShadow::sync(fl_find(hwnd));
+            break;
+        case WM_DESTROY:
+        case WM_NCDESTROY: {
+            // Forward while this proc and the FLTK original are still in the
+            // chain; removing the chain first would forward to DefWindowProc.
+            WNDPROC next = nativeSubclass::below(hwnd, dialogShadowProc);
+            LRESULT ret = next
+                ? CallWindowProcW(next, hwnd, msg, wp, lp)
+                : DefWindowProcW(hwnd, msg, wp, lp);
+            windowShadow::detachHwnd(reinterpret_cast<void *>(hwnd));
+            nativeSubclass::detachAll(hwnd);
+            return ret;
+        }
 
-    // Repaint the 1px border + arcs on top of the client area. draw() paints
-    // them last, but draw() only runs when the WINDOW is damaged - a hover on
-    // one of the dialog's buttons repaints that button alone and leaves the
-    // arcs bitten out (measured 2026-10-22). Forwarding first means FLTK has
-    // already blitted its offscreen buffer.
-    case WM_PAINT: {
-        LRESULT ret = nativeSubclass::forward(hwnd, dialogShadowProc, msg, wp, lp);
-        Fl_Window *win = fl_find(hwnd);
-        if (win)
-            windowChrome::paintNonClientFrame(
-                win, windowChrome::windowBorderColour(win));
-        return ret;
+        // Repaint the 1px border + arcs on top of the client area. draw() paints
+        // them last, but draw() only runs when the WINDOW is damaged - a hover on
+        // one of the dialog's buttons repaints that button alone and leaves the
+        // arcs bitten out (measured 2026-10-22). Forwarding first means FLTK has
+        // already blitted its offscreen buffer.
+        case WM_PAINT: {
+            LRESULT ret = nativeSubclass::forward(hwnd, dialogShadowProc, msg, wp, lp);
+            Fl_Window *win = fl_find(hwnd);
+            if (win)
+                windowChrome::paintNonClientFrame(
+                    win, windowChrome::windowBorderColour(win));
+            return ret;
+        }
+        }
+        return nativeSubclass::forward(hwnd, dialogShadowProc, msg, wp, lp);
+    } catch (...) {
+        opLog("dialogShadowProc: unknown exception msg=%u", msg);
+        return 0;
     }
-    }
-    return nativeSubclass::forward(hwnd, dialogShadowProc, msg, wp, lp);
 }
 #endif
 
@@ -171,18 +184,22 @@ const Theme &DialogBase::retheme(const Config &cfg) {
 // One-shot follow-up for show(): unconditionally re-sync the outer glow once
 // the event loop runs, and give modal dialogs their first activation.
 void DialogBase::firstFrameFixCb(void *data) {
-    auto *self = static_cast<DialogBase *>(data);
-    if (!self || !self->shown()) return;
-    windowShadow::sync(self);
+    try {
+        auto *self = static_cast<DialogBase *>(data);
+        if (!self || !self->shown()) return;
+        windowShadow::sync(self);
 #if defined(_WIN32)
-    // SW_SHOWNOACTIVATE leaves a modal dialog unactivated; the first user
-    // click was the only thing that ever activated it (and with it the first
-    // WM_PAINT / WM_WINDOWPOSCHANGED storm that healed the frame). Activate
-    // here instead, like the tool windows do in fixToolTaskbarCb.
-    if (self->m_mode == ModalDialog) {
-        if (HWND hwnd = fl_xid(self)) SetForegroundWindow(hwnd);
-    }
+        // SW_SHOWNOACTIVATE leaves a modal dialog unactivated; the first user
+        // click was the only thing that ever activated it (and with it the first
+        // WM_PAINT / WM_WINDOWPOSCHANGED storm that healed the frame). Activate
+        // here instead, like the tool windows do in fixToolTaskbarCb.
+        if (self->m_mode == ModalDialog) {
+            if (HWND hwnd = fl_xid(self)) SetForegroundWindow(hwnd);
+        }
 #endif
+    } catch (...) {
+        opLog("DialogBase::firstFrameFixCb: unknown exception");
+    }
 }
 
 void DialogBase::setCaptionButtons(int mask) {
@@ -287,21 +304,25 @@ void DialogBase::applyToolChrome() {
 // window from the taskbar; on a first-launch race the one-shot apply in
 // setupToolChrome can be lost before the taskbar sees a WM_ACTIVATE.
 void DialogBase::fixToolTaskbarCb(void *data) {
-    auto *self = static_cast<DialogBase *>(data);
-    if (!self) return;
+    try {
+        auto *self = static_cast<DialogBase *>(data);
+        if (!self) return;
 #if defined(_WIN32)
-    HWND hwnd = fl_xid(self);
-    if (!hwnd) return;
-    LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-    ex &= ~WS_EX_TOOLWINDOW;
-    ex |= WS_EX_APPWINDOW;
-    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex);
-    SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
-                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER |
-                 SWP_NOACTIVATE | SWP_FRAMECHANGED);
-    windowChrome::refreshRoundedCorners(self);
-    SetForegroundWindow(hwnd);
+        HWND hwnd = fl_xid(self);
+        if (!hwnd) return;
+        LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        ex &= ~WS_EX_TOOLWINDOW;
+        ex |= WS_EX_APPWINDOW;
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex);
+        SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER |
+                     SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        windowChrome::refreshRoundedCorners(self);
+        SetForegroundWindow(hwnd);
 #endif
+    } catch (...) {
+        opLog("DialogBase::fixToolTaskbarCb: unknown exception");
+    }
 }
 
 void DialogBase::draw() {

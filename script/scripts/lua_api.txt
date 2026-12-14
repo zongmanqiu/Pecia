@@ -162,7 +162,7 @@ win:open("path-or-url")       -- 默认程序打开 / open with default handler
 rex 库提供完整的 PCRE2 正则能力。编译时启用 UTF-8 + UCP 模式，支持中文。
 与 Textus 项目的 rex 库完全兼容。
 
-rex.version()                 -- 返回 PCRE2 版本号字符串（如 "10.47"）
+rex.version()                 -- 返回 PCRE2 版本号字符串（如 "10.49"）
                               -- / returns PCRE2 version string
 
 rex.find(subject, pattern, init?) → from, to, cap1, cap2, ...
@@ -280,11 +280,14 @@ pecia.doc_reveal(pos)                 -- 滚动到指定字节位置（不改文
 写入 / Write（仅预览锁定或只读文件时一律返回 perm_denied）
 --------------------------------------------------
 pecia.doc_apply_edit(old_text, new_text, anchor?, start?)
-                              -- anchor=唯一上下文串定位（不唯一则报错）；
-                              -- 或 start=字节偏移；old_text 必须逐字命中
+                              -- anchor=从 old_text 起点开始的唯一上下文串定位
+                              --（anchor 必须把 old_text 作为开头，且全文只出现一次；
+                              --  不能只给 old_text 前/后的独立片段，否则报 not_found）；
+                              -- 或 start=字节偏移；old_text 必须在该位置逐字命中
 pecia.doc_replace_all(search, replace)  -- 纯文本全替换，返回处数
-pecia.doc_save()              -- 保存活动文档（未命名会弹另存为）
-pecia.doc_open(path)          -- 打开文件（可能触发保存提示）
+pecia.doc_save()              -- 保存活动文档；未命名返回 no_path，不弹另存为
+pecia.doc_open(path)          -- 打开文件；当前有未保存修改时返回 unsaved_changes，
+                              -- 不弹保存提示，调用方应先保存或显式放弃修改
 pecia.doc_new()               -- 新建空标签页
 pecia.tab_switch(index)       -- 切换标签（0-based）
 
@@ -315,8 +318,9 @@ pecia.console_show()          -- 把草稿开成一个普通编辑器标签给�
 pecia.script_save(name, group?, overwrite?)
                               -- 把控制台编辑区存为 script/<group>/<name>.lua
                               -- 并刷新脚本栏；重名默认拒绝，overwrite=true 才覆盖
-pecia.ai_send(text)           -- 把文本作为用户消息追加进内置 AI 对话
-pecia.ai_get()                -- 内置 AI 对话最近一条 assistant 回复（无则 ""）
+pecia.ai_send(text)           -- 把文本作为用户消息追加进内置 AI 对话；返回该消息的字节 offset（供 ai_get 等待本问回复）
+pecia.ai_get(after?)          -- 内置 AI 对话回复；不给 after 时=最近一条（无则 ""）
+                              -- 给 after（ai_send 返回的 offset）时只认该 offset 之后的回复（还没到返回 ""），可轮询等这一问的答案
 
 界面量测 / UI（m025：脚本弹出的对话框必须"看得见"，自动化门禁才能回归界面）
 --------------------------------------------------

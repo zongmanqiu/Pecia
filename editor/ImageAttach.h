@@ -90,4 +90,9 @@ bool writePngBgra(const std::wstring &path, int width, int height,
 std::wstring widen(const std::string &utf8);
 std::string narrow(const std::wstring &wide);
 
+// Same byte-for-byte file content (size followed by chunk comparison), used
+// before an existing attachment is reused. Any read error returns false, so
+// callers never reuse a file based on size alone. Exposed for regression.
+bool filesHaveIdenticalContent(const std::wstring &a, const std::wstring &b);
+
 } // namespace image_attach

@@ -28,6 +28,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <functional>
 #include <string>
 
@@ -90,7 +91,9 @@ using DownloadProgress = std::function<void(long long received, long long total)
 // file APIs so Chinese paths work. Returns true on success.
 // `progress` is optional and may be an empty std::function.
 bool downloadFile(const std::string &url, const std::string &savePathUtf8,
-                  DownloadProgress progress = nullptr);
+                  DownloadProgress progress = nullptr,
+                  const std::atomic<bool> *cancelFlag = nullptr,
+                  std::string *error = nullptr);
 
 // Write pecia_update.bat into exeDir. When run (after the app exits) it
 // kills Pecia, extracts the zip, robocopies over the install, restarts, and

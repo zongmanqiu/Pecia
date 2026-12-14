@@ -4,7 +4,9 @@
 // configured interval (0 = manual only) and follows the active tab.
 #include "MainWindow.h"
 #include "core/Config.h"
+#include "core/EncodingCore.h"
 #include "core/I18n.h"
+#include "core/OpLog.h"
 #include "core/UiBridge.h"
 #include "editor/Document.h"
 #include "editor/Editor.h"
@@ -168,9 +170,16 @@ std::string MainWindow::activeDocumentText() const
     if (idx < 0 || idx >= (int)m_tabsList.size()) return {};
     const Tab &t = m_tabsList[idx];
     if (!t.doc || !t.doc->buffer()) return {};
-    const char *text = t.doc->buffer()->text();
+    Fl_Text_Buffer *buffer = t.doc->buffer();
+    const int length = buffer->length();
+    if (length <= 0) return {};
+    const char *text = buffer->text();
     if (!text) return {};
-    std::string s(text);
+    // text() is NUL-terminated but may also contain embedded NULs when a host
+    // operation inserted an explicit-length range. The buffer length is the
+    // authoritative content size; constructing from char* would truncate the
+    // preview, outline and standalone export at the first NUL.
+    std::string s(text, static_cast<size_t>(length));
     free((void *)text);
     return s;
 }
@@ -607,13 +616,19 @@ void MainWindow::destroyPreviewCb(void *data)
 {
     auto *win = static_cast<MainWindow *>(data);
     if (!win) return;
-    win->m_tocLabels.clear();
-    win->m_tocLevels.clear();
-    win->m_tocIds.clear();
-    win->shutdownPreview();
-    // 释放 mmdr FFI 的全局字体索引缓存 + 内存精简
-    mmdr_fontdb_clear();
-    win->scheduleTrimSoon();
+    // Red line 6: timer callback around a teardown path - never let an
+    // exception escape into the event loop (fastfail, no dump).
+    try {
+        win->m_tocLabels.clear();
+        win->m_tocLevels.clear();
+        win->m_tocIds.clear();
+        win->shutdownPreview();
+        // 释放 mmdr FFI 的全局字体索引缓存 + 内存精简
+        mmdr_fontdb_clear();
+        win->scheduleTrimSoon();
+    } catch (...) {
+        opLog("destroyPreviewCb: swallowed exception");
+    }
 }
 
 void MainWindow::cbRefreshPreview(Fl_Widget *w, void *data)
@@ -751,9 +766,16 @@ void MainWindow::autoRefreshLoopCb(void *data)
     // 仅预览（纯阅读）状态不自动刷新：编辑区不可见，用户既读不到也改不了
     // 源码，定时重渲染纯属白烧 CPU（大文档尤其明显）。这是全局唯一的例外
     // ——分屏预览下仍照常按档位刷新。手动 Ctrl+R 不受影响。
-    if (win->m_previewActive && !win->m_previewOnly && win->m_preview &&
-        win->m_preview->view()->visible() && !minimized) {
-        win->refreshPreview();
+    // Red line 6: timer callback; refreshPreview() renders Markdown (alloc,
+    // parse, FFI) and an escaping exception would fastfail the process.
+    // Re-arm below runs even on failure so preview stays recoverable.
+    try {
+        if (win->m_previewActive && !win->m_previewOnly && win->m_preview &&
+            win->m_preview->view()->visible() && !minimized) {
+            win->refreshPreview();
+        }
+    } catch (...) {
+        opLog("autoRefreshLoopCb: swallowed exception");
     }
 
     // 固定间隔续期：与输入无关，永远按档位循环
@@ -802,17 +824,10 @@ void MainWindow::refreshPreview(bool force)
     // 公式/meimaid/本地图片拷贝/HTML 的统一输出）
     std::string buildDir = m_tempRootOverride;
     if (buildDir.empty()) {
-        wchar_t exePathW[MAX_PATH];
-        if (GetModuleFileNameW(NULL, exePathW, MAX_PATH)) {
-            int n = WideCharToMultiByte(CP_UTF8, 0, exePathW, -1, nullptr, 0, nullptr, nullptr);
-            if (n > 0) {
-                buildDir.assign(n - 1, '\0');
-                WideCharToMultiByte(CP_UTF8, 0, exePathW, -1, &buildDir[0], n, nullptr, nullptr);
-                auto pos = buildDir.find_last_of("/\\");
-                if (pos != std::string::npos) buildDir = buildDir.substr(0, pos);
-                buildDir += "\\temp";
-            }
-        }
+        // pathutil::exeDir() uses length-sized conversion and does not
+        // truncate installation paths longer than MAX_PATH.
+        buildDir = pathutil::exeDir();
+        if (!buildDir.empty()) buildDir += "\\temp";
     }
     if (!buildDir.empty()) {
         // 文档名（未命名用 untitled），作为预览子目录前缀
@@ -898,18 +913,23 @@ void MainWindow::scrollSyncCb(void *data)
     auto *win = static_cast<MainWindow *>(data);
     if (!win || !win->m_scrollSyncArmed) return;
 
-    // 编辑区滚动比例
-    Tab *tab = win->activeTab();
-    if (tab && tab->editor) {
-        float ratio = tab->editor->verticalScrollRatio();
-        int key = (int)(ratio * 10000.0f);
-        if (key != win->m_lastEditorScroll) {
-            win->m_lastEditorScroll = key;
-            if (win->m_preview && win->m_preview->hasContent()) {
-                const int target = (int)(ratio * (float)win->m_preview->scrollRange());
-                win->m_preview->view()->scroll_to(target);
+    // Red line 6: timer callback - swallow exceptions (no fastfail).
+    try {
+        // 编辑区滚动比例
+        Tab *tab = win->activeTab();
+        if (tab && tab->editor) {
+            float ratio = tab->editor->verticalScrollRatio();
+            int key = (int)(ratio * 10000.0f);
+            if (key != win->m_lastEditorScroll) {
+                win->m_lastEditorScroll = key;
+                if (win->m_preview && win->m_preview->hasContent()) {
+                    const int target = (int)(ratio * (float)win->m_preview->scrollRange());
+                    win->m_preview->view()->scroll_to(target);
+                }
             }
         }
+    } catch (...) {
+        opLog("scrollSyncCb: swallowed exception");
     }
     if (win->m_scrollSyncArmed) {
         Fl::add_timeout(0.15, scrollSyncCb, win);
@@ -1118,6 +1138,8 @@ void MainWindow::openPreviewInBrowser()
         ShellExecuteW(NULL, L"open", widen(path).c_str(), NULL, NULL, SW_SHOWNORMAL);
         if (remoteLeft > 0) {
             char msg[512];
+            // The translation is DATA (%s), never the format string: a
+            // stray '%' in a customized language file must not be varargs UB.
             std::snprintf(msg, sizeof(msg), "%s\n\n%d",
                           I18n::get("export.partial"), remoteLeft);
             if (UiBridge *b = uiBridge())
@@ -1205,16 +1227,25 @@ void MainWindow::exportHtmlToFile()
     if (FAILED(hr) || !psiResult) { pfd->Release(); return; }
 
     PWSTR pszPath = nullptr;
-    char chosen[FL_PATH_MAX] = { 0 };
+    std::string chosen;
     if (SUCCEEDED(psiResult->GetDisplayName(SIGDN_FILESYSPATH, &pszPath)) && pszPath) {
-        WideCharToMultiByte(CP_UTF8, 0, pszPath, -1, chosen, FL_PATH_MAX, nullptr, nullptr);
+        const int pathChars = lstrlenW(pszPath);
+        char *raw = nullptr;
+        int rawLen = 0;
+        if (pathChars > 0 &&
+            wideToUtf8(pszPath, pathChars, &raw, &rawLen) && raw) {
+            chosen.assign(raw, rawLen > 0 && raw[rawLen - 1] == '\0'
+                                   ? static_cast<size_t>(rawLen - 1)
+                                   : static_cast<size_t>(rawLen));
+        }
+        delete[] raw;
         CoTaskMemFree(pszPath);
     }
     psiResult->Release();
     pfd->Release();
 
-    if (chosen[0]) {
-        std::string outDir(chosen);
+    if (!chosen.empty()) {
+        std::string outDir = chosen;
         if (!outDir.empty() && outDir.back() != '\\' && outDir.back() != '/') outDir += '\\';
         outDir += folderName;
         CreateDirectoryW(widen(outDir).c_str(), NULL);
@@ -1332,7 +1363,10 @@ void MainWindow::layoutPreviewPanes(int contentTop, int contentH, int tabsH)
             m_aiChat->resize(stackLeft + prevW + kDividerW, contentTop, aiW, tabsH);
         } else {
             m_aiDivider->hide();
-            m_aiChat->resize(stackLeft, contentTop, prevW + kDividerW + aiW, tabsH);
+            // no preview: stackLeft already includes the editor seam when
+            // the editor is visible, and aiW==stackW. Do not add another
+            // kDividerW here or the chat overflows the content rectangle.
+            m_aiChat->resize(stackLeft, contentTop, aiW, tabsH);
         }
         m_aiChat->show();
     } else {

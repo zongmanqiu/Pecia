@@ -12,39 +12,40 @@
 
 | 组件 | 版本 | 来源 | 许可证 | 本项目修改 |
 |------|------|------|--------|-----------|
-| FLTK | 1.4.5 | https://github.com/fltk/fltk | FLTK License（LGPL-2.0 + 静态链接例外） | ✅ 6 个文件（见『三、本项目对第三方库源码的修改』） |
+| FLTK | 1.4.5 | https://github.com/fltk/fltk | FLTK License（LGPL-2.0 + 静态链接例外） | ✅ 7 个文件（见『三、本项目对第三方库源码的修改』；以 `patches/fltk-1.4.5/` 实际归档为准） |
 | Lua | 5.5.1 | https://github.com/lua/lua | MIT | 否 |
-| PCRE2 | 10.47 | https://github.com/PCRE2Project/pcre2 | BSD-3-Clause | 否 |
-| md4c | 2026-09-11 (10fa4f44) | https://github.com/mity/md4c | MIT | 否 |
+| PCRE2 | 10.49 | https://github.com/PCRE2Project/pcre2 | BSD-3-Clause | 否 |
+| md4c | 2026-10-19 (f9e5eb23) | https://github.com/mity/md4c | MIT | 否 |
 | litehtml | 0.10 | https://github.com/litehtml/litehtml | BSD-3-Clause（内嵌 gumbo：MIT） | ✅ 25 个文件（见『三、本项目对第三方库源码的修改』） |
-| stb | 2026-08-02 (2c980bb5) | https://github.com/nothings/stb | MIT（dual：公有领域 / MIT） | 否 |
+| stb | 2026-12-11 (21866938) | https://github.com/nothings/stb | MIT（dual：公有领域 / MIT） | 否 |
 
 > 各库完整的版权与许可文本均保留在 `.thirdparty/<库名>/` 对应目录
-> （如 `.thirdparty/fltk-1.4.5/COPYING`、`.thirdparty/md4c-2026-09-11/LICENSE.md`、
-> `.thirdparty/pcre2-10.47/LICENCE.md`），随源码分发。被修改的文件内
+> （如 `.thirdparty/fltk-1.4.5/COPYING`、`.thirdparty/md4c-2026-10-19/LICENSE.md`、
+> `.thirdparty/pcre2-10.49/LICENCE.md`），随源码分发。被修改的文件内
 > **保留上游版权头**（如 FLTK 源码头 `Copyright 1998-2024 by Bill Spitzak
 > and others`），新增改动处均留有 `PATCHED by Pecia` 注释标记。
 
 ## 二、Rust 依赖树（crates.io 拉取）
 
 代码在 `main/patches/mermaid-rs-renderer-0.3.1/mmdr-ffi/` 与
-`main/patches/RaTeX-0.1.14/ratex-ffi/`（**本项目自写的 FFI 壳，MIT**），
+`main/patches/RaTeX-0.1.16/ratex-ffi/`（**本项目自写的 FFI 壳，MIT**），
 依赖由 cargo 从 crates.io 自动拉取，版本锁定于各 crate 的 Cargo.lock。
 关键组件：
 
 | 组件 | 版本 | 来源 | 许可证 |
 |------|------|------|--------|
 | mermaid-rs-renderer（mmdr，Mermaid→SVG 渲染） | 0.3.1 | crates.io | MIT |
-| RaTeX 系列（ratex-parser / layout / svg / types 等，LaTeX 公式） | 0.1.14 | crates.io | MIT |
+| RaTeX 系列（ratex-parser / layout / svg / types 等，LaTeX 公式） | 0.1.16 | crates.io | MIT |
 | usvg / resvg（SVG→位图） | 0.47 | crates.io | Apache-2.0 OR MIT |
 | fontdb（字体查询） | 0.23 | crates.io | MIT |
 
-两个 Cargo.lock 合计 **181 个唯一 crate**，许可证分布全部为
-MIT / Apache-2.0 / BSD-2/3-Clause / Zlib / Unlicense（公有领域）等
-**宽松许可，不含 GPL/AGPL/MPL 等强 copyleft**（2026-08 逐 crate 审计
-结论；个别 crate 含 Unicode-3.0 数据许可，同为宽松）。每个 crate 的
-完整许可证文本保存在 cargo registry 缓存（`~/.cargo/registry/src/`）
-与 `.crate` 归档中，随 Rust 工具链一并分发。
+审计时用 `cargo-about` 按当前两个 Cargo.lock 重新生成，汇总为 **163 个唯一
+crate**（两个 FFI 依赖图的并集，66 段去重后的许可证全文）。当前汇总中的许可证为
+MIT / Apache-2.0 / BSD-2/3-Clause / Zlib，以及 MIT + Unicode-3.0 组合；
+未发现 GPL/AGPL 等强 copyleft。完整 crate 清单、版权与许可文本见
+[`licenses/RUST-THIRD-PARTY-NOTICES.txt`](licenses/RUST-THIRD-PARTY-NOTICES.txt)。
+重新生成可使用 `cargo-about` 并读取 `build/cargo-about.toml` 的 SPDX 接受列表；
+生成后应核对两个 FFI 依赖图、唯一 crate 数和完整文本，不要只保留本文件中的关键组件表。
 
 ## 三、本项目对第三方库源码的修改（全部归档，可重放）
 
@@ -83,13 +84,16 @@ MIT / Apache-2.0 / BSD-2/3-Clause / Zlib / Unlicense（公有领域）等
 |------|------|
 | `LICENSE` | AGPL-3.0 全文（本项目，自 `main/LICENSE` 拷贝） |
 | `THIRD-PARTY-NOTICES.md` | 本文件（组件清单、修改说明、义务摘要、Lua 许可全文附录） |
-| `licenses/` | 各直接链接 C/C++ 库的许可证原文（自 `.thirdparty/` 拷贝）：`FLTK-COPYING.txt`、`litehtml-LICENSE.txt`、`lua-LICENSE.html`、`md4c-LICENSE.md`、`pcre2-LICENCE.md`、`pcre2-COPYING.txt`、`stb-LICENSE.txt` |
+| `licenses/` | 各直接链接 C/C++ 库的许可证原文（自 `.thirdparty/` 拷贝）：`FLTK-COPYING.txt`、`litehtml-LICENSE.txt`、`lua-LICENSE.html`、`md4c-LICENSE.md`、`pcre2-LICENCE.md`、`pcre2-COPYING.txt`、`stb-LICENSE.txt`；以及随源码 `main/licenses/` 维护并由 CMake 复制的 `RUST-THIRD-PARTY-NOTICES.txt`（当前锁文件 163 个唯一 crate 的完整版权/许可汇总） |
 
 > Lua 上游 tar 包根目录未随附独立 LICENSE 文件，其 MIT 声明位于
 > `doc/readme.html`（已按上表原样拷贝），本文件附录中也复现了一份
 > （权威文本以源码 `lua.h` 末尾声明为准）。
-> Rust crate 的完整许可文本保存在 cargo registry 缓存中（见『二、Rust 依赖树（crates.io 拉取）』说明），
-> 关键组件的许可以本文件清单为准。
+> Rust crate 的完整版权与许可文本已汇总到
+> [`licenses/RUST-THIRD-PARTY-NOTICES.txt`](licenses/RUST-THIRD-PARTY-NOTICES.txt)，
+> 源文件位于 `main/licenses/`，CMake 的 `pecia_copy_licenses` 会将其复制到 `build/licenses/`；
+> 发布 zip 必须保留该文件。依赖或锁文件变化后须按第二节的方法重新生成并复核。
+> VC 运行库 DLL 随包分发时，同样须遵守其附带的 Redist 许可条款。
 
 ## 附录：Lua 许可全文（MIT）
 

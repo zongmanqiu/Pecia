@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <string>
 
 #include <FL/Fl_Menu_Bar.H>
@@ -27,6 +28,7 @@
 #include "Config.h"
 #include "Document.h"
 #include "I18n.h"
+#include "PathUtils.h"
 #include "SidePanel.h"
 #include "Theme.h"
 #include "editor/Editor.h"     // Tab::editor 是 Editor*（继承 Fl_Text_Editor，光有前向声明转不了）
@@ -163,8 +165,27 @@ void MainWindow::syncSidePanel()
 
     std::string dir;
     if (!path.empty()) {
-        const size_t sep = path.find_last_of("\\/");
-        if (sep != std::string::npos && sep > 0) dir = path.substr(0, sep);
+        // filesystem::parent_path() preserves the root separator:
+        // C:\notes.txt -> C:\ (not "C:"), \\server\share\f -> \\server\share\.
+        const std::filesystem::path parent =
+            pathutil::fromUtf8(path).parent_path();
+        if (!parent.empty()) {
+#if defined(_WIN32)
+            const std::wstring wideParent = parent.wstring();
+            const int n = WideCharToMultiByte(
+                CP_UTF8, 0, wideParent.c_str(), static_cast<int>(wideParent.size()),
+                nullptr, 0, nullptr, nullptr);
+            if (n > 0) {
+                std::string utf8(static_cast<size_t>(n), '\0');
+                WideCharToMultiByte(CP_UTF8, 0, wideParent.c_str(),
+                                    static_cast<int>(wideParent.size()),
+                                    &utf8[0], n, nullptr, nullptr);
+                dir = std::move(utf8);
+            }
+#else
+            dir = parent.string();
+#endif
+        }
     }
 
     m_sidePanel->setCurrentPath(path);

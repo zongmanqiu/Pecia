@@ -175,7 +175,9 @@ void PreviewPanel::clear()
         ++m_nextVersion;                       // 作废所有在途结果
         m_pendingVersion = 0;
         m_pendingHtml.clear();
+        m_pendingHeadings.clear();
         m_pendingError.clear();
+        m_pendingForceRemote = false;
         m_hasRequest = false;
     }
     m_view->clear();
@@ -202,6 +204,14 @@ void PreviewPanel::renderAsync(const std::string &markdown, const std::string &b
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         ++m_nextVersion;
+        // A result already delivered to m_pending* but not pumped yet belongs
+        // to the previous request. Invalidate it immediately; otherwise the
+        // next pump can briefly apply the old document/title after B starts.
+        m_pendingVersion = 0;
+        m_pendingHtml.clear();
+        m_pendingHeadings.clear();
+        m_pendingError.clear();
+        m_pendingForceRemote = false;
         m_requestMd = markdown;
         m_requestBuildDir = build_dir;
         m_requestDocDir = doc_dir;
@@ -228,14 +238,23 @@ void PreviewPanel::pump()
     bool hasResult = false;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
-        if (m_pendingVersion > 0) {
-            html = m_pendingHtml;
+        if (m_pendingVersion > 0 && m_pendingVersion == m_nextVersion) {
+            html = std::move(m_pendingHtml);
             headings = std::move(m_pendingHeadings);
             error = std::move(m_pendingError);
             forceRemote = m_pendingForceRemote;
             m_pendingHtml.clear();
+            m_pendingHeadings.clear();
+            m_pendingError.clear();
             m_pendingVersion = 0;
             hasResult = true;
+        } else if (m_pendingVersion > 0) {
+            // Defensive: never apply a stale generation even if a future
+            // producer forgets to clear it when superseding a request.
+            m_pendingVersion = 0;
+            m_pendingHtml.clear();
+            m_pendingHeadings.clear();
+            m_pendingError.clear();
         }
     }
     if (!hasResult) return;

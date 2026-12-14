@@ -2,8 +2,10 @@
 # Read by 2_download.bat: each active line is downloaded and
 # extracted to .thirdparty/<name>/.
 #
-# Format: name=url
-#         name=url|marker-file
+# Format: name=url|marker-file|sha256
+#         name=url (legacy, but all active entries must carry a digest)
+# The third field is verified for both fresh downloads and cached archives.
+# Changing a pinned version requires updating its digest deliberately.
 # The extracted top-level dir is renamed to "name" automatically.
 # The optional "marker-file" (a path RELATIVE to .thirdparty/<name>/) is the
 # integrity probe: the library counts as "already present" only if that file
@@ -31,40 +33,43 @@
 # ---- C/C++ libraries (downloaded by 2_download.bat) -----------------------
 
 # FLTK 1.4.5 - GUI framework
-fltk-1.4.5=https://codeload.github.com/fltk/fltk/tar.gz/refs/tags/release-1.4.5|CMakeLists.txt
+fltk-1.4.5=https://codeload.github.com/fltk/fltk/tar.gz/refs/tags/release-1.4.5|CMakeLists.txt|7715e69ce081fa9ce6da48bb0dd3b07a4cf2cf937813814c04272f36fff593ea
 
-# PCRE2 10.47 - regex engine (for the Lua rex.* API)
-pcre2-10.47=https://codeload.github.com/PCRE2Project/pcre2/tar.gz/refs/tags/pcre2-10.47|src/pcre2_compile.c
+# PCRE2 10.49 - regex engine (for the Lua rex.* API)
+pcre2-10.49=https://codeload.github.com/PCRE2Project/pcre2/tar.gz/refs/tags/pcre2-10.49|src/pcre2_compile.c|69d04dcddcf9e038aeae8f58b0c07ee5e08abb835ee8daa2bd6acee433dc112c
 
 # litehtml 0.10 - HTML/CSS renderer (Markdown preview)
-litehtml-0.10=https://codeload.github.com/litehtml/litehtml/tar.gz/refs/tags/v0.10|src/document.cpp
+litehtml-0.10=https://codeload.github.com/litehtml/litehtml/tar.gz/refs/tags/v0.10|src/document.cpp|7700eced92847d34ad9846b138cf195a9c974b519be70de58797880ae9da649e
 
 # Lua 5.5.1 - script engine
-lua-5.5.1=https://www.lua.org/ftp/lua-5.5.1.tar.gz|src/lauxlib.c
+lua-5.5.1=https://www.lua.org/ftp/lua-5.5.1.tar.gz|src/lauxlib.c|1c4b4068d67061f2a2231ad2b5422e77acea1487ea9890f6320af614f4373dce
 
 # md4c - Markdown parser with extensions (footnotes / highlight /
 # superscript / subscript / admonitions). These extensions exist ONLY on
 # master (never in any release, incl. 0.5.3), so master is required.
-# PINNED to one commit (10fa4f4410a58cdd03cb4de1ade6efbbe7de59a4), NOT to the
-# floating branch head. The "-YYYY-MM-DD" suffix in the name below is that
-# commit's date, so the directory name tells you which snapshot it is.
+# PINNED to one commit (f9e5eb232b95b737373ae706648cb75bd259ed1a, master
+# after the 0.6.0 version bump), NOT to the floating branch head. The
+# "-YYYY-MM-DD" suffix in the name below is that commit's date, so the
+# directory name tells you which snapshot it is.
 # Bump deliberately: get a new hash from
 # https://api.github.com/repos/mity/md4c/commits/master
-md4c-2026-09-11=https://codeload.github.com/mity/md4c/tar.gz/10fa4f4410a58cdd03cb4de1ade6efbbe7de59a4|src/md4c.c
+md4c-2026-10-19=https://codeload.github.com/mity/md4c/tar.gz/f9e5eb232b95b737373ae706648cb75bd259ed1a|src/md4c.c|61a3fe09f1c325d738777fb08cf959162bacda5888de0f7578e82a39df473780
 
 # stb - single-header libs (stb_image.h etc.). Upstream publishes no releases
 # and no tags, so the only way to pin is a master commit. PINNED to
-# 2c980bb59875b0d32144a71867fbdebb2f77cd20; the name's date is that commit's
+# 21866938dc8288aec83f31bb02e655a0d3847cd7; the name's date is that commit's
 # date. Bump via https://api.github.com/repos/nothings/stb/commits/master
-stb-2026-08-02=https://codeload.github.com/nothings/stb/tar.gz/2c980bb59875b0d32144a71867fbdebb2f77cd20|stb_image.h
+stb-2026-12-11=https://codeload.github.com/nothings/stb/tar.gz/21866938dc8288aec83f31bb02e655a0d3847cd7|stb_image.h|53acae7521c3456309e5ca44a738819040e2c458b1a8e808d2950abbea5e146c
 
 # ---- Rust FFI shells (copied from main/patches/, no download) -------------
 # 3_patch.bat copies these from main/patches/ into .thirdparty/:
 #   mermaid-rs-renderer-0.3.1/mmdr-ffi/  - Mermaid + SVG render FFI
-#   RaTeX-0.1.14/ratex-ffi/              - LaTeX formula render FFI
+#   RaTeX-0.1.16/ratex-ffi/              - LaTeX formula render FFI
 # (No marker here: these two dirs are created by the patch step, not by
 #  extraction, so the download script does not probe them.)
 # Their Rust dependencies are fetched by cargo from crates.io, versions locked
-# in each FFI crate's Cargo.lock (mermaid-rs-renderer 0.3.1, RaTeX 0.1.14,
-# resvg 0.47.0, usvg 0.47.0, fontdb 0.23). cargo fetch runs before the build so
-# the later build can proceed offline.
+# in each FFI crate's Cargo.lock (mermaid-rs-renderer 0.3.1, RaTeX 0.1.16,
+# resvg 0.47.0, usvg 0.47.0, fontdb 0.23). resvg/usvg are held at 0.47 because
+# mermaid-rs-renderer 0.3.1 pins the same tree; bumping them alone would link
+# two copies of resvg into the same static library.
+# cargo fetch runs before the build so the later build can proceed offline.

@@ -5,8 +5,8 @@
 
 ---
 
-**⬇️ Tải 1.3.0: [Gitee](https://gitee.com/qiuzongman/pecia/releases/download/1.3.0/Pecia_x64_1.3.0.zip)**
- ｜ **[GitHub](https://github.com/zongmanqiu/Pecia/releases/download/1.3.0/Pecia_x64_1.3.0.zip)**
+**⬇️ Tải 1.3.1: [Gitee](https://gitee.com/qiuzongman/pecia/releases/download/1.3.1/Pecia_x64_1.3.1.zip)**
+ ｜ **[GitHub](https://github.com/zongmanqiu/Pecia/releases/download/1.3.1/Pecia_x64_1.3.1.zip)**
 
 > Kho: [Gitee](https://gitee.com/qiuzongman/pecia) | [GitHub](https://github.com/zongmanqiu/Pecia)
 
@@ -45,8 +45,8 @@
 ```bat
 REM Sau khi tải mã nguồn, chỉ cần click đôi script này.
 REM Nó chạy lần lượt: 1 kiểm tra công cụ build → 2 tải 6 thư viện bên thứ ba → 3 áp dụng patch →
-REM 4 cargo fetch + biên dịch 2 Rust FFI → 5 biên dịch FLTK + CMake biên dịch bộ ba Pecia →
-REM mặc định: 33 kiểm tra không cửa sổ; PECIA_GUI_TESTS=1 chạy đủ 37 (GUI + MCP thật).
+REM 4 cargo fetch + biên dịch 2 Rust FFI → 5 biên dịch FLTK + CMake biên dịch Pecia →
+REM mặc định: kiểm tra không cửa sổ; PECIA_GUI_TESTS=1 chạy đủ bộ kiểm tra (GUI + MCP thật).
 REM Thời gian lần đầu phụ thuộc vào mạng và máy; sau đó dùng lại cache, build tăng dần + test khoảng 1-2 phút.
 build\full.bat
 ```
@@ -60,13 +60,14 @@ main/
 ├── CMakeLists.txt      Quy tắc build (điểm vào CMake)
 ├── main.cpp            Điểm vào chương trình
 ├── README.md           Tài liệu này (giới thiệu dự án/tải xuống/giao diện/điểm bắt đầu build)
-├── docs/               Các phiên bản README bằng ngôn ngữ khác (README.<lang>.md) + ảnh chụp giao diện + intro.pptx
+├── docs/               Các phiên bản README bằng ngôn ngữ khác (README.<lang>.md) + ảnh chụp giao diện
 ├── 目录结构说明.md      Quy chuẩn thư mục và module (bắt buộc đọc khi tiếp nhận)
 ├── 开发指南.md         Quy trình phát triển/phát hành, tổng quan kiến trúc và danh sách kiểm tra trước commit
 ├── AGENTS.md           Quy ước kỹ thuật (cộng tác viên/quy tắc AI)
 ├── HISTORY.md          Lịch sử phiên bản (khi phát hành, thêm mục phiên bản mới lên trên cùng; giữ nguyên nội dung cũ)
 ├── LICENSE             Nguyên văn văn bản chính thức AGPL-3.0 (UTF-8, không BOM; không được sửa đổi các điều khoản)
 ├── THIRD-PARTY-NOTICES.md  Thông báo thư viện bên thứ ba (tên/phiên bản/giấy phép/số bản vá)
+├── licenses/           Văn bản giấy phép bên thứ ba (gồm crate Rust)
 ├── .gitignore          Quy tắc bỏ qua của hệ thống quản lý phiên bản
 ├── .gitattributes      Quy tắc ký tự xuống dòng và thuộc tính văn bản
 ├── core/               Logic thuần lõi (không UI)
@@ -93,12 +94,12 @@ main/
 | C++ | C++17 | — |
 | FLTK | 1.4.5 | https://github.com/fltk/fltk |
 | Lua | 5.5.1 | https://github.com/lua/lua |
-| PCRE2 | 10.47 | https://github.com/PCRE2Project/pcre2 |
-| md4c | 2026-09-11 (10fa4f44) | https://github.com/mity/md4c |
+| PCRE2 | 10.49 | https://github.com/PCRE2Project/pcre2 |
+| md4c | 2026-10-19 (f9e5eb23) | https://github.com/mity/md4c |
 | litehtml | 0.10 | https://github.com/litehtml/litehtml |
-| stb | 2026-08-02 (2c980bb5) | https://github.com/nothings/stb |
+| stb | 2026-12-11 (21866938) | https://github.com/nothings/stb |
 | mmdr (mermaid-rs-renderer) | 0.3.1 | crates.io (cargo) |
-| RaTeX (render công thức, tích hợp sẵn) | 0.1.14 | crates.io (cargo) |
+| RaTeX (render công thức, tích hợp sẵn) | 0.1.16 | crates.io (cargo) |
 | Rust | ≥ 1.85 | https://rustup.rs |
 | Build | CMake + NMake Makefiles + MSVC | — |
 

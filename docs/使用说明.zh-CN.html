@@ -123,8 +123,9 @@
   <ul>
     <li>多标签、分栏拖动的编辑/预览布局，比例与窗口状态都持久化。</li>
     <li>行号、当前行标记、长行标尺、中英混排智能换行（不在汉字中间硬断行）。</li>
-    <li>查找/替换（支持正则）、跳转行、撤销重做按"操作"而非按键计——一次脚本运行 = 一次撤销。</li>
-    <li>编码自动识别（UTF-8/GBK 等）并按原编码存回；另存为可换编码、换换行符。</li>
+    <li>查找/替换按纯文本匹配（可区分大小写、全字匹配、循环查找），不支持正则；正则变换请使用 Lua <code>rex.*</code> 或「正则替换」脚本。跳转行、撤销重做按"操作"而非按键计——一次脚本运行 = 一次撤销。</li>
+    <li>视图 &gt; 统计按 Unicode 码点计数，有选区时同时列出选区和全文。</li>
+    <li>编码自动识别（UTF-8/GBK 等）并按原编码存回；另存为可更换编码，但不提供换行符转换选项（保存时保留文档当前 EOL）。</li>
   </ul>
   <h3>预览</h3>
   <ul>
@@ -135,7 +136,7 @@
   <h3>自动化</h3>
   <ul>
     <li>底栏脚本菜单：安装目录 <span class="path">script\</span> 里的 <code>.lua</code> 自动成组（子文件夹 = 子菜单）。</li>
-    <li>视图 &gt; AI 对话：主窗口里独立的一栏，与 Markdown 预览各占一栏、可同时打开，中间的分隔条可拖；选中文字走右键「发送到 AI」，面板里只有 <code>清除</code> 与 <code>发送</code>。</li>
+    <li>视图 &gt; AI 对话：主窗口里独立的一栏，与 Markdown 预览各占一栏、可同时打开，中间的分隔条可拖；选中文字走右键「引用到 AI」会把它填进输入框（不自动发送、选区保留），你在前面写上指令再按发送；面板里只有 <code>清除</code> 与 <code>发送</code>。</li>
     <li>MCP stdio 端点：外部 AI 客户端可直接读写当前文档、运行 Lua、查大纲（见下文 ★ 一节）。</li>
   </ul>
 </section>
@@ -144,10 +145,10 @@
   <h2>快速上手</h2>
   <ol>
     <li>双击 <span class="path">Pecia.exe</span> 启动，把 <code>.md</code> 文件拖进窗口即打开（或 <kbd>Ctrl+O</kbd>）。</li>
-    <li><kbd>Ctrl+Shift+P</kbd> 打开右侧预览；分隔条拖动调整左右比例，工具窗的预览同理。</li>
+    <li><kbd>Ctrl+P</kbd> 打开/关闭右侧预览；<kbd>Ctrl+Alt+P</kbd> 切换「仅预览」。分隔条拖动调整左右比例，工具窗的预览同理。</li>
     <li><kbd>Ctrl+S</kbd> 保存。未命名文档修改后会自动保存轻量草稿；异常退出后下次启动可选择恢复或丢弃，另存为或明确选择「不保存」会删除草稿，但不恢复撤销历史。想开机即记：设置里打开「固定启动文档」，之后双击 Pecia 直接进 <span class="path">Test.txt</span>。</li>
     <li>左侧面板：文件树按目录走，大纲按标题跳；面板宽度可拖、可整体隐藏。</li>
-    <li>不顺手就换皮肤：设置 &gt; 主题（内置 5 套配色，另支持自定义主题 ini 文件）。</li>
+    <li>不顺手就换皮肤：视图 &gt; 主题颜色（内置 5 套配色，另支持自定义主题 ini 文件）。</li>
     <li>设置 &gt; 选项 分四页：<strong>编辑</strong>（制表符/长行标记/搜索引擎/自动缩进/检测网址/粘贴素材——打开后 Ctrl+V 会把剪贴板里的图片/文件落成 Markdown 链接，需先保存文档；剪贴板里有文字时仍按普通粘贴处理）、<strong>退出与保存</strong>（自动保存/清理临时文件/去空白/Tab 转空格）、<strong>界面与系统</strong>（多标签/固定启动文档/打开 .md 时/新建文本文档/打开方式）、<strong>AI</strong>（API URL、模型、API Key、上下文轮数——内置对话用的就是这一份；轮数是每次随消息一起发送的历史对话深度，默认 25，超出截最旧；接口地址与模型名出厂已预填，清空后对话栏会直说「AI 配置错误」，不会报成网络故障）。左侧标签条贴边通高（顶到标题栏、下接按钮栏），底色与菜单栏一致，行与行之间用空隙分隔、不画线。</li>
   </ol>
 </section>
@@ -182,15 +183,18 @@ return out                                  -- 返回值替换选区</pre>
 
 <section id="docs">
   <h2>文档都在哪里</h2>
-  <p>全在安装目录，纯文本，任何编辑器能看；本页也在那里（<span class="path">docs\使用说明.zh-CN.html</span>）：</p>
+  <p>随二进制包分发的用户文档位于安装目录；本页是 <span class="path">docs\使用说明.zh-CN.html</span>。
+  发布包通常只复制下列运行时所需文档，源码仓库中的开发资料不一定随包提供：</p>
   <table>
-    <tr><th>文件</th><th>读它为了什么</th></tr>
-    <tr><td><code>docs/MCP接入.md</code></td><td>把 Pecia 接到 AI 客户端：配置示例、工具一览、行为边界、排错</td></tr>
-    <tr><td><code>script/lua_api.txt</code></td><td>Lua 脚本 API 全文（editor / win / rex / pecia + 示例）</td></tr>
-    <tr><td><code>docs/history/*.md</code> · <code>HISTORY.md</code></td><td>版本历史（中文真源在根，翻译在 docs/history）</td></tr>
-    <tr><td><code>README.*.md</code> · <code>docs/README/</code></td><td>16 语种项目说明与界面截图</td></tr>
+    <tr><th>文件</th><th>位置与用途</th></tr>
+    <tr><td><code>docs/使用说明.zh-CN.html</code> / <code>docs/使用说明.en.html</code></td><td><strong>随包</strong>：中英文离线使用说明，帮助菜单按界面语言打开</td></tr>
+    <tr><td><code>docs/MCP接入.md</code></td><td><strong>随包</strong>：把 Pecia 接到 AI 客户端，含配置示例、工具一览、行为边界、排错</td></tr>
+    <tr><td><code>script/lua_api.txt</code></td><td><strong>随包</strong>：Lua 脚本 API 全文（editor / win / rex / pecia + 示例）</td></tr>
+    <tr><td><code>HISTORY.md</code> · <code>docs/history/*.md</code></td><td><strong>仅源码仓库/开发资料</strong>：版本历史（中文真源在根，英文等翻译在 docs/history）；二进制安装目录可能没有</td></tr>
+    <tr><td><code>README.md</code> · <code>docs/README/README.*.md</code></td><td><strong>仅源码仓库/开发资料</strong>：16 语种项目说明与界面截图；不是发布 zip 的必备内容</td></tr>
+    <tr><td><code>docs/RELEASE_CHECKLIST.md</code> · <code>开发指南.md</code> · <code>目录结构说明.md</code></td><td><strong>仅源码仓库/开发资料</strong>：构建、发版与模块维护说明</td></tr>
   </table>
-  <p>源码与问题反馈：<a href="https://gitee.com/qiuzongman/pecia">Gitee</a> ·
+  <p>需要这些未随包文档时，请从源码仓库查看。源码与问题反馈：<a href="https://gitee.com/qiuzongman/pecia">Gitee</a> ·
   <a href="https://github.com/zongmanqiu/Pecia">GitHub</a>（GitHub 是自动镜像，两边同源）。</p>
 </section>
 
@@ -202,7 +206,7 @@ return out                                  -- 返回值替换选区</pre>
     <strong>可直接复制发给 AI 的话</strong>
     <button id="copyAiPrompt" type="button">复制这段话</button>
   </div>
-  <pre id="aiPrompt">我有一个 Pecia 编辑器，安装目录在 <span class="ph">&lt;Pecia.exe 所在文件夹&gt;</span>，它是 Windows 上的轻量 Markdown 编辑器，可以通过 MCP 让你读写当前文档、运行内置 Lua 脚本、查大纲和设置。
+  <pre id="aiPrompt">我有一个 Pecia 编辑器，安装目录在 <span class="ph">&lt;Pecia.exe 所在文件夹&gt;</span>，它是 Windows 上的轻量 Markdown 编辑器，可以通过 MCP 让你读写当前文档、运行内置 Lua 脚本和查大纲。
 
 请先打开安装目录，仔细阅读这些文档，并严格遵守里面的约定：
 - docs\使用说明.zh-CN.html（整体功能）
@@ -213,7 +217,7 @@ return out                                  -- 返回值替换选区</pre>
 
 我要干的事是：<span class="ph">&lt;用大白话描述，越具体越好，比如「把当前文档里的引用编号重排，并检查有没有孤立的参考文献条目」&gt;</span>。
 
-另外请遵守：改动优先走 doc.apply_edit（锚点不唯一它会拒绝，别绕过去硬改）；复杂变换写成 Lua 脚本，先 lua.validate（只编译不执行，会回行号和 Lua 原话），通过后 lua.run 跑起来看结果；已经装在 script\ 里的脚本用 script.run 加参数直接跑，不要弹窗；每步写完先 doc.get_text 复验再继续；需要脚本按某个输入运行时，把参数放进 script.run 的 params（不要依赖弹窗等人点，模态框会让 MCP 连接停在半路）；文档处于只读或仅预览时你会收到 perm_denied，这说明是被保护，不要重试，先问我。写入或运行失败的工具调用保证什么都没改，修好参数再调即可。</pre>
+另外请遵守：改动优先走 doc.apply_edit（锚点不唯一它会拒绝，别绕过去硬改）；复杂变换写成 Lua 脚本，先 lua.validate（只编译不执行，会回行号和 Lua 原话），通过后 lua.run 跑起来看结果；已经装在 script\ 里的脚本用 script.run 加参数直接跑，不要弹窗；每步写完先 doc.get_text 复验再继续；需要脚本按某个输入运行时，把参数放进 script.run 的 params（不要依赖弹窗等人点，模态框会让 MCP 连接停在半路）；文档处于只读或仅预览时你会收到 perm_denied，这说明是被保护，不要重试，先问我。普通工具结果返回 isError 表示操作未完成；但 JSON-RPC 层的 -32603（例如宿主 UI 线程超时）不保证什么都没改，请求可能稍后生效。遇到 -32603 或连接超时，先用 doc.get_text 核对当前文档，再决定是否重试，避免重复写入；明确的参数或权限错误修正后再调用。</pre>
   <div class="note"><strong>红色标注的 &lt;...&gt; 就是需要你按自己情况改的地方</strong>：安装目录填一次即可长期复用；
   需求换成你真正想干的。其余文字原样发给 AI 即可。AI 连上后如果先问你问题，这很正常——它在确认需求边界。</div>
   <h3>这段话为什么这么写</h3>
@@ -246,9 +250,9 @@ return out                                  -- 返回值替换选区</pre>
       确认没问题后 <code>script.save</code> 落成脚本文件，出现在底栏脚本条里。</li>
     <li>工具清单、<code>lua_api.txt</code>、<code>pecia.ops()</code> 三者同源——AI 看到的就是真正能跑的。</li>
   </ul>
-  <div class="note">失败的工具结果保证「什么都没改」（isError），修正参数重调即可；客户端断开后 Pecia 窗口照常可用。</div>
+  <div class="note">标记为 <code>isError</code> 的普通工具结果表示操作未完成，可修正参数后重试；<strong>JSON-RPC <code>-32603</code> 超时是例外</strong>：请求可能稍后生效，必须先 <code>doc.get_text</code> 核对再重试。客户端断开后 Pecia 窗口照常可用。</div>
   <p>不想接 MCP 也可以用<strong>内置的 视图 &gt; AI 对话</strong>面板（独立一栏，可与预览同时开着）：选中文字后走右键
-  <strong>发送到 AI</strong>，它会作为一条你的消息进对话；面板只有 <strong>清除</strong> 与 <strong>发送</strong> 两个按钮，
+  <strong>引用到 AI</strong>，它会填进输入框但不自动发送、选区仍保留——你在前面补上"翻译/润色"之类的指令再按发送；面板只有 <strong>清除</strong> 与 <strong>发送</strong> 两个按钮，
   API 地址/模型/密钥在 <strong>设置 &gt; 选项</strong> 里填。回复要回文档就选中它复制——想要"改完自动写回文档"，那是 MCP 的活。</p>
 </section>
 
@@ -261,10 +265,15 @@ return out                                  -- 返回值替换选区</pre>
   <h3>远程图片显示不出来？</h3>
   <p>预览需要先联网取图并缓存；离线时显示占位。导出 HTML 时图片会一并本地化到产物目录。</p>
   <h3>设置存在哪里？换电脑怎么迁移？</h3>
-  <p>全部在 exe 同级 <span class="path">settings.ini</span>（含最近文件、分栏比例、快捷键），拷走它即是完整迁移。</p>
+  <p>设置在 exe 同级 <span class="path">settings.ini</span>，最近文件在 <span class="path">recent file.ini</span>。
+     完整迁移不能只拷 <code>settings.ini</code>：还应按需复制 <code>ai_chat.txt</code>（AI 对话）、
+     <code>script.last.txt</code>（Lua 草稿）以及 <code>temp\pecia-drafts\</code>（未保存文档的崩溃草稿）。
+     迁移前请先退出全部 Pecia 实例。</p>
   <h3>多开几个 Pecia 会互相抢配置吗？</h3>
-  <p>不会。配置多实例共享并实时同步；AI 对话是主窗口里的一栏，不会有各自的子进程，也就没有"谁抢谁"的问题。Lua 侧连窗口都没有了（m037）：脚本入口是底栏脚本条，
-      草稿是存在 <span class="path">script.last.txt</span> 里的一份文本，运行结果看状态行。</p>
+  <p>设置写入有跨进程事务锁和“读取最新磁盘内容—合并本实例修改—原子替换”流程，可避免旧快照覆盖其他实例刚写入的键；
+     最近文件列表也有独立的跨进程合并。但这<strong>不表示多开没有任何限制</strong>：不要让多个实例同时编辑同一文件，
+     也不要共同驱动同一份 AI 会话；重要编辑仍建议保持单实例。AI 对话是主窗口里的一栏，没有独立子进程；
+     Lua 脚本入口是底栏脚本条，草稿保存在 <span class="path">script.last.txt</span>，运行结果看状态行。</p>
   <h3>能离线用吗？</h3>
   <p>能。编辑、预览、脚本、MCP 全不联网；只有检查更新和远程图片需要网络。</p>
 </section>

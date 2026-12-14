@@ -36,7 +36,12 @@ REM The two Rust FFI shells live under .thirdparty/ (placed there by 3_patch.bat
 REM from main/patches/). Their cargo dependencies come from crates.io, so they
 REM need an explicit "cargo fetch" step (see 4_build_rust.bat).
 set "MMDR_FFI_DIR=%THIRDPARTY%\mermaid-rs-renderer-0.3.1\mmdr-ffi"
-set "RATEX_FFI_DIR=%THIRDPARTY%\RaTeX-0.1.14\ratex-ffi"
+set "RATEX_FFI_DIR=%THIRDPARTY%\RaTeX-0.1.16\ratex-ffi"
+
+REM A direct "call _common.bat :label args" must reach the requested helper.
+REM Without this dispatch the top-level "exit /b 0" below returns first, so
+REM 4_build_rust.bat's cargo fetch was silently skipped.
+if "%~1"==":fetch_rust_deps" goto :fetch_rust_deps
 
 REM ---- Pick a tar that understands Windows drive-letter paths ----------------
 REM Must resolve via %SystemRoot%, not PATH: when the scripts are launched from
@@ -91,7 +96,9 @@ REM   Returns 0 unless the directory is missing entirely (which IS fatal, since
 REM   3_patch.bat should have created it).
 REM ============================================================================
 :fetch_rust_deps
-set "FFI_DIR=%~1"
+REM Called as: call _common.bat :fetch_rust_deps "<ffi-dir>"
+REM %1 is the label, so the directory is %~2 (not %~1).
+set "FFI_DIR=%~2"
 set "FFI_NAME=%~nx2"
 if not exist "%FFI_DIR%\Cargo.toml" (
     echo   [ERROR] wei zhao dao Cargo.toml: %FFI_DIR%

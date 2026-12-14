@@ -6,6 +6,7 @@
 #include "test_assert.h"
 #include "ui/MatchHighlight.h"
 #include "editor/Editor.h"
+#include "core/SettingsProvider.h"
 
 #include <FL/Fl_Text_Buffer.H>
 
@@ -41,7 +42,7 @@ static void test_marks_matches() {
     MatchHighlight h;
     // Match "cat" whole-text (no whole-word filter here): positions
     // 0-2, 4-6 (inside "category"), 13-15 (inside "scatter"), 21-23.
-    bool applied = h.highlightAll(ed, "cat", 3, false);
+    bool applied = h.highlightAll(ed, "cat", 3, false, false);
     CHECK(applied);
     CHECK_EQ((int)h.ranges().size(), 4);
     const char *s = ed->debugStyleString();
@@ -66,6 +67,16 @@ static void test_case_sensitive() {
     // "Cat"@0 must NOT match (uppercase C), "cat"@4 must
     CHECK(s[0] == 'A');
     CHECK(s[4] == 'D' && s[5] == 'D' && s[6] == 'D');
+    destroyEditor(ed);
+}
+
+static void test_whole_word_matches_navigation_semantics() {
+    Editor *ed = makeEditor("cat category scatter cat _cat cat2");
+    MatchHighlight h;
+    CHECK(h.highlightAll(ed, "cat", 3, false, true));
+    CHECK_EQ((int)h.ranges().size(), 2);
+    CHECK(h.ranges()[0].first == 0);
+    CHECK(h.ranges()[1].first == 21);
     destroyEditor(ed);
 }
 
@@ -235,6 +246,81 @@ static void test_incremental_edit_preserves_styles()
 
 static std::string sizedText(size_t bytes);
 
+namespace {
+class StyleTestSettings : public SettingsProvider {
+public:
+    bool detectUrls = true;
+    bool autoIndent = false;
+    int tabWidth = 4;
+
+    int getTabWidth() const override { return tabWidth; }
+    bool getAutoIndent() const override { return autoIndent; }
+    bool getDetectUrls() const override { return detectUrls; }
+    void getFont(int &font, int &size) const override { font = FL_COURIER; size = 12; }
+    bool getHighlightCurrentLine() const override { return false; }
+    bool getShowWhitespace() const override { return false; }
+    bool getWrap() const override { return false; }
+    bool getMultiTab() const override { return true; }
+    int getLongLineMarker() const override { return 0; }
+    bool getAlwaysOnTop() const override { return false; }
+    bool getShowStatusbar() const override { return false; }
+    bool getTrimTrailingWhitespace() const override { return false; }
+    void getLang(char *buf, int len, const char *) const override {
+        if (len > 0) buf[0] = '\0';
+    }
+    void getWindow(int &x, int &y, int &w, int &h, int &flags) const override {
+        x = y = flags = 0; w = 800; h = 600;
+    }
+};
+} // namespace
+
+static void test_style_buffer_tracks_every_edit_path()
+{
+    StyleTestSettings settings;
+    for (int mode = 0; mode < 2; ++mode) {
+        settings.detectUrls = mode == 0;
+        Editor *ed = new Editor(0, 0, 400, 200, &settings);
+        Fl_Text_Buffer *buf = new Fl_Text_Buffer(64);
+        buf->text("aa\nbb");
+        ed->buffer(buf);
+        ed->setLineHighlight(true);
+        ed->setLineHighlight(false);
+        CHECK_EQ(ed->debugStyleLength(), buf->length());
+
+        for (int i = 0; i < 20; ++i) {
+            const int pos = 1 + (i % 3);
+            buf->insert(pos, "x", 1);
+            ed->insert_position(pos + 1);
+            ed->refreshUrlHighlight(pos, 1, 0);
+            CHECK_EQ(ed->debugStyleLength(), buf->length());
+            ed->syncLineHighlightBuffer(pos, 1, 0);
+            CHECK_EQ(ed->debugStyleLength(), buf->length());
+        }
+        for (int i = 0; i < 10; ++i) {
+            const int pos = 1;
+            buf->remove(pos, pos + 1);
+            ed->insert_position(pos);
+            ed->refreshUrlHighlight(pos, 0, 1);
+            CHECK_EQ(ed->debugStyleLength(), buf->length());
+            ed->syncLineHighlightBuffer(pos, 0, 1);
+            CHECK_EQ(ed->debugStyleLength(), buf->length());
+        }
+        destroyEditor(ed);
+    }
+
+    // Crossing the URL scan limit must not leave the pre-threshold style
+    // buffer at its old length when the incremental path declines.
+    Editor *ed = makeEditor(sizedText((2u << 20) - 8).c_str());
+    ed->setLineHighlight(true);
+    Fl_Text_Buffer *buf = ed->buffer();
+    const int pos = buf->length() - 2;
+    buf->insert(pos, "0123456789abcdef", 16);
+    ed->insert_position(pos + 16);
+    ed->syncLineHighlightBuffer(pos, 16, 0);
+    CHECK_EQ(ed->debugStyleLength(), buf->length());
+    destroyEditor(ed);
+}
+
 static void test_cursor_style_work_is_localized()
 {
     Editor *ed = makeEditor(sizedText(2u << 20).c_str());
@@ -314,11 +400,13 @@ static void test_edit_style_work_is_localized()
 int main() {
     test_marks_matches();
     test_case_sensitive();
+    test_whole_word_matches_navigation_semantics();
     test_empty_needle_marks_nothing();
     test_url_styles();
     test_cursor_leaves_url_line_keeps_underline();
     test_clear_restores_styles();
     test_incremental_edit_preserves_styles();
+    test_style_buffer_tracks_every_edit_path();
     test_cursor_style_work_is_localized();
     test_edit_style_work_is_localized();
     int fails = test::failCount();
