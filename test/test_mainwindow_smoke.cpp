@@ -946,6 +946,62 @@ static void test_preview_link_click_dispatch()
     }
 }
 
+// 更新页「更新说明」框（2026-12-15 回归）：ViewWidget 的 draw() 自绘白底和
+// 内容，必须按 box()==FL_BORDER_BOX 补画 1px 主题边框（1.3.1 换成 ViewWidget
+// 后边框消失）；预览区默认 FL_FLAT_BOX 不应出现边框。离屏渲染读四角像素验证。
+static void test_viewwidget_border_box()
+{
+    std::fprintf(stderr, "[gate] view_border\n");
+    const Fl_Color savedBorder = g_borderColour;
+    g_borderColour = fl_rgb_color(255, 0, 0);   // 与白底/文字/滚动条都区分的纯红
+
+    auto capture = [](ViewWidget &view, Fl_Image_Surface &surf) -> Fl_RGB_Image * {
+        Fl_Surface_Device::push_current(&surf);
+        view.draw();
+        Fl_Surface_Device::pop_current();
+        return surf.image();
+    };
+    auto isRed = [](Fl_RGB_Image *img, int x, int y) -> bool {
+        if (!img || !img->array || !img->w() || !img->h()) return false;
+        // ld()==0 means the default stride W*D (not "all rows overlap")。
+        const size_t stride = img->ld() > 0 ? (size_t)img->ld()
+                                            : (size_t)img->w() * (size_t)img->d();
+        const uchar *p = img->array + (size_t)y * stride
+                         + (size_t)x * (size_t)img->d();
+        return p[0] > 200 && p[1] < 60 && p[2] < 60;
+    };
+
+    {
+        MyContainer holder;
+        ViewWidget view(0, 0, 120, 80, &holder);
+        view.box(FL_BORDER_BOX);
+        Fl_Image_Surface surf(120, 80);
+        Fl_RGB_Image *img = capture(view, surf);
+        CHECK(img != nullptr);
+        if (img) {
+            CHECK(isRed(img, 0, 0));
+            CHECK(isRed(img, 119, 0));
+            CHECK(isRed(img, 0, 79));
+            CHECK(isRed(img, 119, 79));
+            CHECK(!isRed(img, 60, 40));   // 内部仍是白底/提示文字，不是边框色
+        }
+        delete img;
+    }
+    {
+        MyContainer holder;
+        ViewWidget view(0, 0, 120, 80, &holder);   // 默认 FL_FLAT_BOX（预览区）
+        Fl_Image_Surface surf(120, 80);
+        Fl_RGB_Image *img = capture(view, surf);
+        CHECK(img != nullptr);
+        if (img) {
+            CHECK(!isRed(img, 0, 0));
+            CHECK(!isRed(img, 119, 79));
+        }
+        delete img;
+    }
+    g_borderColour = savedBorder;
+}
+
 static void test_preview_toggle_gdi() {
     // ~220 sections: comfortably past the 256 KB chunk threshold, so the
     // render exercises the block path (the path real users hit).
@@ -4281,6 +4337,7 @@ int main() {
     test_preview_keyboard_scroll();
     test_preview_right_click_dispatch();
     test_preview_link_click_dispatch();
+    test_viewwidget_border_box();
     // ── 仅预览：菜单栏灰度 + 状态栏去行列号 ────────────────────────────────
     test_preview_only_menu_and_status();
     // ── 仅预览：编辑能力锁（键盘 / Lua / AI / APPLY 一律失效）───────────────

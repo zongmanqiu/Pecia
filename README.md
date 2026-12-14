@@ -20,8 +20,8 @@
 
 ---
 
-**⬇️ 下载 1.3.1: [Gitee](https://gitee.com/qiuzongman/pecia/releases/download/1.3.1/Pecia_x64_1.3.1.zip)**
- ｜ **[GitHub](https://github.com/zongmanqiu/Pecia/releases/download/1.3.1/Pecia_x64_1.3.1.zip)**
+**⬇️ 下载 1.3.2: [Gitee](https://gitee.com/qiuzongman/pecia/releases/download/1.3.2/Pecia_x64_1.3.2.zip)**
+ ｜ **[GitHub](https://github.com/zongmanqiu/Pecia/releases/download/1.3.2/Pecia_x64_1.3.2.zip)**
 
 > 仓库: [Gitee](https://gitee.com/qiuzongman/pecia) | [GitHub](https://github.com/zongmanqiu/Pecia)
 

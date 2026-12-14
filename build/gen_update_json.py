@@ -96,7 +96,8 @@ def main():
     print("  published  = %s" % m["published"])
     print("  notes      = %d 字节 (zh) / %d 字节 (en)"
           % (len(m["notes"]), len(m["notes_en"])))
-    print("顺序提醒：先把 zip 传上两个 release，再推这份 update.json（反了点检查就 404）；")
+    print("发版顺序（RELEASE_CHECKLIST.md §四）：所有源码和文档（含本清单）预先写好，")
+    print("          随版本一起提交并推送源码，最后才创建 release、上传附件。")
     print("          GitHub 仓是 Gitee 的自动镜像，两仓内容不需要人工比对。")
 
 

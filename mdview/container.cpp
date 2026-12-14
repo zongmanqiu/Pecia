@@ -4,6 +4,7 @@
 #include "editor/Editor.h"   // FontUtils::findFontByName（CSS 字体名 → 已安装字体）
 #include "core/PathUtils.h"  // pathutil::exeDir()（便携：缓存写 exe 同级 temp/）
 #include "core/OpLog.h"      // rejected local-image boundary diagnostics
+#include "core/Theme.h"      // g_borderColour（box() 边框与其它输入框同色）
 #include "image_export.h"    // remote_image_file_name（远程图命名，与导出一致）
 
 #include <FL/Fl.H>
@@ -2046,6 +2047,16 @@ void ViewWidget::draw()
                 fl_draw(msg, cx - (int)fl_width(msg) / 2, cy);
             }
         }
+    }
+
+    // box() 边框：ViewWidget 自绘内容（白底 + litehtml + 滚动条），不走
+    // Fl_Widget 的默认 box 绘制，调用方设置的 box(FL_BORDER_BOX) 边框必须
+    // 在这里补画，否则「更新说明」等容器会失去 1px 边框（2026-12-15 用户报）。
+    // 画在内容之后才能盖住铺满的白底；颜色用主题边框色 g_borderColour，与
+    // 其它输入框的 FL_BORDER_BOX 一致。预览区保持默认 FL_FLAT_BOX，不画边框。
+    if (box() == FL_BORDER_BOX) {
+        fl_color(g_borderColour);
+        fl_rect(x(), y(), w(), h());
     }
 }
 

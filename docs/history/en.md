@@ -14,6 +14,12 @@
 
 ---
 
+## 1.3.2 (2026-12-15)
+
+**Fixed**
+
+- **Release notes frame restored**: the update page's "what's new" area shows its 1px border again, matching the other fields (the border went missing after the 1.3.1 switch to Markdown rendering).
+
 ## 1.3.1 (2026-12-15)
 
 **Changed**
