@@ -19,7 +19,7 @@
 #   python tools/build/normalize_eol.py --check          # report mismatches only
 #   python tools/build/normalize_eol.py --fix            # rewrite mismatched files
 #   python tools/build/normalize_eol.py --fix --quiet
-#   python tools/build/normalize_eol.py --check --root E:/tmp/AI.Agent/Pecia/main
+#   python tools/build/normalize_eol.py --check --root path/to/Pecia/main
 #
 # EXIT CODES
 #   --check: 0 = all files match, 1 = at least one mismatch.
