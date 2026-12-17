@@ -6,6 +6,7 @@
 #include "core/OpLog.h"      // rejected local-image boundary diagnostics
 #include "core/Theme.h"      // g_borderColour（box() 边框与其它输入框同色）
 #include "image_export.h"    // remote_image_file_name（远程图命名，与导出一致）
+#include "scroll_geom.h"     // 自绘滚动条几何（64 位，超长文档不溢出）
 
 #include <FL/Fl.H>
 #include <FL/Fl_Image_Surface.H>
@@ -1981,9 +1982,8 @@ void ViewWidget::draw()
         {
             int sb_x = x() + w() - sb_w;
             int vis_h = content_h;   // 扣除水平滚动条后的可视高度
-            int thumb_h = std::max(20, vis_h * vis_h / total_h);
-            int max_y = std::max(1, total_h - vis_h);
-            int thumb_y = y() + m_scroll_y * (vis_h - thumb_h) / max_y;
+            int thumb_h = pecia::scroll_geom::thumb_length(total_h, vis_h);
+            int thumb_y = y() + pecia::scroll_geom::thumb_offset(total_h, vis_h, m_scroll_y, thumb_h);
 
             fl_color(m_trackColor);
             fl_rectf(sb_x, y(), sb_w, vis_h);
@@ -1996,9 +1996,8 @@ void ViewWidget::draw()
         {
             int sb_y = y() + h() - sb_h;
             int vis_w = content_w;   // 扣除垂直滚动条后的可视宽度
-            int thumb_w = std::max(20, vis_w * vis_w / total_w);
-            int max_x = std::max(1, total_w - vis_w);
-            int thumb_x = x() + m_scroll_x * (vis_w - thumb_w) / max_x;
+            int thumb_w = pecia::scroll_geom::thumb_length(total_w, vis_w);
+            int thumb_x = x() + pecia::scroll_geom::thumb_offset(total_w, vis_w, m_scroll_x, thumb_w);
 
             fl_color(m_trackColor);
             fl_rectf(x(), sb_y, vis_w, sb_h);
@@ -2650,9 +2649,8 @@ int ViewWidget::handle(int event)
         if (in_vscroll && has_content()) {
             int total_h = content_height();
             int vis_h = (content_width() > w()) ? h() - sb_h : h();
-            int thumb_h = std::max(20, vis_h * vis_h / total_h);
-            int max_y_scroll = std::max(1, total_h - vis_h);
-            int thumb_y = y() + m_scroll_y * (vis_h - thumb_h) / max_y_scroll;
+            int thumb_h = pecia::scroll_geom::thumb_length(total_h, vis_h);
+            int thumb_y = y() + pecia::scroll_geom::thumb_offset(total_h, vis_h, m_scroll_y, thumb_h);
             if (my >= thumb_y && my <= thumb_y + thumb_h) {
                 m_dragging_vscroll = true;
                 return 1;
@@ -2661,9 +2659,8 @@ int ViewWidget::handle(int event)
         if (in_hscroll && has_content()) {
             int total_w = content_width();
             int vis_w = (content_height() > h()) ? w() - sb_w : w();
-            int thumb_w = std::max(20, vis_w * vis_w / total_w);
-            int max_x_scroll = std::max(1, total_w - vis_w);
-            int thumb_x = x() + m_scroll_x * (vis_w - thumb_w) / max_x_scroll;
+            int thumb_w = pecia::scroll_geom::thumb_length(total_w, vis_w);
+            int thumb_x = x() + pecia::scroll_geom::thumb_offset(total_w, vis_w, m_scroll_x, thumb_w);
             if (mx >= thumb_x && mx <= thumb_x + thumb_w) {
                 m_dragging_hscroll = true;
                 return 1;
@@ -2705,12 +2702,11 @@ int ViewWidget::handle(int event)
             int total_h = content_height();
             int sb_h = 10;
             int vis_h = (content_width() > w()) ? h() - sb_h : h();
-            int thumb_h = std::max(20, vis_h * vis_h / total_h);
-            int max_y_scroll = std::max(1, total_h - vis_h);
+            int thumb_h = pecia::scroll_geom::thumb_length(total_h, vis_h);
             int dy = Fl::event_y() - m_drag_start_y;
-            // 极小面板 vis_h<=20 时 thumb_h 被钳到 20，分母可能为 0/负数 → 下限 1
-            int delta_scroll = dy * max_y_scroll / std::max(1, vis_h - thumb_h);
-            scroll_to(m_drag_start_scroll_y + delta_scroll);
+            int target = pecia::scroll_geom::drag_scroll_target(
+                m_drag_start_scroll_y, dy, total_h, vis_h, thumb_h);
+            scroll_to(target);
             return 1;
         }
 
@@ -2719,12 +2715,11 @@ int ViewWidget::handle(int event)
             int total_w = content_width();
             int sb_w = 10;
             int vis_w = (content_height() > h()) ? w() - sb_w : w();
-            int thumb_w = std::max(20, vis_w * vis_w / total_w);
-            int max_x_scroll = std::max(1, total_w - vis_w);
+            int thumb_w = pecia::scroll_geom::thumb_length(total_w, vis_w);
             int dx = Fl::event_x() - m_drag_start_x;
-            // 同上：极小宽度面板的分母下限 1
-            int delta_scroll = dx * max_x_scroll / std::max(1, vis_w - thumb_w);
-            scroll_to_x(m_drag_start_scroll_x + delta_scroll);
+            int target = pecia::scroll_geom::drag_scroll_target(
+                m_drag_start_scroll_x, dx, total_w, vis_w, thumb_w);
+            scroll_to_x(target);
             return 1;
         }
 

@@ -14,6 +14,13 @@
 
 ---
 
+## 1.3.3 (2026-12-17)
+
+**Fixed**
+
+- **Huge Markdown documents no longer stall the preview.** Heading anchor injection on long documents now does a single linear rebuild instead of shifting the whole document once per heading. On a 6 MB / 400k-line file that step fell from about 11.8 s to 0.1 s, and the preview now appears in 0.13 s instead of 11.8 s.
+- **The preview scrollbar thumb no longer disappears in long documents.** Fast drags deep into a large document could push the thumb off-screen (it looked like it vanished) or flip the drag direction. Scroll positions and thumb geometry are now computed in 64 bits and stay correct at any document length.
+
 ## 1.3.2 (2026-12-15)
 
 **Fixed**

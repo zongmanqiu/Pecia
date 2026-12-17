@@ -15,7 +15,7 @@ if(CMAKE_GENERATOR MATCHES "Makefiles")
     set(CMAKE_DEPENDS_USE_COMPILER FALSE)
 endif()
 
-project(Pecia VERSION 1.3.2 LANGUAGES C CXX)
+project(Pecia VERSION 1.3.3 LANGUAGES C CXX)
 
 # ── Supported target is strictly Windows x64 (64-bit) only. ────────────────
 # The project is deliberately single-platform / single-arch: it uses Windows
@@ -812,6 +812,23 @@ if(MSVC)
 endif()
 add_test(NAME text_width_cache COMMAND test_text_width_cache)
 set_tests_properties(text_width_cache PROPERTIES TIMEOUT 30)
+
+# --- preview scrollbar geometry (64-bit, no int32 overflow on huge docs) -----
+# 自绘滚动条 draw()/命中/拖动三处共用 mdview/scroll_geom.h。6.29 MB 文档总高
+# 可达 414 万像素，修复前 m_scroll_y*(vis-thumb) 超 INT_MAX 回绕：滑块消失、
+# 拖动方向翻转。纯标准库，不链 FLTK/litehtml。
+add_executable(test_scroll_geom
+    test/test_scroll_geom.cpp
+)
+target_include_directories(test_scroll_geom PRIVATE
+    ${CMAKE_SOURCE_DIR}
+)
+if(MSVC)
+    target_compile_options(test_scroll_geom PRIVATE /utf-8 /permissive- /W4 /WX /MD)
+    target_compile_definitions(test_scroll_geom PRIVATE _CRT_SECURE_NO_WARNINGS)
+endif()
+add_test(NAME scroll_geom COMMAND test_scroll_geom)
+set_tests_properties(scroll_geom PROPERTIES TIMEOUT 30)
 
 # --- deep-nesting stack safety ----------------------------------------------
 # litehtml recurses per nesting level with no bound (css_parser's
