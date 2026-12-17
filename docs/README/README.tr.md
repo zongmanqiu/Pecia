@@ -34,7 +34,7 @@
 
 - Windows 10/11 x64 (1803+ ve üzeri, dahili curl/tar indirme araçları)
 - **Visual Studio Build Tools 2022 / VS2022** (C++ masaüstü iş yükü dahil)
-  - Betik dahili `build/msvc_env.bat` ile MSVC ve Windows SDK'yı **otomatik algılar** (vcvars/vswhere/geliştirici komut istemine bağımlı değildir, normal cmd'de çift tıklanabilir); ayrıca `PECIA_MSVC_ROOT` / `PECIA_SDK_ROOT` ortam değişkenleriyle özel yükleme konumu belirtilebilir
+  - Betik dahili `tools/build/msvc_env.bat` ile MSVC ve Windows SDK'yı **otomatik algılar** (vcvars/vswhere/geliştirici komut istemine bağımlı değildir, normal cmd'de çift tıklanabilir); ayrıca `PECIA_MSVC_ROOT` / `PECIA_SDK_ROOT` ortam değişkenleriyle özel yükleme konumu belirtilebilir
 - **CMake ≥ 3.16** (PATH'te olmalı; üretici olarak **NMake Makefiles** kullanılır, Ninja gerekmez)
 - **Rust araç zinciri** (≥ 1.85, edition 2024 desteği; mmdr ve RaTeX FFI derleme kütüphanesi için; https://rustup.rs üzerinden kurulur, ilk derleme için crates.io'dan bağımlılık çekmek üzere internet bağlantısı gerekir)
 - **İnternet bağlantısı** (yalnızca ilk derleme için gerekir: 2_download.bat bağımlılıkları indirir + 4_build_rust.bat içindeki `cargo fetch` crate'leri çeker)
@@ -51,40 +51,24 @@ REM İlk çalışma süresi internet ve bilgisayara bağlıdır; bundan sonra ö
 build\full.bat
 ```
 
-> Step-by-step build scripts, tests and packaging: see `build/build_readme.md`. Release process: see `docs/RELEASE_CHECKLIST.md`. Mimari tasarım (süreç modeli/katmanlama/alt sistemler): `开发指南.md` başındaki 'Mimari Genel Bakış'a bakın.
+> Step-by-step build scripts, tests and packaging: see `tools/build/build_readme.md`. Release process: see `docs/RELEASE_CHECKLIST.md`. Mimari tasarım (süreç modeli/katmanlama/alt sistemler): `开发指南.md` başındaki 'Mimari Genel Bakış'a bakın.
 
 ## Dizin Yapısı
 
 ```
 main/
-├── CMakeLists.txt      Derleme kuralları (CMake girişi)
-├── main.cpp            Program girişi
-├── README.md           Bu belge (proje tanıtımı/indirme/arayüz/derleme girişi)
-├── docs/               Diğer dillerdeki README sürümleri (README.<lang>.md) + arayüz ekran görüntüleri
-├── 目录结构说明.md      Dizin ve modül standartları (devralma okuması zorunlu)
-├── 开发指南.md         Geliştirme/sürüm akışı, mimari genel bakış ve commit öncesi kontrol listesi
-├── AGENTS.md           Mühendislik kuralları (katkıda bulunanlar/YA kuralları)
-├── HISTORY.md          Sürüm geçmişi (yayın sırasında en üste yeni bir sürüm bölümü ekleyin; eski içeriği değiştirmeden bırakın)
-├── LICENSE             AGPL-3.0 resmi metninin birebir hali (UTF-8, BOM yok; koşullar değiştirilemez)
+├── CMakeLists.txt  Derleme kuralları (CMake girişi)
+├── main.cpp  Program girişi
+├── README.md  Bu belge (proje tanıtımı/indirme/arayüz/derleme girişi)
+├── LICENSE  AGPL-3.0 resmi metninin birebir hali (UTF-8, BOM yok; koşullar değiştirilemez)
 ├── THIRD-PARTY-NOTICES.md  Üçüncü taraf kütüphane bildirimleri (ad/sürüm/lisans/yama sayısı)
-├── licenses/           Üçüncü taraf lisans metinleri (Rust crate'leri dahil)
-├── .gitignore          Sürüm kontrolü yoksayma kuralları
-├── .gitattributes      Satır sonu ve metin özniteliği kuralları
-├── core/               Çekirdek saf mantık (UI yok)
-├── editor/             Düzenleyici bileşeni
-├── ui/                 Pencere / диалог / araç çubuğu
-├── AIChat/             AI sohbet paneli (kendi sütunu) + sohbet günlüğü
-├── agent/              MCP stdio uç noktası (araç listesi ana kayıttan)
-├── script/             Lua betik motoru
-├── DOCS_MANIFEST.md    Belge listesi (kod değişikliği sonrası tek tek kontrol, test_docs kapısı; yalnızca geliştirme amaçlı, exe ile yayınlanmaz)
-├── image/              Görüntü kaynakları (pecia.ico / ai_bot.ico / lua.ico …)
-├── test/               Birim test kaynak kodu
-├── lang/               Dil dosyaları (16 × .ini)
-├── theme/              Tema renk dosyaları (light.ini/dark.ini/cream.ini/mint.ini/ice.ini)
-├── example/            Belge örnekleri (Markdown işleme gösterimi: Mermaid diyagramları, LaTeX formülleri, resimler vb.)
-├── patches/            .thirdparty kütüphane kaynak kodu için değişiklik arşivi (derleme sırasında otomatik uygulanır)
-├── mdview/             Markdown önizleme (önizleme paneli / HTML işleme, mmdr FFI başlıkları dahil)
-└── build/              Derleme betikleri ve yardımcı kaynak kodu
+├── .gitignore  Sürüm kontrolü yoksayma kuralları
+├── .gitattributes  Satır sonu ve metin özniteliği kuralları
+├── src/  Çekirdek saf mantık (UI yok)
+├── assets/  Görüntü kaynakları (pecia.ico / ai_bot.ico / lua.ico …)
+├── tools/  Derleme betikleri ve yardımcı kaynak kodu
+├── test/  Birim test kaynak kodu
+└── docs/  Diğer dillerdeki README sürümleri (README.<lang>.md) + arayüz ekran görüntüleri
 ```
 
 ## Teknik Yığın
@@ -104,8 +88,8 @@ main/
 | Derleme | CMake + NMake Makefiles + MSVC | — |
 
 > İpucu: Üçüncü taraf kütüphane kaynak kodunda yerel değişiklikler yapılabilir; değiştirilen eksiksiz dosyalar
-> `main/patches/<kütüphane_adı>/` altına arşivlenmelidir (derleme sırasında 3_patch.bat tarafından otomatik olarak üzerine yazılır), yalnızca metin kaydı yetersizdir.
-> Yükseltme sırasında yukarıdaki depolardan yeni sürüm çekildikten sonra Yamalar tekrar uygulanmalıdır (build/FLTK_PATCHES.md'deki örneğe bakın).
+> `main/tools/patches/<kütüphane_adı>/` altına arşivlenmelidir (derleme sırasında 3_patch.bat tarafından otomatik olarak üzerine yazılır), yalnızca metin kaydı yetersizdir.
+> Yükseltme sırasında yukarıdaki depolardan yeni sürüm çekildikten sonra Yamalar tekrar uygulanmalıdır (tools/build/FLTK_PATCHES.md'deki örneğe bakın).
 > mmdr, resvg 0.47'yi içerir (projenin tek SVG rasterleştiricisi: hem mermaid diyagramları hem de LaTeX formül SVG'leri bununla PNG'ye rasterleştirilir); RaTeX yalnızca SVG dizeleri üretir ve resvg'ye doğrudan bağımlı değildir.
 
 ---

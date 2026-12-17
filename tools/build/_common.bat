@@ -6,8 +6,8 @@ REM Sourced via "call" by 1_check_env.bat / 2_download.bat / 3_patch.bat /
 REM 4_build_rust.bat / 5_build_pecia.bat / full.bat. Sets the path variables
 REM every script needs and makes sure the MSVC environment is live.
 REM
-REM Layout reminder (we live in <project>\main\build\):
-REM   %SCRIPT_DIR%   = <project>\main\build\
+REM Layout reminder (we live in <project>\main\tools\build\):
+REM   %SCRIPT_DIR%   = <project>\main\tools\build\
 REM   %MAIN_DIR%     = <project>\main        <- CMake source dir, patches' parent
 REM   %PROJECT_ROOT% = <project>             <- .thirdparty / temp / build live here
 REM
@@ -18,7 +18,7 @@ REM IMPORTANT: no setlocal here on purpose - the caller needs the variables.
 REM ============================================================================
 
 set "SCRIPT_DIR=%~dp0"
-set "MAIN_DIR=%SCRIPT_DIR%.."
+set "MAIN_DIR=%SCRIPT_DIR%..\.."
 set "PROJECT_ROOT=%MAIN_DIR%\.."
 
 REM Normalize away the "..\" segments first so everything derived below and all
@@ -26,7 +26,7 @@ REM log output shows a clean absolute path.
 for %%A in ("%PROJECT_ROOT%") do set "PROJECT_ROOT=%%~fA"
 
 set "THIRDPARTY=%PROJECT_ROOT%\.thirdparty"
-set "PATCHES=%MAIN_DIR%\patches"
+set "PATCHES=%MAIN_DIR%\tools\patches"
 set "DEPS_FILE=%SCRIPT_DIR%deps.txt"
 set "DOWNLOAD_CACHE=%PROJECT_ROOT%\temp\download_cache"
 set "BUILD_DIR=%PROJECT_ROOT%\temp\cmake_build"

@@ -59,19 +59,19 @@ static bool exists(const std::string &rel) {
 // 1. Key files / directories exist
 // ---------------------------------------------------------------------------
 static void test_key_files_exist() {
-    CHECK(exists("script/scripts/lua_api.txt"));
-    CHECK(exists("DOCS_MANIFEST.md"));
-    CHECK(exists("core/CrashReport.h"));
-    CHECK(exists("core/ShortcutCore.h"));
-    CHECK(exists("core/Config.h"));
-    CHECK(exists("script/ScriptManager.h"));
-    CHECK(exists("script/LuaParamParser.h"));
-    CHECK(exists("ui/ParamDialog.h"));
-    CHECK(exists("ui/ShortcutDialog.h"));
-    CHECK(exists("ui/MatchHighlight.h"));
-    CHECK(exists("AIChat/AIChatPane.cpp"));
-    CHECK(exists("script/scripts/01.No/folder.ini"));
-    CHECK(exists("script/scripts/04.Row/01.Insert/01.prefix.lua"));
+    CHECK(exists("src/script/scripts/lua_api.txt"));
+    CHECK(exists("docs/DOCS_MANIFEST.md"));
+    CHECK(exists("src/core/CrashReport.h"));
+    CHECK(exists("src/core/ShortcutCore.h"));
+    CHECK(exists("src/core/Config.h"));
+    CHECK(exists("src/script/ScriptManager.h"));
+    CHECK(exists("src/script/LuaParamParser.h"));
+    CHECK(exists("src/ui/ParamDialog.h"));
+    CHECK(exists("src/ui/ShortcutDialog.h"));
+    CHECK(exists("src/ui/MatchHighlight.h"));
+    CHECK(exists("src/AIChat/AIChatPane.cpp"));
+    CHECK(exists("src/script/scripts/01.No/folder.ini"));
+    CHECK(exists("src/script/scripts/04.Row/01.Insert/01.prefix.lua"));
 }
 
 // ---------------------------------------------------------------------------
@@ -80,7 +80,7 @@ static void test_key_files_exist() {
 static void test_doc_test_list_matches() {
     // Wide literal: the doc filename is Chinese; a narrow literal would
     // be UTF-8 bytes misread as the ACP by std::filesystem.
-    std::string doc = readFile(fs::path(g_mainDirW) / L"\u76ee\u5f55\u7ed3\u6784\u8bf4\u660e.md");
+    std::string doc = readFile(fs::path(g_mainDirW) / L"docs/\u76ee\u5f55\u7ed3\u6784\u8bf4\u660e.md");
     CHECK(!doc.empty());
     size_t pos = 0, missing = 0, found = 0;
     while ((pos = doc.find("test_", pos)) != std::string::npos) {
@@ -123,8 +123,8 @@ static void test_doc_test_list_matches() {
 // 3. APIs documented in script/scripts/lua_api.txt are registered in LuaEngine.cpp
 // ---------------------------------------------------------------------------
 static void test_documented_apis_registered() {
-    std::string doc = readFile(fs::path(g_mainDirW) / "script/scripts/lua_api.txt");
-    std::string eng = readFile(fs::path(g_mainDirW) / "script/LuaEngine.cpp");
+    std::string doc = readFile(fs::path(g_mainDirW) / "src/script/scripts/lua_api.txt");
+    std::string eng = readFile(fs::path(g_mainDirW) / "src/script/LuaEngine.cpp");
     std::set<std::string> missing;
     const char *kPrefixes[] = { "editor:", "win:" };
     size_t pos = 0;
@@ -160,8 +160,8 @@ static void test_documented_apis_registered() {
 // pecia.doc_get_text). A drift here means scripts/AI read a stale manual.
 // ---------------------------------------------------------------------------
 static void test_hostops_documented() {
-    std::string doc = readFile(fs::path(g_mainDirW) / "script/scripts/lua_api.txt");
-    std::string ops = readFile(fs::path(g_mainDirW) / "ui/MainWindow_ops.cpp");
+    std::string doc = readFile(fs::path(g_mainDirW) / "src/script/scripts/lua_api.txt");
+    std::string ops = readFile(fs::path(g_mainDirW) / "src/ui/MainWindow_ops.cpp");
     std::set<std::string> missing;
     const std::string pat = "reg.add({\"";
     size_t pos = 0;
@@ -237,7 +237,7 @@ static int langKeyCount(const std::string &rel) {
 
 static void test_lang_entry_capacity() {
     for (const char *code : kLangCodes) {
-        std::string rel = std::string("lang/") + code + ".ini";
+        std::string rel = std::string("assets/lang/") + code + ".ini";
         int n = langKeyCount(rel);
         if (n > I18N_MAX_ENTRIES)
             std::fprintf(stderr, "  %s: %d entries (cap %d) - the last %d key(s) would be SILENTLY dropped\n",
@@ -250,10 +250,10 @@ static void test_lang_entry_capacity() {
 }
 
 static void test_lang_key_parity() {
-    std::set<std::string> en = langKeys("lang/en.ini");
+    std::set<std::string> en = langKeys("assets/lang/en.ini");
     CHECK(!en.empty());
     for (const char *code : kLangCodes) {
-        std::string rel = std::string("lang/") + code + ".ini";
+        std::string rel = std::string("assets/lang/") + code + ".ini";
         int raw = langKeyCount(rel);
         std::set<std::string> keys = langKeys(rel);
         if (raw != (int)keys.size()) {
@@ -277,7 +277,7 @@ static void test_lang_key_parity() {
 static void test_theme_name_translations() {
     static const char *themes[] = { "light", "dark", "cream", "ice", "mint" };
     for (const char *stem : themes) {
-        fs::path p = fs::path(g_mainDirW) / "theme" / (std::string(stem) + ".ini");
+        fs::path p = fs::path(g_mainDirW) / "assets" / "theme" / (std::string(stem) + ".ini");
         std::string txt = readFile(p);
         CHECK(!txt.empty());
         std::map<std::string, std::string> kv;
@@ -334,7 +334,7 @@ static void test_readme_thirdparty_dirs() {
 // 6. Every file listed in DOCS_MANIFEST.md exists
 // ---------------------------------------------------------------------------
 static void test_manifest_files_exist() {
-    std::string manifest = readFile(fs::path(g_mainDirW) / "DOCS_MANIFEST.md");
+    std::string manifest = readFile(fs::path(g_mainDirW) / "docs/DOCS_MANIFEST.md");
     CHECK(!manifest.empty());
     std::istringstream ss(manifest);
     std::string line;
@@ -419,7 +419,7 @@ static int checkTreeAgainstDisk(const std::string &label, const fs::path &docPat
         std::fprintf(stderr, "  %s: no \"main/\" directory tree block found\n", label.c_str());
         return 1;
     }
-    if (inDoc.size() < 20) {   // guards against a gutted / stub tree
+    if (inDoc.size() < 10) {   // guards against a gutted / stub tree
         std::fprintf(stderr, "  %s: tree lists only %d entries - looks like a stub\n",
                      label.c_str(), (int)inDoc.size());
         return 1;
@@ -447,13 +447,13 @@ static void test_dir_tree_matches() {
         if (name == ".git") continue;   // VCS metadata, not a source entry
         onDisk.insert(name);
     }
-    CHECK(onDisk.size() >= 20);
+    CHECK(onDisk.size() >= 10);
 
     int bad = 0;
     // Wide literal: the doc filename is Chinese, and a narrow literal would be
     // UTF-8 bytes misread as the ACP by std::filesystem (see test 2).
     bad += checkTreeAgainstDisk("dir-tree doc",
-                                fs::path(g_mainDirW) / L"\u76ee\u5f55\u7ed3\u6784\u8bf4\u660e.md", onDisk);
+                                fs::path(g_mainDirW) / L"docs/\u76ee\u5f55\u7ed3\u6784\u8bf4\u660e.md", onDisk);
     bad += checkTreeAgainstDisk("README.md", fs::path(g_mainDirW) / "README.md", onDisk);
 
     int localized = 0;
@@ -493,8 +493,8 @@ static bool lineContainsCall(const std::string &src, const char *needle)
 
 static void test_source_hygiene()
 {
-    static const char *const dirs[] = { "core", "editor", "ui", "script",
-                                        "mdview", "agent", "AIChat", "LuaTool" };
+    static const char *const dirs[] = { "src/core", "src/editor", "src/ui", "src/script",
+                                        "src/mdview", "src/agent", "src/AIChat", "LuaTool" };
     int ansiBoxes = 0, foreignRegistrants = 0, nativeBoxes = 0;
     std::string lastOffender;
     for (const char *d : dirs) {
@@ -604,7 +604,7 @@ static void test_gui_test_labels() {
 }
 
 static void test_mcp_dispatcher_initialization_order() {
-    const std::string src = readFile(fs::path(g_mainDirW) / "agent/McpServer.cpp");
+    const std::string src = readFile(fs::path(g_mainDirW) / "src/agent/McpServer.cpp");
     const size_t cls = src.find("class StdioDispatcher");
     CHECK(cls != std::string::npos);
     if (cls == std::string::npos) return;
@@ -628,8 +628,8 @@ static void test_mcp_dispatcher_initialization_order() {
 }
 
 static void test_build_gate_commands() {
-    const std::string build = readFile(fs::path(g_mainDirW) / "build/5_build_pecia.bat");
-    const std::string full = readFile(fs::path(g_mainDirW) / "build/full.bat");
+    const std::string build = readFile(fs::path(g_mainDirW) / "tools/build/5_build_pecia.bat");
+    const std::string full = readFile(fs::path(g_mainDirW) / "tools/build/full.bat");
     CHECK(build.find("if \"%PECIA_GUI_TESTS%\"==\"1\"") != std::string::npos);
     CHECK(build.find("set \"PECIA_MCP_GATE=1\"") != std::string::npos);
     CHECK(build.find("ctest -LE gui --output-on-failure") != std::string::npos);

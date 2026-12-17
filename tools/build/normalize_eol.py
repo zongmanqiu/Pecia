@@ -16,10 +16,10 @@
 #   are left alone. Only line-ending bytes are ever rewritten.
 #
 # USAGE (run from anywhere; paths default to this script's parent repo)
-#   python build/normalize_eol.py --check          # report mismatches only
-#   python build/normalize_eol.py --fix            # rewrite mismatched files
-#   python build/normalize_eol.py --fix --quiet
-#   python build/normalize_eol.py --check --root E:/tmp/AI.Agent/Pecia/main
+#   python tools/build/normalize_eol.py --check          # report mismatches only
+#   python tools/build/normalize_eol.py --fix            # rewrite mismatched files
+#   python tools/build/normalize_eol.py --fix --quiet
+#   python tools/build/normalize_eol.py --check --root E:/tmp/AI.Agent/Pecia/main
 #
 # EXIT CODES
 #   --check: 0 = all files match, 1 = at least one mismatch.
@@ -39,8 +39,8 @@ SKIP_DIRS = {".git", "node_modules", "__pycache__", "target",
 def repo_root(explicit):
     if explicit:
         return os.path.abspath(explicit)
-    # This file lives in <repo>/build/normalize_eol.py
-    return os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+    # This file lives in <repo>/tools/build/normalize_eol.py
+    return os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 
 
 def git_attr_eol(root, rel_paths):

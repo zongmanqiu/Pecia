@@ -1,7 +1,7 @@
 # Pecia 发行流程清单（RELEASE_CHECKLIST.md）
 
 > 每次发布新版本（如 1.0.0 → 1.0.1）时**按顺序逐项执行**。
-> 本文档归并了散落在 `build/build_readme.md` 第六节、`core/Updater.cpp`
+> 本文档归并了散落在 `tools/build/build_readme.md` 第六节、`src/core/Updater.cpp`
 > 中的发行相关要求。
 
 ---
@@ -12,11 +12,11 @@
 |---|---|---|
 | `main/CMakeLists.txt` | `project(Pecia VERSION x.y.z ...)` | **唯一权威来源**。`PECIA_VERSION` 宏由此注入（见同文件 `target_compile_definitions`），关于页与更新检查自动跟随 |
 | `main/README.md` + `main/docs/README/README.<lang>.md` ×15 | 下载链接与版本表述：`releases/download/<ver>/Pecia_x64_<ver>.zip`（Gitee + GitHub 各一条） | 16 份文件**必须同步**（根与 docs/README 内各 2 处下载行） |
-| `main/example/ex1.markdown/ex1.md` | 版本表 `Pecia \| x.y.z` | 示例文档中的版本引用 |
+| `main/assets/example/ex1.markdown/ex1.md` | 版本表 `Pecia \| x.y.z` | 示例文档中的版本引用 |
 | `main/HISTORY.md` | 在文件**顶部**追加新版本小节（日期 + 新增/修复/变更） | **增量原则：只追加，旧内容一律保持原样**，不修改不删除 |
 
 > **Windows 文件属性（VERSIONINFO）自动跟随，不算手工同步项**：exe 的
-> 「属性 → 详细信息」版本由 `main/build/version_info.rc.in` 在 CMake 配置阶段
+> 「属性 → 详细信息」版本由 `main/tools/build/version_info.rc.in` 在 CMake 配置阶段
 > 经 `configure_file` 注入 `PROJECT_VERSION` 生成（见 CMakeLists 的
 > 「Windows VERSIONINFO resources」段）。改完 CMakeLists 里的版本号重新构建即可，
 > **不要手工改任何 `.rc`**。（m025 起只发布一个 `Pecia.exe`。）
@@ -25,16 +25,16 @@
 
 ## 二、发行前质量门禁（全部通过才可发行）
 
-1. **全量构建**：双击 `build/full.bat`（它设置 `PECIA_GUI_TESTS=1` 与 `PECIA_MCP_GATE=1`）；
+1. **全量构建**：双击 `tools/build/full.bat`（它设置 `PECIA_GUI_TESTS=1` 与 `PECIA_MCP_GATE=1`）；
 2. **ctest 全绿**：以 `ctest -N` 的实际注册数为准，全部用例必须通过（含无 `gui` 标签的常规门禁；完整发布门禁还需设 `PECIA_GUI_TESTS=1` 跑真实 MCP 等 GUI 用例）。红灯或必需用例的 `SKIP` 均不可发行；`export_e2e` 默认使用本地样例夹具，不依赖外网，只有显式 `--real-network` 巡检才允许在全部图源不可达时跳过，且必须核对跳过原因；
 3. **文档门禁**：`build/test_docs.exe` 输出 `0 failures`
    （改过任何文档/API/目录后必跑）；
 4. **零 C 警告**（`/W4 /WX` 级别，构建日志无 `warning C`）；
 5. **压力测试**：按 `docs/STRESS_TEST_PLAN.md` 跑完 A–H 用例并填写记录表，
-   重点确认大文档（`example/ex3.LargeMarkdown/` 3 档）与多标签场景；
+   重点确认大文档（`assets/example/ex3.LargeMarkdown/` 3 档）与多标签场景；
 6. **文件属性校验**：`build/Pecia.exe`
    右键 → 属性 → 详细信息，`文件版本 / 产品版本` 等于 `CMakeLists.txt`
-   的版本号（由 `build/version_info.rc.in` 自动生成；m025 起只发布一个 exe）。
+   的版本号（由 `tools/build/version_info.rc.in` 自动生成；m025 起只发布一个 exe）。
 
 ## 三、打包（手动）
 
@@ -42,8 +42,8 @@
 
 - 把项目根 `build/` 里的产物复制到 `release/<版本>/`，再压成
   **`Pecia_x64_<版本>.zip`**；
-- zip 内容：`exe（Pecia，工具窗已并入主程序）+ VC 运行库 DLL + lang/ + theme/ +
-  script/ + docs/ + LICENSE + THIRD-PARTY-NOTICES.md + licenses/`。REL-1 已由 CMake 的
+- zip 内容：`exe（Pecia，工具窗已并入主程序）+ VC 运行库 DLL + assets/lang/ + assets/theme/ +
+  src/script/ + docs/ + LICENSE + THIRD-PARTY-NOTICES.md + assets/licenses/`。REL-1 已由 CMake 的
   `pecia_copy_crt` 从所用 MSVC 的 Redist 目录复制 x64 release CRT DLL；打包前仍须确认实际 `build/`
   包含 `msvcp140.dll`、`vcruntime140.dll`、`vcruntime140_1.dll` 及当前工具集所需的其他运行库，
   并在干净 Windows VM 验证。若 configure 阶段警告找不到 Redist 目录，则该次构建未完成随包复制，
@@ -55,10 +55,10 @@
   `Pecia.pdb` 与 `Pecia.map`。每次发布必须按“版本 + exe SHA-256”归档对应 PDB/MAP（放内部符号库，
   不必放进用户 zip），并保存链接日志；`/FORCE:MULTIPLE` 仅用于两个 Rust staticlib 的重复 std 符号，
   需检查 LNK4006 没有扩大到非预期符号。崩溃 dump 的模块基址必须与该版本匹配后才能可靠反查。
-- **第三方许可（REL-3）**：`licenses/` 收录直接链接的 C/C++ 库文本，并新增
+- **第三方许可（REL-3）**：`assets/licenses/` 收录直接链接的 C/C++ 库文本，并新增
   `RUST-THIRD-PARTY-NOTICES.txt`（当前锁文件 178 个唯一 crate 的完整版权/许可汇总，源在
-  `main/licenses/`，由 `pecia_copy_licenses` 复制）。发布前确认该文件确实进入 `build/licenses/`
-  和 zip；依赖变化后用 `cargo-about` + `build/cargo-about.toml` 重新生成，不要只更新关键组件表。
+  `main/assets/licenses/`，由 `pecia_copy_licenses` 复制）。发布前确认该文件确实进入 `build/licenses/`
+  和 zip；依赖变化后用 `cargo-about` + `tools/build/cargo-about.toml` 重新生成，不要只更新关键组件表。
   同时核对 FLTK 归档数（当前 7）、litehtml（当前 25）与 `THIRD-PARTY-NOTICES.md` 一致。
 - **依赖完整性（REL-8，仍有缺口）**：`deps.txt` 的 marker 只证明目录/探针存在，不证明内容或摘要。
   本次发布仍需人工确认第三方版本/commit 与锁文件、检查下载来源；在 SHA-256 固定与校验落地前，
@@ -80,15 +80,15 @@
 1. 先在 `docs/history/en.md` 顶部补上这个版本的英文小节（标题写成
    `## <版本> (<日期>)`）——更新页的英文说明就是从这里取的，缺小节生成器会报错，
    不会悄悄退回中文；
-2. 生成更新清单：`python build/gen_update_json.py` → 写 `docs/update.json`。
-   版本取 CMakeLists、中文说明取 HISTORY.md、英文说明取 `docs/history/en.md`、
+2. 生成更新清单：`python tools/build/gen_update_json.py` → 写 `docs/update.json`。
+   版本取 CMakeLists、中文说明取 docs/HISTORY.md、英文说明取 `docs/history/en.md`、
    下载地址按 §三 的命名规则拼出；**清单里没有哈希**，所以不需要把 zip 交给生成器，
    手动打的包也能直接写清单；
 3. 提交并推送源码：把本版全部源码、文档（**含 `docs/update.json`**）一起 commit → push；
 4. 在 gitee 与 GitHub 两个仓库创建 release，**tag 名 = 版本号**（如 `1.0.1`），
    上传第三节的 `Pecia_x64_<版本>.zip` 作为附件（附件名不可改，下载地址与 §三 同源）；
    两仓内容不需要人工比对——GitHub 是 Gitee 的自动镜像，一致是结构上的保证；
-5. 清单文件**不要进发布包**（包里是 exe + lang/theme/script + 许可，见 §三）：
+5. 清单文件**不要进发布包**（包里是 exe + assets/lang/theme/script + 许可，见 §三）：
    程序运行时的缓存放 exe 同级的 `update.cache.json`，名字刻意不同，
    robocopy 覆盖安装目录时不会把出厂清单盖回用户机器上；
 6. **自动更新验证要用旧版本 exe 点"检查更新"**——远端产物会覆盖被测 exe（本机实测教训）。
@@ -99,7 +99,7 @@
 2. 自动更新链路：旧版本启动 → 帮助 > 检查更新 打开更新页 → 显示新版本与说明 →
    下载 → 进度走到 100% 并解压（清单不含哈希，包完整性只剩 zip 自身结构 + bat 里
    「解压后 `Pecia.exe` 必须存在」这一道兜底；传输截断已在下载阶段按 `Content-Length`
-   拦住，见 `开发指南.md` §十.4）→ 覆盖（`robocopy /e /is /it`：同名覆盖、
+   拦住，见 `docs/开发指南.md` §十.4）→ 覆盖（`robocopy /e /is /it`：同名覆盖、
    多余文件保留）→ 重启后关于页版本号正确；
    失败路径也要看一眼：把 `update_url_gitee` 改成一个不存在的路径，页面状态行应报
    「联网检查失败」，而不是谎报「已是最新版本」。原因（HTTP 404 / 超时）留在

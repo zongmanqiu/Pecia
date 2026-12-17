@@ -96,7 +96,7 @@ int main(int argc, char **argv)
          L"_" + std::to_wstring(runToken));
     const fs::path outDir  = runRoot / L"exp_out";
 
-    const fs::path mdPath = repoRoot / L"main" / L"example" / L"ex1.markdown" / L"ex1.md";
+    const fs::path mdPath = repoRoot / L"main" / L"assets" / L"example" / L"ex1.markdown" / L"ex1.md";
     if (!fs::exists(mdPath)) {
         std::printf("FAIL: 源码样例缺失（应在 main/example/ex1.markdown/ex1.md）\n");
         return 1;
@@ -129,7 +129,7 @@ int main(int argc, char **argv)
                 return false;
             static const fs::path sourceDir =
                 fs::weakly_canonical(exe_dir() / L"..") /
-                L"main" / L"example" / L"ex1.markdown";
+                L"main" / L"assets" / L"example" / L"ex1.markdown";
             const std::string name = lowerAscii(remote_image_file_name(url));
             if (name.empty()) return false;
             static const std::pair<const char *, const char *> kFixtures[] = {

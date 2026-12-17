@@ -22,7 +22,7 @@ import os
 import re
 import sys
 
-MAIN = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+MAIN = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 GITEE_REPO = "qiuzongman/pecia"
 GITHUB_REPO = "zongmanqiu/Pecia"
 ASSET = "Pecia_x64_%s.zip"
@@ -58,8 +58,8 @@ def section_from(text, heading_pattern, source, version):
 
 def build_manifest(version):
     published, notes = section_from(
-        read(os.path.join(MAIN, "HISTORY.md")),
-        r"^## @VERSION@（([0-9-]+)）\s*$", "HISTORY.md", version)
+        read(os.path.join(MAIN, "docs", "HISTORY.md")),
+        r"^## @VERSION@（([0-9-]+)）\s*$", "docs/HISTORY.md", version)
     en_path = os.path.join(MAIN, "docs", "history", "en.md")
     if not os.path.exists(en_path):
         sys.exit("缺少 docs/history/en.md（更新说明的英文来源）")

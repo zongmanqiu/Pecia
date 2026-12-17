@@ -54,12 +54,12 @@ static fs::path findScriptRoot() {
     wchar_t buf[MAX_PATH];
     if (GetModuleFileNameW(nullptr, buf, MAX_PATH) > 0) {
         const fs::path exeDir = fs::path(buf).parent_path();
-        // <repo>/build/test_builtin_scripts.exe -> <repo>/main/script/scripts
-        const fs::path cand = exeDir.parent_path() / "main" / "script" / "scripts";
+        // <repo>/build/test_builtin_scripts.exe -> <repo>/main/src/script/scripts
+        const fs::path cand = exeDir.parent_path() / "main" / "src" / "script" / "scripts";
         if (fs::is_directory(cand)) return cand;
     }
 #endif
-    return fs::path("script") / "scripts";
+    return fs::path("src") / "script" / "scripts";
 }
 
 static std::string readFile(const fs::path &p, bool *ok) {

@@ -188,7 +188,7 @@ static std::string readSource(const char *rel) {
 
 static void test_production_keeps_the_clamp() {
     // updateStatusBar(): the clamp must precede the call that hangs.
-    const std::string mw = readSource("ui/MainWindow_files.cpp");
+    const std::string mw = readSource("src/ui/MainWindow_files.cpp");
     CHECK(!mw.empty());
     if (!mw.empty()) {
         const size_t scan = mw.find("count_displayed_characters");
@@ -200,7 +200,7 @@ static void test_production_keeps_the_clamp() {
     // Editor::draw / updateLineHighlight: line_start/line_end take `pos`, so the
     // clamps must be in that file at all. (Two distinct guards: `len` for the
     // highlight path, `blen` for the draw path.)
-    const std::string ed = readSource("editor/Editor.cpp");
+    const std::string ed = readSource("src/editor/Editor.cpp");
     CHECK(!ed.empty());
     if (!ed.empty()) {
         CHECK(ed.find("if (pos > len) pos = len;") != std::string::npos);

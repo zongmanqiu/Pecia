@@ -47,7 +47,7 @@ echo ##################################################
 echo #  Pecia - wan zheng gou jian liu cheng
 echo ##################################################
 echo.
-echo shu chu jiang wei yu: %~dp0..\..\build\
+echo shu chu jiang wei yu: %~dp0..\..\..\build\
 echo.
 
 call "%~dp0_common.bat"
@@ -89,7 +89,7 @@ if "%EXIT_CODE%"=="1" (
     echo    quan bu liu cheng wan cheng
     echo ======================================
     echo.
-    echo shu chu mu lu: %~dp0..\..\build\
+    echo shu chu mu lu: %~dp0..\..\..\build\
     echo   Pecia.exe
     echo   lang/  theme/  script/
 )

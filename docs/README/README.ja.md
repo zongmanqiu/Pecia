@@ -34,7 +34,7 @@
 
 - Windows 10/11 x64（1803 以降、curl/tar ダウンロードツール内蔵）
 - **Visual Studio Build Tools 2022 / VS2022**（C++ デスクトップワークロード含む）
-  - スクリプトに同梱の `build/msvc_env.bat` で MSVC と Windows SDK を**自動検出**（vcvars/vswhere/開発者コマンドプロンプトに依存せず、通常の cmd で実行可能）。環境変数 `PECIA_MSVC_ROOT` / `PECIA_SDK_ROOT` でカスタムインストール先を指定することもできます
+  - スクリプトに同梱の `tools/build/msvc_env.bat` で MSVC と Windows SDK を**自動検出**（vcvars/vswhere/開発者コマンドプロンプトに依存せず、通常の cmd で実行可能）。環境変数 `PECIA_MSVC_ROOT` / `PECIA_SDK_ROOT` でカスタムインストール先を指定することもできます
 - **CMake ≥ 3.16**（PATH に含める必要あり。ジェネレータは **NMake Makefiles**、Ninja は不要）
 - **Rust ツールチェーン**（≥ 1.85、edition 2024 対応。mmdr と RaTeX の FFI レンダリングライブラリのコンパイル用。https://rustup.rs でインストール。初回ビルド時はネットワーク経由で crates.io から依存関係を取得します）
 - **ネットワーク接続**（初回ビルドのみ：2_download.bat の依存関係ダウンロード + 4_build_rust.bat の `cargo fetch` による crate 取得）
@@ -52,40 +52,24 @@ REM インクリメンタルビルド + テストで約1〜2分。
 build\full.bat
 ```
 
-> Step-by-step build scripts, tests and packaging: see `build/build_readme.md`. Release process: see `docs/RELEASE_CHECKLIST.md`. アーキテクチャ設計(プロセスモデル/レイヤリング/サブシステム)は `开发指南.md` の冒頭「アーキテクチャ概要」を参照。
+> Step-by-step build scripts, tests and packaging: see `tools/build/build_readme.md`. Release process: see `docs/RELEASE_CHECKLIST.md`. アーキテクチャ設計(プロセスモデル/レイヤリング/サブシステム)は `开发指南.md` の冒頭「アーキテクチャ概要」を参照。
 
 ## ディレクトリ構成
 
 ```
 main/
-├── CMakeLists.txt      ビルドルール（CMake エントリ）
-├── main.cpp            プログラムエントリ
-├── README.md           本ドキュメント（プロジェクト紹介/ダウンロード/画面/ビルド入門）
-├── docs/               他言語版 README(README.<lang>.md) + 画面スクリーンショット
-├── 目录结构说明.md      ディレクトリとモジュールの仕様（引き継ぎ時に必須）
-├── 开发指南.md         開発/リリース手順、アーキテクチャ概要とコミット前チェックリスト
-├── AGENTS.md           エンジニアリング規約（協力者/AI ルール）
-├── HISTORY.md          バージョン履歴（リリース時に先頭へ新しいバージョン節を追記。古い内容は変更しない）
-├── LICENSE             AGPL-3.0 公式本文の逐語版（UTF-8、BOM なし。条項の改変は不可）
+├── CMakeLists.txt  ビルドルール（CMake エントリ）
+├── main.cpp  プログラムエントリ
+├── README.md  本ドキュメント（プロジェクト紹介/ダウンロード/画面/ビルド入門）
+├── LICENSE  AGPL-3.0 公式本文の逐語版（UTF-8、BOM なし。条項の改変は不可）
 ├── THIRD-PARTY-NOTICES.md  サードパーティライブラリの通知（名称/バージョン/ライセンス/パッチ数）
-├── licenses/           サードパーティ許諾文本（Rust crate を含む）
-├── .gitignore          バージョン管理の無視ルール
-├── .gitattributes      改行コードとテキスト属性のルール
-├── core/               コア純論理（UI 無し）
-├── editor/             エディタコントロール
-├── ui/                 ウィンドウ/ダイアログ/ツールバー
-├── AIChat/             AI チャットパネル（独立した列）＋チャットログ
-├── agent/              MCP stdio エンドポイント（ツール一覧はホスト登録表から）
-├── script/             Lua スクリプトエンジン
-├── DOCS_MANIFEST.md    ドキュメント一覧（コード変更後に各項目を確認、test_docs で門衛チェック。純粋な開発用で exe には同梱されません）
-├── image/              画像リソース（pecia.ico / ai_bot.ico / lua.ico …）
-├── test/               ユニットテストソース
-├── lang/               言語ファイル（16 × .ini）
-├── theme/              テーマカラーファイル（light.ini/dark.ini/cream.ini/mint.ini/ice.ini）
-├── example/            ドキュメントサンプル（Markdown レンダリング効果の表示：Mermaid ダイアグラム、LaTeX 数式、画像など）
-├── patches/            .thirdparty ライブラリソースへの修正アーカイブ（ビルド時に自動適用）
-├── mdview/             Markdown プレビュー（プレビューパネル/HTML レンダリング、mmdr FFI ヘッダー含む）
-└── build/              ビルドスクリプトとビルド補助ソース
+├── .gitignore  バージョン管理の無視ルール
+├── .gitattributes  改行コードとテキスト属性のルール
+├── src/  コア純論理（UI 無し）
+├── assets/  画像リソース（pecia.ico / ai_bot.ico / lua.ico …）
+├── tools/  ビルドスクリプトとビルド補助ソース
+├── test/  ユニットテストソース
+└── docs/  他言語版 README(README.<lang>.md) + 画面スクリーンショット
 ```
 
 ## 技術スタック
@@ -105,9 +89,9 @@ main/
 | ビルド | CMake + NMake Makefiles + MSVC | — |
 
 > **ヒント**: サードパーティライブラリのソースコードをローカルで修正できます。修正後の完全なファイルは
-> `main/patches/<ライブラリ名>/` にアーカイブしてください（ビルド時に 3_patch.bat で自動上書き）。
+> `main/tools/patches/<ライブラリ名>/` にアーカイブしてください（ビルド時に 3_patch.bat で自動上書き）。
 > テキストの断片のみの記録は不可。アップグレード時は上記リポジトリから新しいバージョンを取得し、
-> パッチを再適用してください（build/FLTK_PATCHES.md の例を参照）。
+> パッチを再適用してください（tools/build/FLTK_PATCHES.md の例を参照）。
 > mmdr は resvg 0.47 を内包しています（プロジェクト唯一の SVG ラスタライザ：mermaid 図も LaTeX 数式の SVG も、これによって PNG にラスタライズされます）、RaTeX は SVG 文字列のみを生成し、resvg に直接依存しません。
 
 ---

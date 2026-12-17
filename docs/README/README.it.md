@@ -34,7 +34,7 @@
 
 - Windows 10/11 x64 (1803+; strumenti integrati curl/tar)
 - **Visual Studio Build Tools 2022 / VS2022** (con il workload "Desktop development with C++")
-  - Lo script `build/msvc_env.bat` **rileva automaticamente** MSVC e Windows SDK (non dipende da vcvars/vswhere/prompt dei sviluppatori; un semplice cmd è sufficiente). È anche possibile specificare percorsi personalizzati tramite le variabili d'ambiente `PECIA_MSVC_ROOT` / `PECIA_SDK_ROOT`.
+  - Lo script `tools/build/msvc_env.bat` **rileva automaticamente** MSVC e Windows SDK (non dipende da vcvars/vswhere/prompt dei sviluppatori; un semplice cmd è sufficiente). È anche possibile specificare percorsi personalizzati tramite le variabili d'ambiente `PECIA_MSVC_ROOT` / `PECIA_SDK_ROOT`.
 - **CMake ≥ 3.16** (deve essere presente in PATH; generatore: **NMake Makefiles**, Ninja non necessario)
 - **Toolchain Rust** (≥ 1.85, edition 2024; per la compilazione delle librerie FFI mmdr e RaTeX; installabile tramite https://rustup.rs; la prima build richiede connessione a Internet per scaricare le dipendenze da crates.io)
 - **Connessione Internet** (solo per la prima build: `2_download.bat` scarica le dipendenze, `4_build_rust.bat` esegue `cargo fetch`)
@@ -51,40 +51,24 @@ REM La durata della prima build dipende dalla rete e dalla potenza della worksta
 build\full.bat
 ```
 
-> Step-by-step build scripts, tests and packaging: see `build/build_readme.md`. Release process: see `docs/RELEASE_CHECKLIST.md`. Architettura (modello di processi/livelli/sottosistemi): consulta la 'Panoramica dell'architettura' all'inizio di `开发指南.md`.
+> Step-by-step build scripts, tests and packaging: see `tools/build/build_readme.md`. Release process: see `docs/RELEASE_CHECKLIST.md`. Architettura (modello di processi/livelli/sottosistemi): consulta la 'Panoramica dell'architettura' all'inizio di `开发指南.md`.
 
 ## Struttura delle directory
 
 ```
 main/
-├── CMakeLists.txt      Regole di build (ingresso CMake)
-├── main.cpp            Ingresso del programma
-├── README.md           Questa documentazione (presentazione del progetto/download/interfaccia/ingresso build)
-├── docs/               Versioni del README in altre lingue (README.<lang>.md) + screenshot dell'interfaccia
-├── 目录结构说明.md      Descrizione delle directory e dei moduli (da leggere obbligatoriamente prima di lavorare sul progetto)
-├── 开发指南.md         Flusso di sviluppo/rilascio, panoramica dell'architettura e checklist pre-commit
-├── AGENTS.md           Convenzioni di ingegneria (collaboratori/regole IA)
-├── HISTORY.md          Cronologia delle versioni (al rilascio, aggiungere una nuova sezione di versione in alto; lasciare invariato il contenuto precedente)
-├── LICENSE             Testo ufficiale letterale di AGPL-3.0 (UTF-8, senza BOM; i termini non devono essere modificati)
+├── CMakeLists.txt  Regole di build (ingresso CMake)
+├── main.cpp  Ingresso del programma
+├── README.md  Questa documentazione (presentazione del progetto/download/interfaccia/ingresso build)
+├── LICENSE  Testo ufficiale letterale di AGPL-3.0 (UTF-8, senza BOM; i termini non devono essere modificati)
 ├── THIRD-PARTY-NOTICES.md  Avvisi sulle librerie di terze parti (nome/versione/licenza/numero di patch)
-├── licenses/           Testi delle licenze di terze parti (inclusi crate Rust)
-├── .gitignore          Regole di esclusione del controllo di versione
-├── .gitattributes      Regole di fine riga e attributi di testo
-├── core/               Logica pura del core (senza UI)
-├── editor/             Widget dell'editor
-├── ui/                 Finestre/diaghi/barre degli strumenti
-├── AIChat/             Pannello chat IA (colonna propria) + registro chat
-├── agent/              Endpoint MCP stdio (elenco strumenti dal registro dell'host)
-├── script/             Motore di scripting Lua
-├── DOCS_MANIFEST.md    Registro della documentazione (verificato da test_docs dopo modifiche al codice; solo per sviluppo, non distribuito con exe)
-├── image/              Risorse grafiche (pecia.ico / ai_bot.ico / lua.ico …)
-├── test/               Sorgenti degli unit test
-├── lang/               File di localizzazione (16 × .ini)
-├── theme/              File dei temi (light.ini/dark.ini/cream.ini/mint.ini/ice.ini)
-├── example/            Esempi di documentazione (dimostrazione del rendering Markdown: diagrammi Mermaid, formule LaTeX, immagini, ecc.)
-├── patches/            Archivio delle modifiche alle librerie di terze parti (applicate automaticamente durante la build)
-├── mdview/             Anteprima Markdown (pannello di anteprima/rendering HTML, incluso l'header FFI di mmdr)
-└── build/              Script di build e codice sorgente di supporto
+├── .gitignore  Regole di esclusione del controllo di versione
+├── .gitattributes  Regole di fine riga e attributi di testo
+├── src/  Logica pura del core (senza UI)
+├── assets/  Risorse grafiche (pecia.ico / ai_bot.ico / lua.ico …)
+├── tools/  Script di build e codice sorgente di supporto
+├── test/  Sorgenti degli unit test
+└── docs/  Versioni del README in altre lingue (README.<lang>.md) + screenshot dell'interfaccia
 ```
 
 ## Stack tecnologico
@@ -104,9 +88,9 @@ main/
 | Build | CMake + NMake Makefiles + MSVC | — |
 
 > Suggerimento: è possibile apportare modifiche locali al codice sorgente delle librerie di terze parti;
-> i file modificati devono essere archiviati in `main/patches/<nome_libreria>/` (durante la build
+> i file modificati devono essere archiviati in `main/tools/patches/<nome_libreria>/` (durante la build
 > vengono sovrascritti automaticamente da 3_patch.bat). Aggiornando le versioni, le patch devono essere
-> riapplicate (vedere l'esempio in build/FLTK_PATCHES.md).
+> riapplicate (vedere l'esempio in tools/build/FLTK_PATCHES.md).
 > mmdr include resvg 0.47 (l'unico rasterizzatore SVG del progetto: sia i diagrammi mermaid che gli SVG delle formule LaTeX vengono rasterizzati in PNG da esso); RaTeX genera solo stringhe SVG e non dipende direttamente da resvg.
 
 ---

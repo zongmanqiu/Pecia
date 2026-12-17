@@ -34,7 +34,7 @@
 
 - Windows 10/11 x64（1803+ 以上，內建 curl/tar 下載工具）
 - **Visual Studio Build Tools 2022 / VS2022**（含 C++ 桌面工作負載）
-  - 腳本自帶 `build/msvc_env.bat` **自動探測** MSVC 與 Windows SDK（不依賴
+  - 腳本自帶 `tools/build/msvc_env.bat` **自動探測** MSVC 與 Windows SDK（不依賴
     vcvars/vswhere/開發者命令提示字元，普通 cmd 按兩下即可），也可用環境變數
     `PECIA_MSVC_ROOT` / `PECIA_SDK_ROOT` 指定自訂安裝位置
 - **CMake ≥ 3.16**（需在 PATH 中；產生器用 **NMake Makefiles**，無需 Ninja）
@@ -55,40 +55,24 @@ REM 首次耗時取決於網路與機器；之後複用快取，增量編譯 + �
 build\full.bat
 ```
 
-> Step-by-step build scripts, tests and packaging: see `build/build_readme.md`. Release process: see `docs/RELEASE_CHECKLIST.md`. 架構設計(進程模型/分層/子系統)見 `开发指南.md` 開頭「架構速覽」。
+> Step-by-step build scripts, tests and packaging: see `tools/build/build_readme.md`. Release process: see `docs/RELEASE_CHECKLIST.md`. 架構設計(進程模型/分層/子系統)見 `开发指南.md` 開頭「架構速覽」。
 
 ## 目錄結構
 
 ```
 main/
-├── CMakeLists.txt      建構規則（CMake 入口）
-├── main.cpp            程式入口
-├── README.md           本文檔(專案介紹/下載/界面/建構入口)
-├── docs/               其他語言的 README(README.<語言>.md) + 介面截圖
-├── 目录结构说明.md      目錄與模組規範（接手必讀）
-├── 开发指南.md         開發/發版流程、架構速覽與提交前檢查清單
-├── AGENTS.md           工程慣例（協作者/AI 規則）
-├── HISTORY.md          版本歷史（發版時於頂部新增版本區段；舊內容保持不變）
-├── LICENSE             AGPL-3.0 官方原文逐字版（UTF-8、無 BOM；條款不得修改）
+├── CMakeLists.txt  建構規則（CMake 入口）
+├── main.cpp  程式入口
+├── README.md  本文檔(專案介紹/下載/界面/建構入口)
+├── LICENSE  AGPL-3.0 官方原文逐字版（UTF-8、無 BOM；條款不得修改）
 ├── THIRD-PARTY-NOTICES.md  第三方函式庫聲明（名稱/版本/授權/修補數量）
-├── licenses/           第三方授權全文（含 Rust crate 授權彙總）
-├── .gitignore          版本控制忽略規則
-├── .gitattributes      換行與文字屬性規則
-├── core/               核心純邏輯（無 UI）
-├── editor/             編輯器控制項
-├── ui/                 視窗/對話方塊/工具列
-├── AIChat/             AI 對話面板（獨立一欄）＋對話記錄
-├── agent/              MCP stdio 端點（工具清單由宿主註冊表投影）
-├── script/             Lua 腳本引擎
-├── DOCS_MANIFEST.md    文件清單（改程式碼後逐項核對，test_docs 門禁；純開發用，不隨 exe 釋出）
-├── image/              圖片資源（pecia.ico / ai_bot.ico / lua.ico …）
-├── test/               單元測試原始碼
-├── lang/               語言檔案（16 × .ini）
-├── theme/              主題色彩檔案（light.ini/dark.ini/cream.ini/mint.ini/ice.ini）
-├── example/            文件案例（展示 Markdown 渲染效果：Mermaid 圖表、LaTeX 公式、圖片等）
-├── patches/            對 .thirdparty 函式庫原始碼的修改歸檔（建構時自動覆蓋套用）
-├── mdview/             Markdown 預覽（預覽面板/HTML 渲染，含 mmdr FFI 標頭）
-└── build/              建構腳本與建構輔助原始碼
+├── .gitignore  版本控制忽略規則
+├── .gitattributes  換行與文字屬性規則
+├── src/  核心純邏輯（無 UI）
+├── assets/  圖片資源（pecia.ico / ai_bot.ico / lua.ico …）
+├── tools/  建構腳本與建構輔助原始碼
+├── test/  單元測試原始碼
+└── docs/  其他語言的 README(README.<語言>.md) + 介面截圖
 ```
 
 ## 技術棧
@@ -108,8 +92,8 @@ main/
 | 建構 | CMake + NMake Makefiles + MSVC | — |
 
 > 提示：可對第三方函式庫原始碼做本地修改；修改後的完整檔案必須歸檔到
-> `main/patches/<庫名>/`（建構時由 3_patch.bat 自動覆蓋），僅記錄文字不完整。
-> 升級時從上述倉庫拉取新版本後重放補丁（見 build/FLTK_PATCHES.md 的範例）。
+> `main/tools/patches/<庫名>/`（建構時由 3_patch.bat 自動覆蓋），僅記錄文字不完整。
+> 升級時從上述倉庫拉取新版本後重放補丁（見 tools/build/FLTK_PATCHES.md 的範例）。
 > mmdr 內含 resvg 0.47（全專案唯一的 SVG 點陣化引擎：mermaid 圖與 LaTeX 公式的 SVG 均由它點陣化為 PNG）、RaTeX 僅生成 SVG 字串，不直接依賴 resvg。
 
 ---

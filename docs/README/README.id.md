@@ -34,7 +34,7 @@
 
 - Windows 10/11 x64 (1803 ke atas, tool unduhan bawaan curl/tar)
 - **Visual Studio Build Tools 2022 / VS2022** (dengan workload desktop C++)
-  - Script memiliki `build/msvc_env.bat` untuk **pendeteksian otomatis** MSVC dan Windows SDK (tidak bergantung pada vcvars/vswhere/command prompt developer, cukup klik dua kali di cmd biasa), atau gunakan variabel lingkungan `PECIA_MSVC_ROOT` / `PECIA_SDK_ROOT` untuk menentukan lokasi instalasi kustom
+  - Script memiliki `tools/build/msvc_env.bat` untuk **pendeteksian otomatis** MSVC dan Windows SDK (tidak bergantung pada vcvars/vswhere/command prompt developer, cukup klik dua kali di cmd biasa), atau gunakan variabel lingkungan `PECIA_MSVC_ROOT` / `PECIA_SDK_ROOT` untuk menentukan lokasi instalasi kustom
 - **CMake ≥ 3.16** (harus ada di PATH; generator menggunakan **NMake Makefiles**, tidak perlu Ninja)
 - **Toolchain Rust** (≥ 1.85, mendukung edition 2024; untuk mengkompilasi library FFI mmdr dan RaTeX,
   pasang melalui https://rustup.rs, pembangunan pertama memerlukan koneksi internet untuk mengambil dependensi dari crates.io)
@@ -52,40 +52,24 @@ REM Waktu pertama bergantung pada kecepatan internet dan komputer; setelah itu m
 build\full.bat
 ```
 
-> Step-by-step build scripts, tests and packaging: see `build/build_readme.md`. Release process: see `docs/RELEASE_CHECKLIST.md`. Desain arsitektur (model proses/lapisan/subsistem): lihat 'Ikhtisar Arsitektur' di awal `开发指南.md`.
+> Step-by-step build scripts, tests and packaging: see `tools/build/build_readme.md`. Release process: see `docs/RELEASE_CHECKLIST.md`. Desain arsitektur (model proses/lapisan/subsistem): lihat 'Ikhtisar Arsitektur' di awal `开发指南.md`.
 
 ## Struktur Direktori
 
 ```
 main/
-├── CMakeLists.txt      Aturan build (entry point CMake)
-├── main.cpp            Entry point program
-├── README.md           Dokumen ini (pengenalan proyek/unduh/antarmuka/entri build)
-├── docs/               Versi README dalam bahasa lain (README.<lang>.md) + tangkapan layar antarmuka
-├── 目录结构说明.md      Spesifikasi direktori dan modul (wajib baca untuk penerus)
-├── 开发指南.md         Alur pengembangan/rilis, ikhtisar arsitektur dan daftar periksa pra-commit
-├── AGENTS.md           Konvensi rekayasa (kontributor/aturan AI)
-├── HISTORY.md          Riwayat versi (saat rilis, tambahkan bagian versi baru di atas; biarkan konten lama tidak berubah)
-├── LICENSE             Teks resmi AGPL-3.0 apa adanya (UTF-8, tanpa BOM; ketentuan tidak boleh diubah)
+├── CMakeLists.txt  Aturan build (entry point CMake)
+├── main.cpp  Entry point program
+├── README.md  Dokumen ini (pengenalan proyek/unduh/antarmuka/entri build)
+├── LICENSE  Teks resmi AGPL-3.0 apa adanya (UTF-8, tanpa BOM; ketentuan tidak boleh diubah)
 ├── THIRD-PARTY-NOTICES.md  Pemberitahuan pustaka pihak ketiga (nama/versi/lisensi/jumlah patch)
-├── licenses/           Teks lisensi pihak ketiga (termasuk crate Rust)
-├── .gitignore          Aturan abaikan kontrol versi
-├── .gitattributes      Aturan akhir baris dan atribut teks
-├── core/               Logika inti murni (tanpa UI)
-├── editor/             Kontrol editor
-├── ui/                 Jendela / dialog / toolbar
-├── AIChat/             Panel obrolan AI (kolom sendiri) + log obrolan
-├── agent/              Endpoint MCP stdio (daftar tool dari registri host)
-├── script/             Engine skrip Lua
-├── DOCS_MANIFEST.md    Daftar dokumen (periksa satu per satu setelah mengubah kode, gerbang test_docs; hanya untuk pengembangan, tidak disertakan dengan exe)
-├── image/              Sumber daya gambar (pecia.ico / ai_bot.ico / lua.ico …)
-├── test/               Source code unit test
-├── lang/               File bahasa (16 × .ini)
-├── theme/              File warna tema (light.ini/dark.ini/cream.ini/mint.ini/ice.ini)
-├── example/            Contoh dokumentasi (menampilkan efek render Markdown: diagram Mermaid, rumus LaTeX, gambar, dll)
-├── patches/            Arsip modifikasi untuk source code pustaka .thirdparty (diterapkan otomatis saat build)
-├── mdview/             Pratinjau Markdown (panel pratinjau / render HTML, termasuk header mmdr FFI)
-└── build/              Script build dan source code pendukung build
+├── .gitignore  Aturan abaikan kontrol versi
+├── .gitattributes  Aturan akhir baris dan atribut teks
+├── src/  Logika inti murni (tanpa UI)
+├── assets/  Sumber daya gambar (pecia.ico / ai_bot.ico / lua.ico …)
+├── tools/  Script build dan source code pendukung build
+├── test/  Source code unit test
+└── docs/  Versi README dalam bahasa lain (README.<lang>.md) + tangkapan layar antarmuka
 ```
 
 ## Stack Teknis
@@ -105,8 +89,8 @@ main/
 | Build | CMake + NMake Makefiles + MSVC | — |
 
 > Tips: Anda dapat melakukan modifikasi lokal pada source code pustaka pihak ketiga; file yang dimodifikasi harus diarsipkan di
-> `main/patches/<nama-pustaka>/` (diterapkan otomatis oleh 3_patch.bat saat build), jangan hanya mencatat teks yang tidak lengkap.
-> Saat mengupgrade, ambil versi baru dari repository di atas dan terapkan ulang patch (lihat build/FLTK_PATCHES.md sebagai contoh).
+> `main/tools/patches/<nama-pustaka>/` (diterapkan otomatis oleh 3_patch.bat saat build), jangan hanya mencatat teks yang tidak lengkap.
+> Saat mengupgrade, ambil versi baru dari repository di atas dan terapkan ulang patch (lihat tools/build/FLTK_PATCHES.md sebagai contoh).
 > mmdr membundel resvg 0.47 (satu-satunya rasterizer SVG proyek: diagram mermaid dan SVG rumus LaTeX keduanya dirasterisasi menjadi PNG olehnya); RaTeX hanya menghasilkan string SVG dan tidak bergantung langsung pada resvg.
 
 ---

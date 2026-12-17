@@ -188,7 +188,7 @@ set(PECIA_PRODUCT   "Pecia")
 set(PECIA_FILEDESC  "Pecia Text Editor")
 set(PECIA_INTERNAL  "Pecia")
 set(PECIA_ORIGNAME  "Pecia.exe")
-configure_file("${CMAKE_SOURCE_DIR}/build/version_info.rc.in"
+configure_file("${CMAKE_SOURCE_DIR}/tools/build/version_info.rc.in"
                "${CMAKE_BINARY_DIR}/gen/version_pecia.rc" @ONLY)
 
 # ----------------------------------------------------------------------------
@@ -196,86 +196,86 @@ configure_file("${CMAKE_SOURCE_DIR}/build/version_info.rc.in"
 # ----------------------------------------------------------------------------
 add_executable(Pecia WIN32
     main.cpp
-    core/Config.cpp
-    core/DraftStore.cpp
-    core/CrashReport.cpp
-    core/I18n.cpp
-    core/Theme.cpp
-    core/UiBridge.cpp
-core/SearchCore.cpp
-core/EncodingCore.cpp
-core/TextStatistics.cpp
-core/OpLog.cpp
-core/ShortcutCore.cpp
-    editor/Document.cpp
-    editor/FontUtils.cpp
-    editor/Editor.cpp
-    editor/ImageAttach.cpp
-    script/LuaEngine.cpp
-    core/HostOps.cpp
-    script/LuaParamParser.cpp
-    script/ScriptManager.cpp
-    ui/MainWindow.cpp
-    ui/MainWindow_ops.cpp
-    agent/McpJson.cpp
-    agent/McpServer.cpp
- ui/MainWindow_toolbar.cpp
-ui/MainWindow_view.cpp
-ui/MainWindow_lua.cpp
-ui/MainWindow_lang.cpp
-ui/MainWindow_tabs.cpp
-ui/MainWindow_files.cpp
-ui/MainWindow_frame.cpp
-ui/MainWindow_settings.cpp
-ui/MainWindow_callbacks.cpp
-    ui/MainWindow_timers.cpp
-    ui/MainWindow_preview.cpp
-    ui/MainWindow_sidepanel.cpp
-    ui/SidePanel.cpp
-    ui/OutlineRows.cpp
-    ui/MenuTable.cpp
-    ui/Layout.cpp
-    ui/FindReplace.cpp
-ui/MatchHighlight.cpp
-    ui/GoTo.cpp
-    ui/SettingsDialog.cpp
-    ui/SettingsNav.cpp
-    ui/ShortcutDialog.cpp
-    ui/InfoWindow.cpp
-    ui/AboutDialog.cpp
-    ui/UpdateDialog.cpp
-    ui/TitleBar.cpp
-    ui/WindowFrame.cpp
-    ui/WindowShadow.cpp
-    ui/ConfirmDialog.cpp
-    ui/ParamDialog.cpp
-    ui/FontDialog.cpp
-    ui/DialogBase.cpp
-    ui/WidgetRegistry.cpp
-    ui/ScriptDialogs.cpp
-    ui/ImeInPlace.cpp
-    ui/ToolChrome.cpp
-    ui/UiBridge.cpp
-    AIChat/AIChatPane.cpp
-    core/AiApiClient.cpp
-    core/Updater.cpp
-    mdview/preprocess.cpp
-    mdview/image_export.cpp
-    mdview/block_layout.cpp
-    mdview/selection.cpp
-    mdview/container.cpp
-    mdview/preview_panel.cpp
-    build/pecia.rc
+    src/core/Config.cpp
+    src/core/DraftStore.cpp
+    src/core/CrashReport.cpp
+    src/core/I18n.cpp
+    src/core/Theme.cpp
+    src/core/UiBridge.cpp
+src/core/SearchCore.cpp
+src/core/EncodingCore.cpp
+src/core/TextStatistics.cpp
+src/core/OpLog.cpp
+src/core/ShortcutCore.cpp
+    src/editor/Document.cpp
+    src/editor/FontUtils.cpp
+    src/editor/Editor.cpp
+    src/editor/ImageAttach.cpp
+    src/script/LuaEngine.cpp
+    src/core/HostOps.cpp
+    src/script/LuaParamParser.cpp
+    src/script/ScriptManager.cpp
+    src/ui/MainWindow.cpp
+    src/ui/MainWindow_ops.cpp
+    src/agent/McpJson.cpp
+    src/agent/McpServer.cpp
+ src/ui/MainWindow_toolbar.cpp
+src/ui/MainWindow_view.cpp
+src/ui/MainWindow_lua.cpp
+src/ui/MainWindow_lang.cpp
+src/ui/MainWindow_tabs.cpp
+src/ui/MainWindow_files.cpp
+src/ui/MainWindow_frame.cpp
+src/ui/MainWindow_settings.cpp
+src/ui/MainWindow_callbacks.cpp
+    src/ui/MainWindow_timers.cpp
+    src/ui/MainWindow_preview.cpp
+    src/ui/MainWindow_sidepanel.cpp
+    src/ui/SidePanel.cpp
+    src/ui/OutlineRows.cpp
+    src/ui/MenuTable.cpp
+    src/ui/Layout.cpp
+    src/ui/FindReplace.cpp
+src/ui/MatchHighlight.cpp
+    src/ui/GoTo.cpp
+    src/ui/SettingsDialog.cpp
+    src/ui/SettingsNav.cpp
+    src/ui/ShortcutDialog.cpp
+    src/ui/InfoWindow.cpp
+    src/ui/AboutDialog.cpp
+    src/ui/UpdateDialog.cpp
+    src/ui/TitleBar.cpp
+    src/ui/WindowFrame.cpp
+    src/ui/WindowShadow.cpp
+    src/ui/ConfirmDialog.cpp
+    src/ui/ParamDialog.cpp
+    src/ui/FontDialog.cpp
+    src/ui/DialogBase.cpp
+    src/ui/WidgetRegistry.cpp
+    src/ui/ScriptDialogs.cpp
+    src/ui/ImeInPlace.cpp
+    src/ui/ToolChrome.cpp
+    src/ui/UiBridge.cpp
+    src/AIChat/AIChatPane.cpp
+    src/core/AiApiClient.cpp
+    src/core/Updater.cpp
+    src/mdview/preprocess.cpp
+    src/mdview/image_export.cpp
+    src/mdview/block_layout.cpp
+    src/mdview/selection.cpp
+    src/mdview/container.cpp
+    src/mdview/preview_panel.cpp
+    tools/build/pecia.rc
     "${CMAKE_BINARY_DIR}/gen/version_pecia.rc"
 )
 
 # rc.exe only tells the generator about the .rc itself, so swapping image/pecia.ico
 # alone relinks nothing and silently ships the previous icon. Track what the .rc reads.
-set_property(SOURCE build/pecia.rc PROPERTY OBJECT_DEPENDS
-    ${CMAKE_SOURCE_DIR}/build/pecia.manifest
-    ${CMAKE_SOURCE_DIR}/image/pecia.ico
-    ${CMAKE_SOURCE_DIR}/image/WeChatPay.svg
-    ${CMAKE_SOURCE_DIR}/image/ALiPay.svg)
+set_property(SOURCE tools/build/pecia.rc PROPERTY OBJECT_DEPENDS
+    ${CMAKE_SOURCE_DIR}/tools/build/pecia.manifest
+    ${CMAKE_SOURCE_DIR}/assets/image/pecia.ico
+    ${CMAKE_SOURCE_DIR}/assets/image/WeChatPay.svg
+    ${CMAKE_SOURCE_DIR}/assets/image/ALiPay.svg)
 
 if(MSVC)
     # Zero-warning policy (2026-10-23): every FIRST-PARTY target（三个 exe + 全部
@@ -289,12 +289,13 @@ endif()
 
 target_include_directories(Pecia PRIVATE
     ${CMAKE_SOURCE_DIR}
-    ${CMAKE_SOURCE_DIR}/core
-    ${CMAKE_SOURCE_DIR}/editor
-    ${CMAKE_SOURCE_DIR}/script
-    ${CMAKE_SOURCE_DIR}/ui
-    ${CMAKE_SOURCE_DIR}/build
-    ${CMAKE_SOURCE_DIR}/mdview
+    ${CMAKE_SOURCE_DIR}/src
+    ${CMAKE_SOURCE_DIR}/src/core
+    ${CMAKE_SOURCE_DIR}/src/editor
+    ${CMAKE_SOURCE_DIR}/src/script
+    ${CMAKE_SOURCE_DIR}/src/ui
+    ${CMAKE_SOURCE_DIR}/tools/build
+    ${CMAKE_SOURCE_DIR}/src/mdview
     ${CMAKE_SOURCE_DIR}/../.thirdparty/litehtml-0.10/include
     # mdview/block_layout.cpp 直接用 gumbo 的源码位置信息切分大文档（切点必须
     # 落在 <body> 顶层元素之间）。litehtml 自带的 gumbo 是内部依赖，这里显式
@@ -387,10 +388,10 @@ endif()
 # I18n loader finds them when the app is launched from build/.
 add_custom_target(pecia_copy_lang ALL
     COMMAND ${CMAKE_COMMAND}
-        "-DSOURCE_DIR=${CMAKE_SOURCE_DIR}/lang"
+        "-DSOURCE_DIR=${CMAKE_SOURCE_DIR}/assets/lang"
         "-DDEST_DIR=${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/lang"
         "-DMANIFEST_NAME=.pecia_tracked_files.txt"
-        -P "${CMAKE_SOURCE_DIR}/build/copy_tracked_resources.cmake"
+        -P "${CMAKE_SOURCE_DIR}/tools/build/copy_tracked_resources.cmake"
     COMMENT "Syncing language files to output directory"
     VERBATIM
 )
@@ -400,10 +401,10 @@ add_dependencies(Pecia pecia_copy_lang)
 # exe-adjacent theme/ folder at runtime (settings.ini only records theme.name).
 add_custom_target(pecia_copy_theme ALL
     COMMAND ${CMAKE_COMMAND}
-        "-DSOURCE_DIR=${CMAKE_SOURCE_DIR}/theme"
+        "-DSOURCE_DIR=${CMAKE_SOURCE_DIR}/assets/theme"
         "-DDEST_DIR=${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/theme"
         "-DMANIFEST_NAME=.pecia_tracked_files.txt"
-        -P "${CMAKE_SOURCE_DIR}/build/copy_tracked_resources.cmake"
+        -P "${CMAKE_SOURCE_DIR}/tools/build/copy_tracked_resources.cmake"
     COMMENT "Syncing theme files to output directory"
     VERBATIM
 )
@@ -417,9 +418,9 @@ add_dependencies(Pecia pecia_copy_theme)
 # user files in build/script are preserved.
 add_custom_target(pecia_copy_scripts ALL
     COMMAND ${CMAKE_COMMAND}
-        "-DSOURCE_DIR=${CMAKE_SOURCE_DIR}/script/scripts"
+        "-DSOURCE_DIR=${CMAKE_SOURCE_DIR}/src/script/scripts"
         "-DDEST_DIR=${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/script"
-        -P "${CMAKE_SOURCE_DIR}/build/copy_builtin_scripts.cmake"
+        -P "${CMAKE_SOURCE_DIR}/tools/build/copy_builtin_scripts.cmake"
     COMMENT "Syncing default Lua scripts"
     VERBATIM
 )
@@ -474,7 +475,7 @@ add_custom_target(pecia_copy_licenses ALL
         "${CMAKE_SOURCE_DIR}/THIRD-PARTY-NOTICES.md"
         "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/THIRD-PARTY-NOTICES.md"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
-        "${CMAKE_SOURCE_DIR}/licenses/RUST-THIRD-PARTY-NOTICES.txt"
+        "${CMAKE_SOURCE_DIR}/assets/licenses/RUST-THIRD-PARTY-NOTICES.txt"
         "${PECIA_LICENSE_DIR}/RUST-THIRD-PARTY-NOTICES.txt"
     # Verbatim license texts of the directly linked C/C++ libraries.
     # Note the upstream filenames differ per project (FLTK ships COPYING, Lua
@@ -537,10 +538,11 @@ enable_testing()
 # order, stats) - no FLTK widgets, no MainWindow (m020 single-source core).
 add_executable(test_host_ops
     test/test_host_ops.cpp
-    core/HostOps.cpp
+    src/core/HostOps.cpp
 )
 target_include_directories(test_host_ops PRIVATE
     ${CMAKE_SOURCE_DIR}
+    ${CMAKE_SOURCE_DIR}/src
 )
 if(MSVC)
     target_compile_options(test_host_ops PRIVATE /utf-8 /permissive- /W4 /WX /MD)
@@ -564,9 +566,9 @@ set_tests_properties(mcp_stdio PROPERTIES SKIP_REGULAR_EXPRESSION "PECIA-GATE-SK
 
 add_executable(test_search_core
     test/test_search_core.cpp
-    core/SearchCore.cpp
+    src/core/SearchCore.cpp
 )
-target_include_directories(test_search_core PRIVATE ${CMAKE_SOURCE_DIR})
+target_include_directories(test_search_core PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/src)
 if(MSVC)
     target_compile_options(test_search_core PRIVATE /utf-8 /permissive- /W4 /WX /MD)
     target_compile_definitions(test_search_core PRIVATE _CRT_SECURE_NO_WARNINGS)
@@ -575,10 +577,10 @@ add_test(NAME search_core COMMAND test_search_core)
 
 add_executable(test_encoding_core
     test/test_encoding_core.cpp
-    core/EncodingCore.cpp
-    core/TextStatistics.cpp
+    src/core/EncodingCore.cpp
+    src/core/TextStatistics.cpp
 )
-target_include_directories(test_encoding_core PRIVATE ${CMAKE_SOURCE_DIR})
+target_include_directories(test_encoding_core PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/src)
 if(MSVC)
     target_compile_options(test_encoding_core PRIVATE /utf-8 /permissive- /W4 /WX /MD)
     target_compile_definitions(test_encoding_core PRIVATE _CRT_SECURE_NO_WARNINGS)
@@ -592,13 +594,14 @@ set_tests_properties(encoding_core_no_gb18030 PROPERTIES ENVIRONMENT "PECIA_FORC
 add_executable(test_document
     test/test_document.cpp
     test/test_stubs.cpp
-    editor/Document.cpp
-    core/EncodingCore.cpp
-    core/UiBridge.cpp
-    core/I18n.cpp
+    src/editor/Document.cpp
+    src/core/EncodingCore.cpp
+    src/core/UiBridge.cpp
+    src/core/I18n.cpp
 )
 target_include_directories(test_document PRIVATE
     ${CMAKE_SOURCE_DIR}
+    ${CMAKE_SOURCE_DIR}/src
     ${FLTK_INCLUDE_DIRS}
 )
 if(MSVC)
@@ -630,13 +633,14 @@ add_test(NAME document COMMAND test_document)
 add_executable(test_preview_gate
     test/test_preview_gate.cpp
     test/test_stubs.cpp
-    editor/Document.cpp
-    core/EncodingCore.cpp
-    core/UiBridge.cpp
-    core/I18n.cpp
+    src/editor/Document.cpp
+    src/core/EncodingCore.cpp
+    src/core/UiBridge.cpp
+    src/core/I18n.cpp
 )
 target_include_directories(test_preview_gate PRIVATE
     ${CMAKE_SOURCE_DIR}
+    ${CMAKE_SOURCE_DIR}/src
     ${FLTK_INCLUDE_DIRS}
 )
 if(MSVC)
@@ -677,11 +681,12 @@ add_test(NAME preview_gate COMMAND test_preview_gate)
 # it stays a fast gate -- large documents are out of scope entirely.
 add_executable(test_preview_mem
     test/test_preview_mem.cpp
-    mdview/preprocess.cpp
+    src/mdview/preprocess.cpp
 )
 target_include_directories(test_preview_mem PRIVATE
     ${CMAKE_SOURCE_DIR}
-    ${CMAKE_SOURCE_DIR}/mdview
+    ${CMAKE_SOURCE_DIR}/src
+    ${CMAKE_SOURCE_DIR}/src/mdview
     ${PECIA_THIRDPARTY}/stb-2026-12-11
     ${FLTK_INCLUDE_DIRS}
 )
@@ -723,11 +728,12 @@ set_tests_properties(preview_mem PROPERTIES TIMEOUT 60)
 # not on the byte budget or px-per-KB constants, which are tuning knobs.
 add_executable(test_block_layout
     test/test_block_layout.cpp
-    mdview/block_layout.cpp
+    src/mdview/block_layout.cpp
 )
 target_include_directories(test_block_layout PRIVATE
     ${CMAKE_SOURCE_DIR}
-    ${CMAKE_SOURCE_DIR}/mdview
+    ${CMAKE_SOURCE_DIR}/src
+    ${CMAKE_SOURCE_DIR}/src/mdview
     ${PECIA_THIRDPARTY}/litehtml-0.10/include
     ${PECIA_THIRDPARTY}/litehtml-0.10/src/gumbo/include
 )
@@ -750,12 +756,13 @@ set_tests_properties(block_layout PROPERTIES TIMEOUT 60)
 # 矩形几何与复制文本。桩容器按 8px/字节量宽，期望的几何是精确值而非近似。
 add_executable(test_preview_selection
     test/test_preview_selection.cpp
-    mdview/selection.cpp
-    core/SearchCore.cpp   # 预览内查找复用编辑区的搜索语义（rawSearchForward 等）
+    src/mdview/selection.cpp
+    src/core/SearchCore.cpp # 预览内查找复用编辑区的搜索语义（rawSearchForward 等）
 )
 target_include_directories(test_preview_selection PRIVATE
     ${CMAKE_SOURCE_DIR}
-    ${CMAKE_SOURCE_DIR}/mdview
+    ${CMAKE_SOURCE_DIR}/src
+    ${CMAKE_SOURCE_DIR}/src/mdview
     ${PECIA_THIRDPARTY}/litehtml-0.10/include
 )
 if(MSVC)
@@ -783,6 +790,7 @@ add_executable(test_litehtml_css_pool
 )
 target_include_directories(test_litehtml_css_pool PRIVATE
     ${CMAKE_SOURCE_DIR}
+    ${CMAKE_SOURCE_DIR}/src
     ${PECIA_THIRDPARTY}/litehtml-0.10/include
 )
 if(MSVC)
@@ -805,6 +813,7 @@ add_executable(test_text_width_cache
 )
 target_include_directories(test_text_width_cache PRIVATE
     ${CMAKE_SOURCE_DIR}
+    ${CMAKE_SOURCE_DIR}/src
 )
 if(MSVC)
     target_compile_options(test_text_width_cache PRIVATE /utf-8 /permissive- /W4 /WX /MD)
@@ -822,6 +831,7 @@ add_executable(test_scroll_geom
 )
 target_include_directories(test_scroll_geom PRIVATE
     ${CMAKE_SOURCE_DIR}
+    ${CMAKE_SOURCE_DIR}/src
 )
 if(MSVC)
     target_compile_options(test_scroll_geom PRIVATE /utf-8 /permissive- /W4 /WX /MD)
@@ -842,6 +852,7 @@ add_executable(test_nest_depth
 )
 target_include_directories(test_nest_depth PRIVATE
     ${CMAKE_SOURCE_DIR}
+    ${CMAKE_SOURCE_DIR}/src
     ${PECIA_THIRDPARTY}/litehtml-0.10/include
     # gumbo.h, for the diagnostic that parses without building a litehtml tree
     ${PECIA_THIRDPARTY}/litehtml-0.10/src/gumbo/include
@@ -861,11 +872,12 @@ set_tests_properties(nest_depth PROPERTIES TIMEOUT 120)
 # md4c/litehtml/两个 Rust FFI，链接面最小。
 add_executable(test_md_export
     test/test_md_export.cpp
-    mdview/image_export.cpp
+    src/mdview/image_export.cpp
 )
 target_include_directories(test_md_export PRIVATE
     ${CMAKE_SOURCE_DIR}
-    ${CMAKE_SOURCE_DIR}/mdview
+    ${CMAKE_SOURCE_DIR}/src
+    ${CMAKE_SOURCE_DIR}/src/mdview
     ${FLTK_INCLUDE_DIRS}
 )
 if(MSVC)
@@ -890,8 +902,9 @@ add_executable(test_vscroll_geom
 )
 target_include_directories(test_vscroll_geom PRIVATE
     ${CMAKE_SOURCE_DIR}
-    ${CMAKE_SOURCE_DIR}/ui
-    ${CMAKE_SOURCE_DIR}/core
+    ${CMAKE_SOURCE_DIR}/src
+    ${CMAKE_SOURCE_DIR}/src/ui
+    ${CMAKE_SOURCE_DIR}/src/core
     ${CMAKE_SOURCE_DIR}/test
     ${FLTK_INCLUDE_DIRS}
 )
@@ -929,8 +942,9 @@ add_executable(test_vscroll_reach
 )
 target_include_directories(test_vscroll_reach PRIVATE
     ${CMAKE_SOURCE_DIR}
-    ${CMAKE_SOURCE_DIR}/ui
-    ${CMAKE_SOURCE_DIR}/core
+    ${CMAKE_SOURCE_DIR}/src
+    ${CMAKE_SOURCE_DIR}/src/ui
+    ${CMAKE_SOURCE_DIR}/src/core
     ${CMAKE_SOURCE_DIR}/test
     ${FLTK_INCLUDE_DIRS}
 )
@@ -966,12 +980,13 @@ set_tests_properties(vscroll_reach PROPERTIES LABELS "gui")
 # 忽略两个 staticlib 在 LTO 后的重复 std 符号（理由同 Pecia 目标）。
 add_executable(test_export_e2e
     test/test_export_e2e.cpp
-    mdview/preprocess.cpp
-    mdview/image_export.cpp
+    src/mdview/preprocess.cpp
+    src/mdview/image_export.cpp
 )
 target_include_directories(test_export_e2e PRIVATE
     ${CMAKE_SOURCE_DIR}
-    ${CMAKE_SOURCE_DIR}/mdview
+    ${CMAKE_SOURCE_DIR}/src
+    ${CMAKE_SOURCE_DIR}/src/mdview
     # preprocess.cpp 要 stb_image_write.h（公式/图表落盘），路径复用主目标的
     # 变量，不写死版本化目录名。
     ${PECIA_THIRDPARTY}/stb-2026-12-11
@@ -1013,18 +1028,19 @@ add_executable(test_match_highlight
     test/test_match_highlight.cpp
     test/test_stubs.cpp
     test/test_mainwindow_stubs.cpp
-    ui/MatchHighlight.cpp
-    editor/FontUtils.cpp
-    editor/Editor.cpp
-    editor/ImageAttach.cpp
-    ui/ImeInPlace.cpp
-    core/Config.cpp
-    core/UiBridge.cpp
-    core/OpLog.cpp
-    core/I18n.cpp
+    src/ui/MatchHighlight.cpp
+    src/editor/FontUtils.cpp
+    src/editor/Editor.cpp
+    src/editor/ImageAttach.cpp
+    src/ui/ImeInPlace.cpp
+    src/core/Config.cpp
+    src/core/UiBridge.cpp
+    src/core/OpLog.cpp
+    src/core/I18n.cpp
 )
 target_include_directories(test_match_highlight PRIVATE
     ${CMAKE_SOURCE_DIR}
+    ${CMAKE_SOURCE_DIR}/src
     ${FLTK_INCLUDE_DIRS}
 )
 if(MSVC)
@@ -1058,20 +1074,21 @@ add_executable(test_paste_media
     test/test_paste_media.cpp
     test/test_stubs.cpp
     test/test_mainwindow_stubs.cpp
-    ui/MatchHighlight.cpp
-    editor/FontUtils.cpp
-    editor/Editor.cpp
-    editor/ImageAttach.cpp
-    editor/Document.cpp
-    ui/ImeInPlace.cpp
-    core/Config.cpp
-    core/EncodingCore.cpp
-    core/UiBridge.cpp
-    core/OpLog.cpp
-    core/I18n.cpp
+    src/ui/MatchHighlight.cpp
+    src/editor/FontUtils.cpp
+    src/editor/Editor.cpp
+    src/editor/ImageAttach.cpp
+    src/editor/Document.cpp
+    src/ui/ImeInPlace.cpp
+    src/core/Config.cpp
+    src/core/EncodingCore.cpp
+    src/core/UiBridge.cpp
+    src/core/OpLog.cpp
+    src/core/I18n.cpp
 )
 target_include_directories(test_paste_media PRIVATE
     ${CMAKE_SOURCE_DIR}
+    ${CMAKE_SOURCE_DIR}/src
     ${FLTK_INCLUDE_DIRS}
 )
 if(MSVC)
@@ -1100,11 +1117,12 @@ add_test(NAME paste_media COMMAND test_paste_media)
 add_executable(test_config
     test/test_config.cpp
     test/test_stubs.cpp
-    core/Config.cpp
-    core/OpLog.cpp
+    src/core/Config.cpp
+    src/core/OpLog.cpp
 )
 target_include_directories(test_config PRIVATE
     ${CMAKE_SOURCE_DIR}
+    ${CMAKE_SOURCE_DIR}/src
     ${FLTK_INCLUDE_DIRS}
 )
 if(MSVC)
@@ -1134,9 +1152,9 @@ add_test(NAME config COMMAND test_config)
 add_executable(test_i18n
     test/test_i18n.cpp
     test/test_stubs.cpp
-    core/I18n.cpp
+    src/core/I18n.cpp
 )
-target_include_directories(test_i18n PRIVATE ${CMAKE_SOURCE_DIR} ${FLTK_INCLUDE_DIRS})
+target_include_directories(test_i18n PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/src ${FLTK_INCLUDE_DIRS})
 if(MSVC)
     target_compile_options(test_i18n PRIVATE /utf-8 /permissive- /W4 /WX /MD)
     target_compile_definitions(test_i18n PRIVATE _CRT_SECURE_NO_WARNINGS UNICODE _UNICODE)
@@ -1147,9 +1165,9 @@ add_dependencies(test_i18n pecia_copy_lang)
 
 add_executable(test_ai_api_client
     test/test_ai_api_client.cpp
-    core/AiApiClient.cpp
+    src/core/AiApiClient.cpp
 )
-target_include_directories(test_ai_api_client PRIVATE ${CMAKE_SOURCE_DIR})
+target_include_directories(test_ai_api_client PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/src)
 if(MSVC)
     target_compile_options(test_ai_api_client PRIVATE /utf-8 /permissive- /W4 /WX /MD)
     target_compile_definitions(test_ai_api_client PRIVATE _CRT_SECURE_NO_WARNINGS)
@@ -1158,7 +1176,7 @@ target_link_libraries(test_ai_api_client PRIVATE winhttp ws2_32)
 add_test(NAME ai_api_client COMMAND test_ai_api_client)
 
 add_executable(test_update_url test/test_update_url.cpp)
-target_include_directories(test_update_url PRIVATE ${CMAKE_SOURCE_DIR})
+target_include_directories(test_update_url PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/src)
 if(MSVC)
     target_compile_options(test_update_url PRIVATE /utf-8 /permissive- /W4 /WX /MD)
     target_compile_definitions(test_update_url PRIVATE _CRT_SECURE_NO_WARNINGS)
@@ -1171,11 +1189,12 @@ add_test(NAME update_url COMMAND test_update_url)
 
 add_executable(test_draft_store
     test/test_draft_store.cpp
-    core/DraftStore.cpp
-    core/EncodingCore.cpp
+    src/core/DraftStore.cpp
+    src/core/EncodingCore.cpp
 )
 target_include_directories(test_draft_store PRIVATE
     ${CMAKE_SOURCE_DIR}
+    ${CMAKE_SOURCE_DIR}/src
     ${FLTK_INCLUDE_DIRS}
 )
 if(MSVC)
@@ -1188,10 +1207,11 @@ add_test(NAME draft_store COMMAND test_draft_store)
 
 add_executable(test_param_parser
     test/test_param_parser.cpp
-    script/LuaParamParser.cpp
+    src/script/LuaParamParser.cpp
 )
 target_include_directories(test_param_parser PRIVATE
     ${CMAKE_SOURCE_DIR}
+    ${CMAKE_SOURCE_DIR}/src
 )
 if(MSVC)
     target_compile_options(test_param_parser PRIVATE /utf-8 /permissive- /W4 /WX /MD)
@@ -1204,6 +1224,7 @@ add_executable(test_docs
 )
 target_include_directories(test_docs PRIVATE
     ${CMAKE_SOURCE_DIR}
+    ${CMAKE_SOURCE_DIR}/src
 )
 if(MSVC)
     target_compile_options(test_docs PRIVATE /utf-8 /permissive- /W4 /WX /MD)
@@ -1214,14 +1235,15 @@ add_test(NAME docs COMMAND test_docs)
 add_executable(test_lua_engine
 test/test_lua_engine.cpp
 test/test_stubs.cpp
-script/LuaEngine.cpp
-core/HostOps.cpp
-core/OpLog.cpp
-core/UiBridge.cpp
-core/I18n.cpp
+src/script/LuaEngine.cpp
+src/core/HostOps.cpp
+src/core/OpLog.cpp
+src/core/UiBridge.cpp
+src/core/I18n.cpp
 )
 target_include_directories(test_lua_engine PRIVATE
     ${CMAKE_SOURCE_DIR}
+    ${CMAKE_SOURCE_DIR}/src
     ${LUA_DIR}
     ${PCRE2_DIR}/src
     ${FLTK_INCLUDE_DIRS}
@@ -1255,10 +1277,11 @@ add_dependencies(test_lua_engine pecia_copy_scripts)
 add_executable(test_undo_guard
     test/test_undo_guard.cpp
     test/test_stubs.cpp
-    core/OpLog.cpp
+    src/core/OpLog.cpp
 )
 target_include_directories(test_undo_guard PRIVATE
     ${CMAKE_SOURCE_DIR}
+    ${CMAKE_SOURCE_DIR}/src
     ${FLTK_INCLUDE_DIRS}
 )
 if(MSVC)
@@ -1288,11 +1311,12 @@ set_tests_properties(undo_guard PROPERTIES TIMEOUT 30)
 add_executable(test_script_manager
     test/test_script_manager.cpp
     test/test_stubs.cpp
-    script/ScriptManager.cpp
-    core/I18n.cpp
+    src/script/ScriptManager.cpp
+    src/core/I18n.cpp
 )
 target_include_directories(test_script_manager PRIVATE
     ${CMAKE_SOURCE_DIR}
+    ${CMAKE_SOURCE_DIR}/src
     ${FLTK_INCLUDE_DIRS}
 )
 if(MSVC)
@@ -1344,6 +1368,7 @@ add_executable(test_builtin_scripts
 )
 target_include_directories(test_builtin_scripts PRIVATE
     ${CMAKE_SOURCE_DIR}
+    ${CMAKE_SOURCE_DIR}/src
     ${LUA_DIR}
 )
 if(MSVC)
@@ -1363,36 +1388,37 @@ add_test(NAME builtin_scripts COMMAND test_builtin_scripts)
 # ---------------------------------------------------------------------------
 add_executable(test_ui_smoke
     test/test_ui_smoke.cpp
-    ui/SettingsDialog.cpp
-    ui/SettingsNav.cpp
-    ui/AboutDialog.cpp
-    ui/ConfirmDialog.cpp
-    ui/ParamDialog.cpp
-    ui/FontDialog.cpp
-    editor/FontUtils.cpp
-    ui/ShortcutDialog.cpp
-    ui/InfoWindow.cpp
-    ui/DialogBase.cpp
-    ui/WidgetRegistry.cpp
-    ui/ScriptDialogs.cpp
-    ui/ImeInPlace.cpp
-    ui/TitleBar.cpp
-    ui/WindowFrame.cpp
-    ui/WindowShadow.cpp
-    ui/ToolChrome.cpp
-    ui/Layout.cpp
-    core/Config.cpp
-    core/Theme.cpp
-    core/I18n.cpp
-    core/OpLog.cpp
-    core/ShortcutCore.cpp
-    script/LuaParamParser.cpp
+    src/ui/SettingsDialog.cpp
+    src/ui/SettingsNav.cpp
+    src/ui/AboutDialog.cpp
+    src/ui/ConfirmDialog.cpp
+    src/ui/ParamDialog.cpp
+    src/ui/FontDialog.cpp
+    src/editor/FontUtils.cpp
+    src/ui/ShortcutDialog.cpp
+    src/ui/InfoWindow.cpp
+    src/ui/DialogBase.cpp
+    src/ui/WidgetRegistry.cpp
+    src/ui/ScriptDialogs.cpp
+    src/ui/ImeInPlace.cpp
+    src/ui/TitleBar.cpp
+    src/ui/WindowFrame.cpp
+    src/ui/WindowShadow.cpp
+    src/ui/ToolChrome.cpp
+    src/ui/Layout.cpp
+    src/core/Config.cpp
+    src/core/Theme.cpp
+    src/core/I18n.cpp
+    src/core/OpLog.cpp
+    src/core/ShortcutCore.cpp
+    src/script/LuaParamParser.cpp
 )
 target_include_directories(test_ui_smoke PRIVATE
     ${CMAKE_SOURCE_DIR}
-    ${CMAKE_SOURCE_DIR}/core
-    ${CMAKE_SOURCE_DIR}/ui
-    ${CMAKE_SOURCE_DIR}/build
+    ${CMAKE_SOURCE_DIR}/src
+    ${CMAKE_SOURCE_DIR}/src/core
+    ${CMAKE_SOURCE_DIR}/src/ui
+    ${CMAKE_SOURCE_DIR}/tools/build
     ${FLTK_INCLUDE_DIRS}
 )
 if(MSVC)
@@ -1432,12 +1458,13 @@ set_tests_properties(ui_smoke PROPERTIES TIMEOUT 60)
 add_executable(test_rounded_corners
     test/test_rounded_corners.cpp
     test/test_stubs.cpp
-    ui/WindowFrame.cpp
+    src/ui/WindowFrame.cpp
 )
 target_include_directories(test_rounded_corners PRIVATE
     ${CMAKE_SOURCE_DIR}
-    ${CMAKE_SOURCE_DIR}/core
-    ${CMAKE_SOURCE_DIR}/ui
+    ${CMAKE_SOURCE_DIR}/src
+    ${CMAKE_SOURCE_DIR}/src/core
+    ${CMAKE_SOURCE_DIR}/src/ui
     ${FLTK_INCLUDE_DIRS}
 )
 if(MSVC)
@@ -1472,12 +1499,13 @@ set_tests_properties(rounded_corners PROPERTIES TIMEOUT 60)
 # 因此这里不需要窗口、FLTK 运行时或 I18n。
 add_executable(test_outline_collapse
     test/test_outline_collapse.cpp
-    ui/OutlineRows.cpp
+    src/ui/OutlineRows.cpp
 )
 target_include_directories(test_outline_collapse PRIVATE
     ${CMAKE_SOURCE_DIR}
-    ${CMAKE_SOURCE_DIR}/core
-    ${CMAKE_SOURCE_DIR}/ui
+    ${CMAKE_SOURCE_DIR}/src
+    ${CMAKE_SOURCE_DIR}/src/core
+    ${CMAKE_SOURCE_DIR}/src/ui
     ${FLTK_INCLUDE_DIRS}
 )
 if(MSVC)
@@ -1497,6 +1525,7 @@ add_executable(test_preview_mode
 )
 target_include_directories(test_preview_mode PRIVATE
     ${CMAKE_SOURCE_DIR}
+    ${CMAKE_SOURCE_DIR}/src
 )
 if(MSVC)
     target_compile_options(test_preview_mode PRIVATE /utf-8 /permissive- /W4 /WX /MD)
@@ -1514,6 +1543,7 @@ add_executable(test_ai_chat_log
 )
 target_include_directories(test_ai_chat_log PRIVATE
     ${CMAKE_SOURCE_DIR}
+    ${CMAKE_SOURCE_DIR}/src
 )
 if(MSVC)
     target_compile_options(test_ai_chat_log PRIVATE /utf-8 /permissive- /W4 /WX /MD)
@@ -1531,6 +1561,7 @@ add_executable(test_ai_log_concurrency
 )
 target_include_directories(test_ai_log_concurrency PRIVATE
     ${CMAKE_SOURCE_DIR}
+    ${CMAKE_SOURCE_DIR}/src
 )
 if(MSVC)
     target_compile_options(test_ai_log_concurrency PRIVATE /utf-8 /permissive- /W4 /WX /MD)
@@ -1548,10 +1579,11 @@ set_tests_properties(ai_log_concurrency PROPERTIES TIMEOUT 60)
 # ---------------------------------------------------------------------------
 add_executable(test_image_attach
     test/test_image_attach.cpp
-    editor/ImageAttach.cpp
+    src/editor/ImageAttach.cpp
 )
 target_include_directories(test_image_attach PRIVATE
     ${CMAKE_SOURCE_DIR}
+    ${CMAKE_SOURCE_DIR}/src
 )
 if(MSVC)
     target_compile_options(test_image_attach PRIVATE /utf-8 /permissive- /W4 /WX /MD)
@@ -1572,37 +1604,38 @@ add_dependencies(test_ui_smoke pecia_copy_theme)
 # ---------------------------------------------------------------------------
 add_executable(test_ui_tool_smoke
     test/test_ui_tool_smoke.cpp
-    AIChat/AIChatPane.cpp
-    core/HostOps.cpp
-    core/AiApiClient.cpp
-    core/OpLog.cpp
-    core/CrashReport.cpp
-    core/Config.cpp
-    core/Theme.cpp
-    core/I18n.cpp
-    core/ShortcutCore.cpp
-    core/UiBridge.cpp
-    script/LuaEngine.cpp
-    script/LuaParamParser.cpp
-    ui/ParamDialog.cpp
-    ui/InfoWindow.cpp
-    ui/DialogBase.cpp
-    ui/WidgetRegistry.cpp
-    ui/ScriptDialogs.cpp
-    ui/ImeInPlace.cpp
-    ui/TitleBar.cpp
-    ui/WindowFrame.cpp
-    ui/WindowShadow.cpp
-    ui/ToolChrome.cpp
-    ui/Layout.cpp
+    src/AIChat/AIChatPane.cpp
+    src/core/HostOps.cpp
+    src/core/AiApiClient.cpp
+    src/core/OpLog.cpp
+    src/core/CrashReport.cpp
+    src/core/Config.cpp
+    src/core/Theme.cpp
+    src/core/I18n.cpp
+    src/core/ShortcutCore.cpp
+    src/core/UiBridge.cpp
+    src/script/LuaEngine.cpp
+    src/script/LuaParamParser.cpp
+    src/ui/ParamDialog.cpp
+    src/ui/InfoWindow.cpp
+    src/ui/DialogBase.cpp
+    src/ui/WidgetRegistry.cpp
+    src/ui/ScriptDialogs.cpp
+    src/ui/ImeInPlace.cpp
+    src/ui/TitleBar.cpp
+    src/ui/WindowFrame.cpp
+    src/ui/WindowShadow.cpp
+    src/ui/ToolChrome.cpp
+    src/ui/Layout.cpp
 )
 target_include_directories(test_ui_tool_smoke PRIVATE
     ${CMAKE_SOURCE_DIR}
-    ${CMAKE_SOURCE_DIR}/core
-    ${CMAKE_SOURCE_DIR}/ui
+    ${CMAKE_SOURCE_DIR}/src
+    ${CMAKE_SOURCE_DIR}/src/core
+    ${CMAKE_SOURCE_DIR}/src/ui
     ${CMAKE_SOURCE_DIR}/AIChat
-    ${CMAKE_SOURCE_DIR}/script
-    ${CMAKE_SOURCE_DIR}/build
+    ${CMAKE_SOURCE_DIR}/src/script
+    ${CMAKE_SOURCE_DIR}/tools/build
     ${LUA_DIR}
     ${PCRE2_DIR}/src
     ${FLTK_INCLUDE_DIRS}
@@ -1652,82 +1685,83 @@ add_dependencies(test_ui_tool_smoke pecia_copy_theme)
 # ---------------------------------------------------------------------------
 add_executable(test_mainwindow_smoke
     test/test_mainwindow_smoke.cpp
-    ui/MainWindow.cpp
-    AIChat/AIChatPane.cpp
-    core/Config.cpp
-    core/CrashReport.cpp
-    core/DraftStore.cpp
-    core/I18n.cpp
-    core/Theme.cpp
-    core/UiBridge.cpp
-    core/SearchCore.cpp
-    core/EncodingCore.cpp
-    core/TextStatistics.cpp
-    core/OpLog.cpp
-    core/ShortcutCore.cpp
-    core/AiApiClient.cpp
-    core/Updater.cpp
-    core/HostOps.cpp
-    editor/Document.cpp
-    editor/FontUtils.cpp
-    editor/Editor.cpp
-    editor/ImageAttach.cpp
-    script/LuaEngine.cpp
-    script/LuaParamParser.cpp
-    script/ScriptManager.cpp
-    ui/MainWindow_ops.cpp
-    ui/MainWindow_toolbar.cpp
-    ui/MainWindow_view.cpp
-    ui/MainWindow_lua.cpp
-    ui/MainWindow_lang.cpp
-    ui/MainWindow_tabs.cpp
-    ui/MainWindow_files.cpp
-    ui/MainWindow_frame.cpp
-    ui/MainWindow_settings.cpp
-    ui/MainWindow_callbacks.cpp
-    ui/MainWindow_timers.cpp
-    ui/MainWindow_preview.cpp
-    ui/MainWindow_sidepanel.cpp
-    ui/SidePanel.cpp
-    ui/OutlineRows.cpp
-    ui/MenuTable.cpp
-    ui/Layout.cpp
-    ui/FindReplace.cpp
-    ui/MatchHighlight.cpp
-    ui/GoTo.cpp
-    ui/SettingsDialog.cpp
-    ui/SettingsNav.cpp
-    ui/ShortcutDialog.cpp
-    ui/InfoWindow.cpp
-    ui/AboutDialog.cpp
-    ui/UpdateDialog.cpp
-    ui/TitleBar.cpp
-    ui/WindowFrame.cpp
-    ui/WindowShadow.cpp
-    ui/ConfirmDialog.cpp
-    ui/ParamDialog.cpp
-    ui/FontDialog.cpp
-    ui/DialogBase.cpp
-    ui/WidgetRegistry.cpp
-    ui/ScriptDialogs.cpp
-    ui/ImeInPlace.cpp
-    ui/ToolChrome.cpp
-    ui/UiBridge.cpp
-    mdview/preprocess.cpp
-    mdview/image_export.cpp
-    mdview/block_layout.cpp
-    mdview/selection.cpp
-    mdview/container.cpp
-    mdview/preview_panel.cpp
+    src/ui/MainWindow.cpp
+    src/AIChat/AIChatPane.cpp
+    src/core/Config.cpp
+    src/core/CrashReport.cpp
+    src/core/DraftStore.cpp
+    src/core/I18n.cpp
+    src/core/Theme.cpp
+    src/core/UiBridge.cpp
+    src/core/SearchCore.cpp
+    src/core/EncodingCore.cpp
+    src/core/TextStatistics.cpp
+    src/core/OpLog.cpp
+    src/core/ShortcutCore.cpp
+    src/core/AiApiClient.cpp
+    src/core/Updater.cpp
+    src/core/HostOps.cpp
+    src/editor/Document.cpp
+    src/editor/FontUtils.cpp
+    src/editor/Editor.cpp
+    src/editor/ImageAttach.cpp
+    src/script/LuaEngine.cpp
+    src/script/LuaParamParser.cpp
+    src/script/ScriptManager.cpp
+    src/ui/MainWindow_ops.cpp
+    src/ui/MainWindow_toolbar.cpp
+    src/ui/MainWindow_view.cpp
+    src/ui/MainWindow_lua.cpp
+    src/ui/MainWindow_lang.cpp
+    src/ui/MainWindow_tabs.cpp
+    src/ui/MainWindow_files.cpp
+    src/ui/MainWindow_frame.cpp
+    src/ui/MainWindow_settings.cpp
+    src/ui/MainWindow_callbacks.cpp
+    src/ui/MainWindow_timers.cpp
+    src/ui/MainWindow_preview.cpp
+    src/ui/MainWindow_sidepanel.cpp
+    src/ui/SidePanel.cpp
+    src/ui/OutlineRows.cpp
+    src/ui/MenuTable.cpp
+    src/ui/Layout.cpp
+    src/ui/FindReplace.cpp
+    src/ui/MatchHighlight.cpp
+    src/ui/GoTo.cpp
+    src/ui/SettingsDialog.cpp
+    src/ui/SettingsNav.cpp
+    src/ui/ShortcutDialog.cpp
+    src/ui/InfoWindow.cpp
+    src/ui/AboutDialog.cpp
+    src/ui/UpdateDialog.cpp
+    src/ui/TitleBar.cpp
+    src/ui/WindowFrame.cpp
+    src/ui/WindowShadow.cpp
+    src/ui/ConfirmDialog.cpp
+    src/ui/ParamDialog.cpp
+    src/ui/FontDialog.cpp
+    src/ui/DialogBase.cpp
+    src/ui/WidgetRegistry.cpp
+    src/ui/ScriptDialogs.cpp
+    src/ui/ImeInPlace.cpp
+    src/ui/ToolChrome.cpp
+    src/ui/UiBridge.cpp
+    src/mdview/preprocess.cpp
+    src/mdview/image_export.cpp
+    src/mdview/block_layout.cpp
+    src/mdview/selection.cpp
+    src/mdview/container.cpp
+    src/mdview/preview_panel.cpp
 )
 target_include_directories(test_mainwindow_smoke PRIVATE
     ${CMAKE_SOURCE_DIR}
-    ${CMAKE_SOURCE_DIR}/core
-    ${CMAKE_SOURCE_DIR}/editor
-    ${CMAKE_SOURCE_DIR}/script
-    ${CMAKE_SOURCE_DIR}/ui
-    ${CMAKE_SOURCE_DIR}/build
-    ${CMAKE_SOURCE_DIR}/mdview
+    ${CMAKE_SOURCE_DIR}/src
+    ${CMAKE_SOURCE_DIR}/src/core
+    ${CMAKE_SOURCE_DIR}/src/editor
+    ${CMAKE_SOURCE_DIR}/src/script
+    ${CMAKE_SOURCE_DIR}/src/ui
+    ${CMAKE_SOURCE_DIR}/tools/build
+    ${CMAKE_SOURCE_DIR}/src/mdview
     ${CMAKE_SOURCE_DIR}/../.thirdparty/litehtml-0.10/include
     ${CMAKE_SOURCE_DIR}/../.thirdparty/litehtml-0.10/src/gumbo/include
     ${CMAKE_SOURCE_DIR}/../.thirdparty/stb-2026-12-11
@@ -1789,11 +1823,12 @@ add_dependencies(test_mainwindow_smoke pecia_copy_scripts)
 add_executable(test_shortcut_core
     test/test_shortcut_core.cpp
     test/test_stubs.cpp
-    core/ShortcutCore.cpp
-    core/Config.cpp
+    src/core/ShortcutCore.cpp
+    src/core/Config.cpp
 )
 target_include_directories(test_shortcut_core PRIVATE
     ${CMAKE_SOURCE_DIR}
+    ${CMAKE_SOURCE_DIR}/src
     ${FLTK_INCLUDE_DIRS}
 )
 if(MSVC)

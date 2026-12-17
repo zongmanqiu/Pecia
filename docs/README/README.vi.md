@@ -34,7 +34,7 @@
 
 - Windows 10/11 x64 (1803 trở lên, có sẵn curl/tar tải xuống)
 - **Visual Studio Build Tools 2022 / VS2022** (bao gồm workload C++ Desktop)
-  - Script tự có `build/msvc_env.bat` **tự động phát hiện** MSVC và Windows SDK (không phụ thuộc vào vcvars/vswhere/command prompt developer, chỉ cần click đôi cmd thường); cũng có thể dùng biến môi trường `PECIA_MSVC_ROOT` / `PECIA_SDK_ROOT` để chỉ định vị trí cài đặt tùy chỉnh
+  - Script tự có `tools/build/msvc_env.bat` **tự động phát hiện** MSVC và Windows SDK (không phụ thuộc vào vcvars/vswhere/command prompt developer, chỉ cần click đôi cmd thường); cũng có thể dùng biến môi trường `PECIA_MSVC_ROOT` / `PECIA_SDK_ROOT` để chỉ định vị trí cài đặt tùy chỉnh
 - **CMake ≥ 3.16** (cần có trong PATH; generator dùng **NMake Makefiles**, không cần Ninja)
 - **Công cụ Rust** (≥ 1.85, hỗ trợ edition 2024; để biên dịch thư viện FFI cho mmdr và RaTeX; cài đặt qua https://rustup.rs, lần build đầu cần mạng để lấy dependency từ crates.io)
 - **Kết nối internet** (chỉ cần lần build đầu: 2_download.bat tải dependency + `cargo fetch` trong 4_build_rust.bat lấy crate)
@@ -51,40 +51,24 @@ REM Thời gian lần đầu phụ thuộc vào mạng và máy; sau đó dùng 
 build\full.bat
 ```
 
-> Step-by-step build scripts, tests and packaging: see `build/build_readme.md`. Release process: see `docs/RELEASE_CHECKLIST.md`. Thiết kế kiến trúc (mô hình tiến trình/phân lớp/hệ thống con): xem 'Tổng quan kiến trúc' ở đầu `开发指南.md`.
+> Step-by-step build scripts, tests and packaging: see `tools/build/build_readme.md`. Release process: see `docs/RELEASE_CHECKLIST.md`. Thiết kế kiến trúc (mô hình tiến trình/phân lớp/hệ thống con): xem 'Tổng quan kiến trúc' ở đầu `开发指南.md`.
 
 ## Cấu trúc thư mục
 
 ```
 main/
-├── CMakeLists.txt      Quy tắc build (điểm vào CMake)
-├── main.cpp            Điểm vào chương trình
-├── README.md           Tài liệu này (giới thiệu dự án/tải xuống/giao diện/điểm bắt đầu build)
-├── docs/               Các phiên bản README bằng ngôn ngữ khác (README.<lang>.md) + ảnh chụp giao diện
-├── 目录结构说明.md      Quy chuẩn thư mục và module (bắt buộc đọc khi tiếp nhận)
-├── 开发指南.md         Quy trình phát triển/phát hành, tổng quan kiến trúc và danh sách kiểm tra trước commit
-├── AGENTS.md           Quy ước kỹ thuật (cộng tác viên/quy tắc AI)
-├── HISTORY.md          Lịch sử phiên bản (khi phát hành, thêm mục phiên bản mới lên trên cùng; giữ nguyên nội dung cũ)
-├── LICENSE             Nguyên văn văn bản chính thức AGPL-3.0 (UTF-8, không BOM; không được sửa đổi các điều khoản)
+├── CMakeLists.txt  Quy tắc build (điểm vào CMake)
+├── main.cpp  Điểm vào chương trình
+├── README.md  Tài liệu này (giới thiệu dự án/tải xuống/giao diện/điểm bắt đầu build)
+├── LICENSE  Nguyên văn văn bản chính thức AGPL-3.0 (UTF-8, không BOM; không được sửa đổi các điều khoản)
 ├── THIRD-PARTY-NOTICES.md  Thông báo thư viện bên thứ ba (tên/phiên bản/giấy phép/số bản vá)
-├── licenses/           Văn bản giấy phép bên thứ ba (gồm crate Rust)
-├── .gitignore          Quy tắc bỏ qua của hệ thống quản lý phiên bản
-├── .gitattributes      Quy tắc ký tự xuống dòng và thuộc tính văn bản
-├── core/               Logic thuần lõi (không UI)
-├── editor/             Widget trình soạn thảo
-├── ui/                 Cửa sổ / hộp thoại / thanh công cụ
-├── AIChat/             Bảng trò chuyện AI (cột riêng) + nhật ký trò chuyện
-├── agent/              Điểm cuối MCP stdio (danh sách công cụ từ đăng ký máy chủ)
-├── script/             Script engine Lua
-├── DOCS_MANIFEST.md    Danh sách tài liệu (kiểm tra từng mục sau khi sửa code, cổng test_docs; chỉ dùng phát triển, không phát hành kèm exe)
-├── image/              Tài nguyên hình ảnh (pecia.ico / ai_bot.ico / lua.ico …)
-├── test/               Mã nguồn unit test
-├── lang/               File ngôn ngữ (16 × .ini)
-├── theme/              File màu chủ đề (light.ini/dark.ini/cream.ini/mint.ini/ice.ini)
-├── example/            Ví dụ tài liệu (hiển thị Markdown: sơ đồ Mermaid, công thức LaTeX, hình ảnh...)
-├── patches/            Lưu trữ thay đổi mã nguồn thư viện .thirdparty (tự động áp dụng khi build)
-├── mdview/             Xem trước Markdown (panel xem trước / render HTML, bao gồm header FFI mmdr)
-└── build/              Script build và mã nguồn hỗ trợ build
+├── .gitignore  Quy tắc bỏ qua của hệ thống quản lý phiên bản
+├── .gitattributes  Quy tắc ký tự xuống dòng và thuộc tính văn bản
+├── src/  Logic thuần lõi (không UI)
+├── assets/  Tài nguyên hình ảnh (pecia.ico / ai_bot.ico / lua.ico …)
+├── tools/  Script build và mã nguồn hỗ trợ build
+├── test/  Mã nguồn unit test
+└── docs/  Các phiên bản README bằng ngôn ngữ khác (README.<lang>.md) + ảnh chụp giao diện
 ```
 
 ## Stack kỹ thuật
@@ -104,8 +88,8 @@ main/
 | Build | CMake + NMake Makefiles + MSVC | — |
 
 > Mẹo: Có thể chỉnh sửa mã nguồn thư viện bên thứ ba cục bộ; file đầy đủ sau khi sửa phải lưu vào
-> `main/patches/<tên_thư_mục>/` (tự động ghi đè khi build bởi 3_patch.bat), chỉ ghi chú văn bản là không đủ.
-> Khi nâng cấp, lấy phiên bản mới từ kho lưu trữ trên rồi áp dụng lại patch (xem ví dụ trong build/FLTK_PATCHES.md).
+> `main/tools/patches/<tên_thư_mục>/` (tự động ghi đè khi build bởi 3_patch.bat), chỉ ghi chú văn bản là không đủ.
+> Khi nâng cấp, lấy phiên bản mới từ kho lưu trữ trên rồi áp dụng lại patch (xem ví dụ trong tools/build/FLTK_PATCHES.md).
 > mmdr đi kèm resvg 0.47 (bộ raster hóa SVG duy nhất của dự án: cả sơ đồ mermaid và SVG công thức LaTeX đều được raster hóa thành PNG bởi nó); RaTeX chỉ tạo chuỗi SVG và không phụ thuộc trực tiếp vào resvg.
 
 ---

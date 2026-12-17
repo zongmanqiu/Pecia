@@ -50,7 +50,7 @@
 
 - Windows 10/11 x64(1803+ 以上,内置 curl/tar 下载工具)
 - **Visual Studio Build Tools 2022 / VS2022**(含 C++ 桌面工作负载)
-  - 脚本自带 `build/msvc_env.bat` **自动探测** MSVC 与 Windows SDK(不依赖
+  - 脚本自带 `tools/build/msvc_env.bat` **自动探测** MSVC 与 Windows SDK(不依赖
     vcvars/vswhere/开发者命令提示符,普通 cmd 双击即可),也可用环境变量
     `PECIA_MSVC_ROOT` / `PECIA_SDK_ROOT` 指定自定义安装位置
 - **CMake ≥ 3.16**(需在 PATH 中;生成器用 **NMake Makefiles**,无需 Ninja)
@@ -71,7 +71,7 @@ REM 首次耗时取决于网络与机器；之后复用缓存，增量编译加�
 build\full.bat
 ```
 
-> 分步构建脚本、测试与打包详见 `build/build_readme.md`;发版流程见
+> 分步构建脚本、测试与打包详见 `tools/build/build_readme.md`;发版流程见
 > `docs/RELEASE_CHECKLIST.md`。架构设计(进程模型/分层/子系统)见 `开发指南.md`
 > 开篇「架构速览」。
 
@@ -81,34 +81,18 @@ build\full.bat
 
 ```
 main/
-├── CMakeLists.txt      构建规则(CMake 入口)
-├── main.cpp            程序入口
-├── README.md           本文档(项目介绍/下载/界面/构建入口)
-├── docs/               文档目录(docs/README/ 下其他语言 README + 界面截图;帮助/MCP/发行与压力测试文档;旧 intro.pptx 已删除)
-├── 目录结构说明.md      目录与模块规范(接手必读)
-├── 开发指南.md         开发/发版流程/架构速览与提交前检查清单
-├── AGENTS.md           工程约定(协作者/AI 规则)
-├── HISTORY.md          版本更新历史(发版时在顶部追加新版本小节,旧内容不改)
-├── LICENSE             AGPL-3.0 官方逐字全文(UTF-8,无 BOM;不得改动条款)
+├── CMakeLists.txt  构建规则(CMake 入口)
+├── main.cpp  程序入口
+├── README.md  本文档(项目介绍/下载/界面/构建入口)
+├── LICENSE  AGPL-3.0 官方逐字全文(UTF-8,无 BOM;不得改动条款)
 ├── THIRD-PARTY-NOTICES.md  第三方库声明(名称/版本/许可证/补丁数量)
-├── licenses/           第三方许可全文与 Rust crate 许可汇总
-├── .gitignore          版本控制忽略规则
-├── .gitattributes      行尾符与文本属性规则
-├── core/               核心纯逻辑(无 UI)
-├── editor/             编辑器控件
-├── ui/                 窗口/对话框/工具栏
-├── AIChat/             AI 对话面板(主窗口独立一栏,m039)+ 对话日志纯函数
-├── agent/              MCP stdio 端点(工具清单从宿主注册表投影)
-├── script/             Lua 脚本引擎
-├── DOCS_MANIFEST.md    文档清单(改代码后逐项核对, test_docs 门禁; 纯开发用, 不随 exe 发布)
-├── image/              图片资源(pecia.ico / ai_bot.ico / lua.ico …)
-├── test/               单元测试源码
-├── lang/               语言文件(16 × .ini)
-├── theme/              主题颜色文件(light.ini/dark.ini/cream.ini/mint.ini/ice.ini)
-├── example/            文档案例(展示 Markdown 渲染效果:Mermaid 图表、LaTeX 公式、图片等)
-├── patches/            对 .thirdparty 库源码的修改归档(构建时自动覆盖应用)
-├── mdview/             Markdown 预览(预览面板/HTML 渲染,含 mmdr FFI 头)
-└── build/              构建脚本与构建辅助源码
+├── .gitignore  版本控制忽略规则
+├── .gitattributes  行尾符与文本属性规则
+├── src/  核心纯逻辑(无 UI)
+├── assets/  图片资源(pecia.ico / ai_bot.ico / lua.ico …)
+├── tools/  构建脚本与构建辅助源码
+├── test/  单元测试源码
+└── docs/  文档目录(docs/README/ 下其他语言 README + 界面截图;帮助/MCP/发行与压力测试文档;旧 intro.pptx 已删除)
 ```
 
 ## 技术栈
@@ -128,8 +112,8 @@ main/
 | 构建 | CMake + NMake Makefiles + MSVC | — |
 
 > 提示:可对第三方库源码做本地修改;修改后的完整文件必须归档到
-> `main/patches/<库名>/`(构建时由 3_patch.bat 自动覆盖),仅记录文字不完整。
-> 升级时从上述仓库拉取新版本后重放补丁(见 build/FLTK_PATCHES.md 的示例)。
+> `main/tools/patches/<库名>/`(构建时由 3_patch.bat 自动覆盖),仅记录文字不完整。
+> 升级时从上述仓库拉取新版本后重放补丁(见 tools/build/FLTK_PATCHES.md 的示例)。
 > mmdr 内含 resvg 0.47(全项目唯一 SVG 光栅化引擎:mermaid 图与 LaTeX 公式的 SVG
 > 均由它光栅化为 PNG);RaTeX 只生成 SVG 字符串,不直接依赖 resvg。
 

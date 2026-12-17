@@ -250,7 +250,7 @@ static void test_previewPathHasNoSizeCutoff() {
     GetModuleFileNameW(nullptr, buf, MAX_PATH);
     fs::path exe(buf);
     fs::path mainDir = exe.parent_path().parent_path() / "main";
-    fs::path src = mainDir / "ui" / "MainWindow_preview.cpp";
+    fs::path src = mainDir / "src" / "ui" / "MainWindow_preview.cpp";
     std::string text = readFileText(src);
     CHECK(!text.empty());
     if (text.empty()) return;   // layout unexpected; don't cascade noise

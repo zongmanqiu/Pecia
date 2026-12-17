@@ -34,7 +34,7 @@
 
 - Windows 10/11 x64 (version 1803 ou supérieure, avec curl/tar intégrés)
 - **Visual Studio Build Tools 2022 / VS2022** (avec le workload bureau C++)
-  - Le script `build/msvc_env.bat` détecte automatiquement MSVC et Windows SDK (ne dépend pas de vcvars/vswhere/invite de développeur ; simple double-clic dans cmd). On peut aussi utiliser les variables d'environnement `PECIA_MSVC_ROOT` / `PECIA_SDK_ROOT` pour un emplacement d'installation personnalisé
+  - Le script `tools/build/msvc_env.bat` détecte automatiquement MSVC et Windows SDK (ne dépend pas de vcvars/vswhere/invite de développeur ; simple double-clic dans cmd). On peut aussi utiliser les variables d'environnement `PECIA_MSVC_ROOT` / `PECIA_SDK_ROOT` pour un emplacement d'installation personnalisé
 - **CMake ≥ 3.16** (doit être dans le PATH ; le générateur est **NMake Makefiles**, Ninja n'est pas nécessaire)
 - **Chaîne d'outils Rust** (≥ 1.85, supporte l'édition 2024 ; pour compiler les bibliothèques FFI de rendu mmdr et RaTeX, installation via https://rustup.rs ; au premier build, les dépendances sont téléchargées depuis crates.io)
 - **Connexion Internet** (uniquement pour le premier build : 2_download.bat télécharge les dépendances + `cargo fetch` dans 4_build_rust.bat récupère les crates)
@@ -51,40 +51,24 @@ REM La durée du premier build dépend de la connexion et de la machine ; les bu
 build\full.bat
 ```
 
-> Step-by-step build scripts, tests and packaging: see `build/build_readme.md`. Release process: see `docs/RELEASE_CHECKLIST.md`. Conception architecturale (modèle de processus/stratification/sous-systèmes) : voir l'« Aperçu de l'architecture » au début de `开发指南.md`.
+> Step-by-step build scripts, tests and packaging: see `tools/build/build_readme.md`. Release process: see `docs/RELEASE_CHECKLIST.md`. Conception architecturale (modèle de processus/stratification/sous-systèmes) : voir l'« Aperçu de l'architecture » au début de `开发指南.md`.
 
 ## Structure des répertoires
 
 ```
 main/
-├── CMakeLists.txt      Règles de build (point d'entrée CMake)
-├── main.cpp            Point d'entrée du programme
-├── README.md           Ce document (présentation du projet/téléchargement/interface/entrée du build)
-├── docs/               README dans d'autres langues (README.<lang>.md) + captures d'écran de l'interface
-├── 目录结构说明.md      Spécifications des répertoires et modules (lecture obligatoire pour les nouveaux développeurs)
-├── 开发指南.md         Flux de développement/publication, aperçu de l'architecture et liste de vérification avant commit
-├── AGENTS.md           Conventions d'ingénierie (contributeurs/règles IA)
-├── HISTORY.md          Historique des versions (à chaque publication, ajouter une nouvelle section de version en haut ; conserver l'ancien contenu inchangé)
-├── LICENSE             Texte officiel verbatim d'AGPL-3.0 (UTF-8, sans BOM ; les termes ne doivent pas être modifiés)
+├── CMakeLists.txt  Règles de build (point d'entrée CMake)
+├── main.cpp  Point d'entrée du programme
+├── README.md  Ce document (présentation du projet/téléchargement/interface/entrée du build)
+├── LICENSE  Texte officiel verbatim d'AGPL-3.0 (UTF-8, sans BOM ; les termes ne doivent pas être modifiés)
 ├── THIRD-PARTY-NOTICES.md  Mentions des bibliothèques tierces (nom/version/licence/nombre de correctifs)
-├── licenses/           Textes de licences tierces (dont crates Rust)
-├── .gitignore          Règles d'ignorance du contrôle de version
-├── .gitattributes      Règles de fin de ligne et d'attributs de texte
-├── core/               Logique pure (sans UI)
-├── editor/             Contrôleur d'éditeur
-├── ui/                 Fenêtres/Dialogues/Barre d'outils
-├── AIChat/             Panneau de chat IA (colonne dédiée) + journal du chat
-├── agent/              Point de terminaison MCP stdio (liste d'outils projetée du registre hôte)
-├── script/             Moteur de scripts Lua
-├── DOCS_MANIFEST.md    Liste de documentation (vérifier après modification du code, barrière `test_docs` ; usage développement uniquement, pas inclus dans l'EXE)
-├── image/              Ressources image (pecia.ico / ai_bot.ico / lua.ico …)
-├── test/               Code source des tests unitaires
-├── lang/               Fichiers de langue (16 × .ini)
-├── theme/              Fichiers de thème (light.ini/dark.ini/cream.ini/mint.ini/ice.ini)
-├── example/            Exemples de documentation (montre les effets de rendu Markdown : diagrammes Mermaid, formules LaTeX, images, etc.)
-├── patches/            Archive des modifications des sources de bibliothèques .thirdparty (appliquées automatiquement lors du build)
-├── mdview/             Aperçu Markdown (panneau d'aperçu/rendu HTML, avec en-tête FFI mmdr)
-└── build/              Scripts de build et code source auxiliaire de build
+├── .gitignore  Règles d'ignorance du contrôle de version
+├── .gitattributes  Règles de fin de ligne et d'attributs de texte
+├── src/  Logique pure (sans UI)
+├── assets/  Ressources image (pecia.ico / ai_bot.ico / lua.ico …)
+├── tools/  Scripts de build et code source auxiliaire de build
+├── test/  Code source des tests unitaires
+└── docs/  README dans d'autres langues (README.<lang>.md) + captures d'écran de l'interface
 ```
 
 ## Pile technologique
@@ -103,7 +87,7 @@ main/
 | Rust | ≥ 1.85 | https://rustup.rs |
 | Build | CMake + NMake Makefiles + MSVC | — |
 
-> Astuce : des modifications locales peuvent être apportées aux sources de bibliothèques tierces ; les fichiers modifiés complets doivent être archivés dans `main/patches/<nom_bibliothèque>/` (le build les applique automatiquement via 3_patch.bat). Lors de la mise à jour, récupérez la nouvelle version depuis les dépôts ci-dessus et réappliquez les patches (voir build/FLTK_PATCHES.md pour un exemple).
+> Astuce : des modifications locales peuvent être apportées aux sources de bibliothèques tierces ; les fichiers modifiés complets doivent être archivés dans `main/tools/patches/<nom_bibliothèque>/` (le build les applique automatiquement via 3_patch.bat). Lors de la mise à jour, récupérez la nouvelle version depuis les dépôts ci-dessus et réappliquez les patches (voir tools/build/FLTK_PATCHES.md pour un exemple).
 > mmdr intègre resvg 0.47 (le seul rasteriseur SVG du projet : les diagrammes mermaid comme les SVG de formules LaTeX sont rasterisés en PNG par lui) ; RaTeX ne génère que des chaînes SVG et ne dépend pas directement de resvg.
 
 ---

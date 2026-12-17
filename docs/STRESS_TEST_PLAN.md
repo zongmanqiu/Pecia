@@ -14,7 +14,7 @@
 | 系统 | Windows 10/11 x64，**记录显示器分辨率与缩放比例**（100%/150% 结果不同） |
 | 记录工具 | 任务管理器（内存/CPU/句柄/GDI 对象）、`PECIA_PROFILE=1` 性能日志 |
 | 性能日志位置 | 预览打点写在 **exe 同级的 `preview_profile.log`**（以追加方式打开，不会每次渲染清空；每轮测试前如需干净数据请手动删除/改名）；`%TEMP%\pecia_pp_profile.log` 记 parse 阶段 |
-| 样本 | `example/ex2.LargeFile/`（大纯文本）、`example/ex3.LargeMarkdown/`（大 Markdown）、自己的真实文档各 1 篇 |
+| 样本 | `assets/example/ex2.LargeFile/`（大纯文本）、`assets/example/ex3.LargeMarkdown/`（大 Markdown）、自己的真实文档各 1 篇 |
 | 判定纪律 | **同一台机器、同一版本、同一缩放比**下比较；跨机器数字只作参考，不作结论 |
 
 启动性能日志的方式：设环境变量 `PECIA_PROFILE=1` 再启动 exe，或在已开启的会话里从菜单打开预览均可（打点追加到现有日志；跨轮次比较前先归档或清空旧文件）。
@@ -142,8 +142,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\gen_large_md.ps1 `
 
 | # | 步骤 | 判据 |
 |---|---|---|
-| H1 | 按 `docs/RELEASE_CHECKLIST.md` 第三节手动打包 | zip 内**不含** `test_*.exe`；`lang/ theme/ script/ docs/ licenses/` 齐全（`docs/` 内含两份使用说明与 `MCP接入.md`，帮助菜单要用） |
-| H2 | zip 名 `Pecia_x64_<版本>.zip` 与 tag 一致 | `docs/update.json` 的 `url_gitee` / `url_github` 指向该 Release 资产；地址由 `build/gen_update_json.py` 按 `releases/download/<tag>/Pecia_x64_<tag>.zip` 生成，`Updater.cpp` 只读取清单，不再自行拼接文件名。同时核对版本、tag 与实际上传资产 |
+| H1 | 按 `docs/RELEASE_CHECKLIST.md` 第三节手动打包 | zip 内**不含** `test_*.exe`；`assets/lang/ assets/theme/ src/script/ docs/ assets/licenses/` 齐全（`docs/` 内含两份使用说明与 `MCP接入.md`，帮助菜单要用） |
+| H2 | zip 名 `Pecia_x64_<版本>.zip` 与 tag 一致 | `docs/update.json` 的 `url_gitee` / `url_github` 指向该 Release 资产；地址由 `tools/build/gen_update_json.py` 按 `releases/download/<tag>/Pecia_x64_<tag>.zip` 生成，`Updater.cpp` 只读取清单，不再自行拼接文件名。同时核对版本、tag 与实际上传资产 |
 | H3 | 用上一个版本 exe 点「检查更新」 | 检测到新版本 → 下载 → 覆盖 → 重启后关于页版本号正确 |
 
 ---
@@ -151,7 +151,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\gen_large_md.ps1 `
 ## 四、基线（2026-10-23 实测，供回归对照）
 
 环境：本机 Windows，`PECIA_PROFILE=1`，预览首次渲染，`build/Pecia.exe` = 1.1.0。
-样本：`example/ex3.LargeMarkdown/`，与本机文档同盘。
+样本：`assets/example/ex3.LargeMarkdown/`，与本机文档同盘。
 
 | 样本 | 路径 | 预处理 | parse / split | 首屏 layout | draw | 峰值工作集 |
 |---|---|---|---|---|---|---|
@@ -242,7 +242,7 @@ foreach($n in @('100kb','1mb','5mb')){
 | 100~165 KB md 走全量渲染，比更大文件更慢 | 已知，阈值判 HTML 字节数导致 | 否（记录，属产品决策） |
 | 分块模式总高度为估算值，滚动条先估后修正 | 已知，分块设计固有限制 | 否 |
 | 预览**只读**：不提供正文编辑、复选框交互、复制按钮或跨块选区 | 2026-10-23 起的明确取舍；当前支持链接点击/悬停、双击允许类型的图片、拖选复制已渲染文字。这些现有能力不属于“无响应”，应按实际约定验证；预览到源文档定位仍未实现 | 否 |
-| `ui/ImeInPlace.cpp` 的 `release()` 两段循环冗余，`nativeSubclass::uninstall()` 实际不执行 | **已修**：`release()` 改为无条件 `nativeSubclass::uninstall`，IME 子类在释放时真正摘除 | 否 |
+| `src/ui/ImeInPlace.cpp` 的 `release()` 两段循环冗余，`nativeSubclass::uninstall()` 实际不执行 | **已修**：`release()` 改为无条件 `nativeSubclass::uninstall`，IME 子类在释放时真正摘除 | 否 |
 | 未命名文档崩溃草稿 | **已实现**：编辑后定期保存，启动时恢复；删除失败会阻止关闭，避免静默丢稿 | 否 |
 | 更新包只有 HTTPS 校验，无签名/哈希；无回滚 | 已知缺口 | 否（但**发版时必须人工核对 zip 与 tag**，见 H2） |
 
@@ -250,7 +250,7 @@ foreach($n in @('100kb','1mb','5mb')){
 
 | # | 现象（历史） | 根因 | 影响面 | 处置 |
 |---|---|---|---|---|
-| N1 | 命令行传 >2 GB 文件：静默忽略，无提示 | `long sz = ftell(fp)` 在 MSVC 是 32 位，>2 GB 溢出为负 → `sz<0` 静默返回 | 仅 >2 GB | **已修**：`editor/Document.cpp:276` 改用 `_ftelli64`，`sz<0` 补"文件过大"提示；门禁 `test_document`（见记录表 B3） |
+| N1 | 命令行传 >2 GB 文件：静默忽略，无提示 | `long sz = ftell(fp)` 在 MSVC 是 32 位，>2 GB 溢出为负 → `sz<0` 静默返回 | 仅 >2 GB | **已修**：`src/editor/Document.cpp:276` 改用 `_ftelli64`，`sz<0` 补"文件过大"提示；门禁 `test_document`（见记录表 B3） |
 | N2 | 只读文件保存：无提示、文件未变、文档仍标脏 | `MoveFileExW` 原子替换失败后静默返回 false，`doSave` 无 UI 反馈 | 只读/ACL 拒绝/目标占用 | **已修**：失败分支补 `error.save_failed` 提示（UTF-8），只读分支补 `error.readonly_save`（16 份语言，见记录表 F1） |
 | N3 | 反复开关预览，GDI 对象线性增长 | 早期测量污染：点击落在标签 × 上，实为标签切换 | — | **非缺陷（测试伪影）**：复测预览开关 40 轮 GDI delta=0；真正泄漏在 FLTK `Fl_Tabs` 绘制路径（见记录表 D2），已加防恶化门禁，不阻塞发版 |
 
