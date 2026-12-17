@@ -49,10 +49,10 @@ REM 4 cargo fetch + Rust FFI 2개 컴파일 → 5 FLTK 컴파일 + CMake로 Peci
 REM 기본은 창 없는 검사, PECIA_GUI_TESTS=1이면 GUI와 실제 MCP를 포함한 전체를 실행합니다.
 REM 최초 소요 시간은 네트워크와 컴퓨터 사양에 따라 다릅니다; 이후 캐시를 재사용하여
 REM 증분 컴파일 + 테스트 시 약 1-2분 소요.
-build\full.bat
+tools\build\full.bat
 ```
 
-> Step-by-step build scripts, tests and packaging: see `tools/build/build_readme.md`. Release process: see `docs/RELEASE_CHECKLIST.md`. 아키텍처 설계(프로세스 모델/레이어링/서브시스템)는 `开发指南.md`의 시작 부분「아키텍처 개요」를 참조하세요.
+> Step-by-step build scripts, tests and packaging: see `tools/build/build_readme.md`. Release process: see `docs/RELEASE_CHECKLIST.md`. 아키텍처 설계(프로세스 모델/레이어링/서브시스템)는 `docs/开发指南.md`의 시작 부분「아키텍처 개요」를 참조하세요.
 
 ## 디렉토리 구조
 

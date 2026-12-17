@@ -109,7 +109,7 @@
 
 `Fl_Menu_Item::draw()` 中，`FL_MENU_DIVIDER` 分隔线由上游的
 `FL_DARK3` + `FL_LIGHT3` 双色立体线改为**一条 1px 纯色扁平线**，颜色取
-`extern Fl_Color g_borderColour`（定义在 Pecia 的 `core/Theme.cpp`，
+`extern Fl_Color g_borderColour`（定义在 Pecia 的 `src/core/Theme.cpp`，
 = 主题 text1：亮色主题≈纯黑，暗色主题自动浅色，与窗口边框同色系）。
 所有弹层（菜单栏下拉、脚本条、编辑器右键菜单、Fl_Choice 下拉）共用
 同一条绘制路径，因此分隔线全项目自动统一，无需各处单独设置。
@@ -121,11 +121,11 @@ fltk-options 不链接 Theme.cpp，不引用该符号则不受影响）。
 ## Fl_Menu.cxx — 弹出菜单外发光钩子（2026-10-22）
 
 menuwindow::show() / hide() 调用 Pecia 的 peciaMenuShadowShown/Hidden，
-把 ui/WindowShadow.cpp 的同一套外发光（同一组全局参数：宽度/透明度/
+把 src/ui/WindowShadow.cpp 的同一套外发光（同一组全局参数：宽度/透明度/
 Gamma 曲线）附着到所有弹出菜单：菜单栏下拉、右键菜单、Fl_Choice 下拉、
 多级子菜单。关闭菜单时先销毁阴影再隐藏原生窗口，避免残留。
 
-Pecia（含 AI 对话窗）与两个 UI 冒烟测试链接 ui/WindowShadow.cpp，
+Pecia（含 AI 对话窗）与两个 UI 冒烟测试链接 src/ui/WindowShadow.cpp，
 提供真实实现；其他只链接 ltk.lib 的目标由 /alternatename 落到
 Fl_Menu.cxx 内的空桩，第三方库仍可独立链接。
 
@@ -168,7 +168,7 @@ cut/copy/paste 菜单」改为直接 `return 1`（吃掉事件）。该改动自
 存在于源码但本文档从未记录，且代码注释曾错误地指向本文档（"see
 main/build/FLTK_PATCHES.md"）——现补上这条真实声明。
 
-- 动机：主编辑器与预览区共用 Pecia 自建的右键菜单（`editor/Editor.cpp`
+- 动机：主编辑器与预览区共用 Pecia 自建的右键菜单（`src/editor/Editor.cpp`
   的 buildContextMenu，编辑/预览完全等同是用户定案），内建菜单会与之冲突。
 - 代价（明知并接受）：不走 `Editor` 类的显示件（Lua 工具窗脚本区/输出区、
   AI 聊天历史/输入框）右键变成无操作；`Fl_Input` 系单行控件有自己的

@@ -68,11 +68,11 @@ REM 它按顺序跑完:1 体检工具链 → 2 下载 6 个第三方库 → 3 �
 REM 4 cargo fetch + 编两个 Rust FFI → 5 编 FLTK + CMake 编 Pecia →
 REM 默认运行无窗口门禁；设 PECIA_GUI_TESTS=1 会额外启用真实 MCP 等 GUI 测试。
 REM 首次耗时取决于网络与机器；之后复用缓存，增量编译加默认无窗口门禁约 1-2 分钟，完整 GUI 门禁更久。
-build\full.bat
+tools\build\full.bat
 ```
 
 > 分步构建脚本、测试与打包详见 `tools/build/build_readme.md`;发版流程见
-> `docs/RELEASE_CHECKLIST.md`。架构设计(进程模型/分层/子系统)见 `开发指南.md`
+> `docs/RELEASE_CHECKLIST.md`。架构设计(进程模型/分层/子系统)见 `docs/开发指南.md`
 > 开篇「架构速览」。
 
 ---

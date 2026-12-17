@@ -1,7 +1,7 @@
 # 文档清单（改代码时逐项核对）
 
 每次对源码/API/目录结构/配置做出改动后，**按下表逐项检查**对应的
-文档文件是否需要同步修改。改完后运行 `tools/build/5_build_pecia.bat`（或 `build/full.bat`）——
+文档文件是否需要同步修改。改完后运行 `tools/build/5_build_pecia.bat`（或 `tools/build/full.bat`）——
 `test_docs` 单测会自动验证文档与实际的"事实一致性"（API 注册、
 测试清单、语言键对齐、第三方库目录），任何一处漏改都会变红。
 
@@ -11,9 +11,9 @@
 | `docs/` | 文档目录:`docs/README/` 子目录(15 份语言 README + 6 张界面截图)、发行流程清单 RELEASE_CHECKLIST.md、更新清单 update.json、帮助手册 使用说明.zh-CN.html / 使用说明.en.html(帮助菜单按界面语言打开,缺省英文,随包分发)、`docs/history/` 多语言版本历史(只放翻译) | 新增/删除语种、修改相对链接、main/ 顶层目录树变化、更新清单字段含义变化、使用说明.*.html 与功能不同步、或发版时漏写 `docs/history/en.md` 对应小节 |
 | `docs/目录结构说明.md` | 每个目录/文件的职责、测试清单、新增代码规则 | 新增/删除/重命名/改职责的任何文件或目录；新增测试 |
 | `docs/开发指南.md` | 架构速览、开发流程、改代码后需同步的文档对照、提交前检查清单、UI 改动规约（复用与刷新）、版本号位置、**第十节「平台契约与已知缺口」**（UI 线程/异常边界/持久化/更新/分层例外的现状与缺口，均带文件:行号） | 开发流程/检查项/版本号位置/构建方式/UI 复用与刷新约定变化时；**修复第十节某条缺口后必须同步删改对应条目** |
-| `docs/MCP接入.md` | MCP stdio 接入说明（配置示例/边界/工具一览/排错，面向用户与 AI） | 新增/改名/删除任何宿主操作（core/HostOps 注册表）、协议版本支持范围、或 --mcp 命令行开关变化时 |
-| `src/ui/ToolHost.h` · `ui/WidgetRegistry.{h,cpp}` · `ui/ScriptDialogs.{h,cpp}` | 工具窗与主窗口的窄接口、脚本界面的登记与量测面、脚本可弹的现成组件 | 新增宿主为脚本弹出的界面（必须 `enableInspection`）、增删 `win:*` 组件、或改动 `ui.*` / `lua.*` / `script.*` 宿主操作时（同步 `script/scripts/lua_api.txt` 与 `docs/MCP接入.md`） |
-| `src/script/scripts/lua_api.txt` | Lua 脚本指南（==Meta==/@name 声明规范 + editor/win/regex API、params、pecia_lang、folder.ini、--!pui；随 scripts 文件夹复制到 build/script；`doc.api("lua_api.txt")` 也读它；AI 对话窗**不**拼接它，脚本 API 由 agent 通过 MCP 的 `doc.api` 按需读取） | 新增/修改/删除任何 Lua API 或脚本声明语法 |
+| `docs/MCP接入.md` | MCP stdio 接入说明（配置示例/边界/工具一览/排错，面向用户与 AI） | 新增/改名/删除任何宿主操作（src/core/HostOps 注册表）、协议版本支持范围、或 --mcp 命令行开关变化时 |
+| `src/ui/ToolHost.h` · `src/ui/WidgetRegistry.{h,cpp}` · `src/ui/ScriptDialogs.{h,cpp}` | 工具窗与主窗口的窄接口、脚本界面的登记与量测面、脚本可弹的现成组件 | 新增宿主为脚本弹出的界面（必须 `enableInspection`）、增删 `win:*` 组件、或改动 `ui.*` / `lua.*` / `script.*` 宿主操作时（同步 `src/script/scripts/lua_api.txt` 与 `docs/MCP接入.md`） |
+| `src/script/scripts/lua_api.txt` | Lua 脚本指南（==Meta==/@name 声明规范 + src/editor/win/regex API、params、pecia_lang、folder.ini、--!pui；随 scripts 文件夹复制到 build/script；`doc.api("lua_api.txt")` 也读它；AI 对话窗**不**拼接它，脚本 API 由 agent 通过 MCP 的 `doc.api` 按需读取） | 新增/修改/删除任何 Lua API 或脚本声明语法 |
 | `assets/lang/en.ini` `lang/zh-CN.ini` + 其余 14 份（ar/de/es/fr/hi/id/it/ja/ko/pt-BR/ru/tr/vi/zh-TW） | 官方 UI 文案：en/zh-CN 为母本，其余为翻译 | 新增/修改/删除任何 I18n 键——**16 份全改，键集一致**。`test_docs` 会比对**全部 16 份**的键集（不是只比 en↔zh-CN），漏改任何一份都会让门禁变红；键的**顺序**各文件按自己的分节注释排，不参与比对 |
 | `THIRD-PARTY-NOTICES.md` | 第三方组件许可证清单、修改说明与分发义务（随发布包分发）；完整 Rust 文本在 `assets/licenses/RUST-THIRD-PARTY-NOTICES.txt` | 新增/移除/更换/修改任何第三方依赖（含 Rust crate 版本变化）时；锁文件变化后重新生成 Rust 汇总 |
 | `assets/licenses/RUST-THIRD-PARTY-NOTICES.txt` | 两个 Rust FFI 当前依赖图的完整 crate/版权/许可汇总（由 `pecia_copy_licenses` 随包复制；不要手工删减） | Cargo.lock 或 Rust 依赖变化后，用 `cargo-about` + `build/cargo-about.toml` 重新生成 |
@@ -40,7 +40,7 @@
 | `docs/STRESS_TEST_PLAN.md` | 发版前压力测试计划(大文档/大文本/极限结构/多标签/长时/异常/脚本/打包链路,含实测基线与判定边界) | 压力用例、判据、基线数据或已知问题清单变化时 |
 | `docs/HISTORY.md` | 更新历史(每版本在顶部增量追加,旧内容保持不变) | 每次发新版本时(见 docs/RELEASE_CHECKLIST.md) |
 | `tools/build/build_readme.md` | 构建流程总说明(工具/依赖分类/Rust FFI 归属/编号脚本/常见坑) | 构建流程/依赖分类/工具链要求/FFI 归属说明变化时 |
-| `script/scripts/` | 内置默认 Lua 脚本（构建时复制到 build/script） | 新增/修改/删除默认脚本时（保持与 build/script 同步） |
+| `src/script/scripts/` | 内置默认 Lua 脚本（构建时复制到 build/script） | 新增/修改/删除默认脚本时（保持与 build/script 同步） |
 
 规则：
 1. **先改代码，后查清单**：任何改动完成后过一遍上表。

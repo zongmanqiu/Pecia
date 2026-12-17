@@ -48,10 +48,10 @@ REM Ejecuta en orden: 1 verificación de la cadena de herramientas → 2 descarg
 REM 4 cargo fetch + compilación de dos FFI Rust → 5 compilación de FLTK + CMake compila Pecia →
 REM predeterminado: pruebas sin ventanas; PECIA_GUI_TESTS=1 ejecuta la suite completa (GUI + MCP real).
 REM La duración de la primera compilación depende de la red y el equipo; después se reutiliza la caché, compilación incremental + prueba ≈ 1-2 minutos.
-build\full.bat
+tools\build\full.bat
 ```
 
-> Step-by-step build scripts, tests and packaging: see `tools/build/build_readme.md`. Release process: see `docs/RELEASE_CHECKLIST.md`. Diseño de arquitectura (modelo de procesos/estratificación/subsistemas): consultar el 'Resumen de arquitectura' al inicio de `开发指南.md`.
+> Step-by-step build scripts, tests and packaging: see `tools/build/build_readme.md`. Release process: see `docs/RELEASE_CHECKLIST.md`. Diseño de arquitectura (modelo de procesos/estratificación/subsistemas): consultar el 'Resumen de arquitectura' al inicio de `docs/开发指南.md`.
 
 ## Estructura de directorios
 

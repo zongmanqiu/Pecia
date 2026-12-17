@@ -37,7 +37,7 @@ height = y2 - y;
 **修改文件：** `include/litehtml/types.h`
 （代码注释见 `// PATCHED by Pecia (see build/LITEHTML_PATCHES.md):`）
 
-> 注意：`3_patch.bat` 原先只同步 `patches/litehtml-0.10/src/*`，已补上
+> 注意：`3_patch.bat` 原先只同步 `tools/patches/litehtml-0.10/src/*`，已补上
 > `include/litehtml/*` 的同步，否则这个头文件补丁不会随补丁重放生效。
 
 ## css_properties 共享 — P0 预览内存优化 (2026-10-20)
@@ -195,7 +195,7 @@ STAGE parse_done          <- 解析成功
 
 ### 动机
 
-分块布局（`main/mdview/block_layout.*`）会把一次完整排版切成多块分别定位，
+分块布局（`main/src/mdview/block_layout.*`）会把一次完整排版切成多块分别定位，
 块高先估算、实测后再校正。校正时该块内的**行内盒**要跟着整体下移，而上 API
 只有 `y_shift()`——它作用于整个 render_item，无法只移动该 item 的某一个行内盒。
 于是补一条"按索引平移单个行内盒"的通路。
@@ -221,7 +221,7 @@ STAGE parse_done          <- 解析成功
   不动——跨行内联元素的 vertical-align 行为与上游不同，属已知取舍。
 - 这两个新接口是新增虚函数，不改已有签名，升级上游时冲突面只有这 4 个文件。
 
-> 这 4 个文件 + 上面 `src/el_image.cpp` 共 5 个文件此前只躺在 `patches/` 里被
+> 这 4 个文件 + 上面 `src/el_image.cpp` 共 5 个文件此前只躺在 `tools/patches/` 里被
 > `3_patch.bat` 应用，本文档没有记录（2026-10-24 对照上游 `litehtml-0.10.tar.gz`
 > 逐文件 diff 时才发现）。已按实际差异补齐本节。
 

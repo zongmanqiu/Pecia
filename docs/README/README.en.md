@@ -48,10 +48,10 @@ REM It runs everything in sequence: 1 check toolchain → 2 download 6 third-par
 REM 4 cargo fetch + compile two Rust FFI libraries → 5 compile FLTK + CMake builds Pecia →
 REM default: windowless checks; PECIA_GUI_TESTS=1 also enables the real MCP gate and runs the full suite.
 REM First build time depends on network and machine; subsequent builds reuse the cache, and incremental compile + default tests take about 1-2 minutes.
-build\full.bat
+tools\build\full.bat
 ```
 
-> Step-by-step build scripts, tests and packaging: see `tools/build/build_readme.md`. Release process: see `docs/RELEASE_CHECKLIST.md`. Architecture design (process model/layering/subsystems): see the 'Architecture Overview' at the beginning of `开发指南.md`.
+> Step-by-step build scripts, tests and packaging: see `tools/build/build_readme.md`. Release process: see `docs/RELEASE_CHECKLIST.md`. Architecture design (process model/layering/subsystems): see the 'Architecture Overview' at the beginning of `docs/开发指南.md`.
 
 ## Directory Structure
 

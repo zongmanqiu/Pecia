@@ -8,11 +8,11 @@
 
 ---
 
-## 一、直接引用的第三方库（`build/deps.txt` 下载，位于 `.thirdparty/`）
+## 一、直接引用的第三方库（`tools/build/deps.txt` 下载，位于 `.thirdparty/`）
 
 | 组件 | 版本 | 来源 | 许可证 | 本项目修改 |
 |------|------|------|--------|-----------|
-| FLTK | 1.4.5 | https://github.com/fltk/fltk | FLTK License（LGPL-2.0 + 静态链接例外） | ✅ 7 个文件（见『三、本项目对第三方库源码的修改』；以 `patches/fltk-1.4.5/` 实际归档为准） |
+| FLTK | 1.4.5 | https://github.com/fltk/fltk | FLTK License（LGPL-2.0 + 静态链接例外） | ✅ 7 个文件（见『三、本项目对第三方库源码的修改』；以 `tools/patches/fltk-1.4.5/` 实际归档为准） |
 | Lua | 5.5.1 | https://github.com/lua/lua | MIT | 否 |
 | PCRE2 | 10.49 | https://github.com/PCRE2Project/pcre2 | BSD-3-Clause | 否 |
 | md4c | 2026-10-19 (f9e5eb23) | https://github.com/mity/md4c | MIT | 否 |
@@ -27,8 +27,8 @@
 
 ## 二、Rust 依赖树（crates.io 拉取）
 
-代码在 `main/patches/mermaid-rs-renderer-0.3.1/mmdr-ffi/` 与
-`main/patches/RaTeX-0.1.16/ratex-ffi/`（**本项目自写的 FFI 壳，MIT**），
+代码在 `main/tools/patches/mermaid-rs-renderer-0.3.1/mmdr-ffi/` 与
+`main/tools/patches/RaTeX-0.1.16/ratex-ffi/`（**本项目自写的 FFI 壳，MIT**），
 依赖由 cargo 从 crates.io 自动拉取，版本锁定于各 crate 的 Cargo.lock。
 关键组件：
 
@@ -44,17 +44,17 @@ crate**（两个 FFI 依赖图的并集，66 段去重后的许可证全文）�
 MIT / Apache-2.0 / BSD-2/3-Clause / Zlib，以及 MIT + Unicode-3.0 组合；
 未发现 GPL/AGPL 等强 copyleft。完整 crate 清单、版权与许可文本见
 [`licenses/RUST-THIRD-PARTY-NOTICES.txt`](licenses/RUST-THIRD-PARTY-NOTICES.txt)。
-重新生成可使用 `cargo-about` 并读取 `build/cargo-about.toml` 的 SPDX 接受列表；
+重新生成可使用 `cargo-about` 并读取 `tools/build/cargo-about.toml` 的 SPDX 接受列表；
 生成后应核对两个 FFI 依赖图、唯一 crate 数和完整文本，不要只保留本文件中的关键组件表。
 
 ## 三、本项目对第三方库源码的修改（全部归档，可重放）
 
 | 库 | 内容 | 记录文档 | 归档位置 |
 |----|------|----------|----------|
-| FLTK | 菜单勾选框填充色分离（check_color）；禁用内部 fakemenu 冗余窗口；菜单高亮切换强制双缓冲；文本撤销事务分组（undo_begin/undo_end）；超链接下划线 1px 细化；垂直滚动量程封顶（`update_v_scrollbar`）；滚动条单一整轨道（去箭头区，`Fl_Scrollbar`）；弹出菜单分隔线扁平化（单色 1px，取 `g_borderColour`，`Fl_Menu.cxx`） | `build/FLTK_PATCHES.md` | `main/patches/fltk-1.4.5/` |
-| litehtml | 超长非 CJK 词（长 URL / 长英文）按 8 字符拆词断行；CSS 属性实例共享（预览内存优化，含写时复制与文档级样式池）；`position::round()` 改为边对齐取整；深嵌套输入（数千层嵌套 `var()`）的栈溢出防护 | `build/LITEHTML_PATCHES.md` | `main/patches/litehtml-0.10/` |
+| FLTK | 菜单勾选框填充色分离（check_color）；禁用内部 fakemenu 冗余窗口；菜单高亮切换强制双缓冲；文本撤销事务分组（undo_begin/undo_end）；超链接下划线 1px 细化；垂直滚动量程封顶（`update_v_scrollbar`）；滚动条单一整轨道（去箭头区，`Fl_Scrollbar`）；弹出菜单分隔线扁平化（单色 1px，取 `g_borderColour`，`Fl_Menu.cxx`） | `tools/build/FLTK_PATCHES.md` | `main/tools/patches/fltk-1.4.5/` |
+| litehtml | 超长非 CJK 词（长 URL / 长英文）按 8 字符拆词断行；CSS 属性实例共享（预览内存优化，含写时复制与文档级样式池）；`position::round()` 改为边对齐取整；深嵌套输入（数千层嵌套 `var()`）的栈溢出防护 | `tools/build/LITEHTML_PATCHES.md` | `main/tools/patches/litehtml-0.10/` |
 
-`main/patches/` 存放的是**修改后完整文件**，构建时由 `3_patch.bat` 自动覆盖到 `.thirdparty/`；将来升级库版本时按两张
+`main/tools/patches/` 存放的是**修改后完整文件**，构建时由 `3_patch.bat` 自动覆盖到 `.thirdparty/`；将来升级库版本时按两张
 `*_PATCHES.md` 重新应用。
 
 ## 四、许可证义务摘要
@@ -84,14 +84,14 @@ MIT / Apache-2.0 / BSD-2/3-Clause / Zlib，以及 MIT + Unicode-3.0 组合；
 |------|------|
 | `LICENSE` | AGPL-3.0 全文（本项目，自 `main/LICENSE` 拷贝） |
 | `THIRD-PARTY-NOTICES.md` | 本文件（组件清单、修改说明、义务摘要、Lua 许可全文附录） |
-| `licenses/` | 各直接链接 C/C++ 库的许可证原文（自 `.thirdparty/` 拷贝）：`FLTK-COPYING.txt`、`litehtml-LICENSE.txt`、`lua-LICENSE.html`、`md4c-LICENSE.md`、`pcre2-LICENCE.md`、`pcre2-COPYING.txt`、`stb-LICENSE.txt`；以及随源码 `main/licenses/` 维护并由 CMake 复制的 `RUST-THIRD-PARTY-NOTICES.txt`（当前锁文件 163 个唯一 crate 的完整版权/许可汇总） |
+| `licenses/` | 各直接链接 C/C++ 库的许可证原文（自 `.thirdparty/` 拷贝）：`FLTK-COPYING.txt`、`litehtml-LICENSE.txt`、`lua-LICENSE.html`、`md4c-LICENSE.md`、`pcre2-LICENCE.md`、`pcre2-COPYING.txt`、`stb-LICENSE.txt`；以及随源码 `main/assets/licenses/` 维护并由 CMake 复制的 `RUST-THIRD-PARTY-NOTICES.txt`（当前锁文件 163 个唯一 crate 的完整版权/许可汇总） |
 
 > Lua 上游 tar 包根目录未随附独立 LICENSE 文件，其 MIT 声明位于
 > `doc/readme.html`（已按上表原样拷贝），本文件附录中也复现了一份
 > （权威文本以源码 `lua.h` 末尾声明为准）。
 > Rust crate 的完整版权与许可文本已汇总到
 > [`licenses/RUST-THIRD-PARTY-NOTICES.txt`](licenses/RUST-THIRD-PARTY-NOTICES.txt)，
-> 源文件位于 `main/licenses/`，CMake 的 `pecia_copy_licenses` 会将其复制到 `build/licenses/`；
+> 源文件位于 `main/assets/licenses/`，CMake 的 `pecia_copy_licenses` 会将其复制到 `build/licenses/`；
 > 发布 zip 必须保留该文件。依赖或锁文件变化后须按第二节的方法重新生成并复核。
 > VC 运行库 DLL 随包分发时，同样须遵守其附带的 Redist 许可条款。
 

@@ -49,10 +49,10 @@ REM या क्रम में चलाता है: 1 टूलचेन �
 REM 4 cargo fetch + दो Rust FFI कंपाइल → 5 FLTK + CMake Pecia कंपाइल →
 REM डिफ़ॉल्ट: विंडो-रहित जाँच; PECIA_GUI_TESTS=1 GUI और वास्तविक MCP सहित पूरी सूची चलाता है।
 REM पहली बार का समय इंटरनेट और मशीन पर निर्भर; बाद में कैश पुनः उपयोग, इंक्रीमेंटल कंपाइल + टेस्ट लगभग 1-2 मिनट।
-build\full.bat
+tools\build\full.bat
 ```
 
-> Step-by-step build scripts, tests and packaging: see `tools/build/build_readme.md`. Release process: see `docs/RELEASE_CHECKLIST.md`. आर्किटेक्चर डिज़ाइन (प्रोसेस मॉडल/लेयरिंग/सबसिस्टम): `开发指南.md` के आरंभ में «आर्किटेक्चर अवलोकन» देखें।
+> Step-by-step build scripts, tests and packaging: see `tools/build/build_readme.md`. Release process: see `docs/RELEASE_CHECKLIST.md`. आर्किटेक्चर डिज़ाइन (प्रोसेस मॉडल/लेयरिंग/सबसिस्टम): `docs/开发指南.md` के आरंभ में «आर्किटेक्चर अवलोकन» देखें।
 
 ## निर्देशिका संरचना
 

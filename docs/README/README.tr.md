@@ -48,10 +48,10 @@ REM Sırasıyla şunları çalıştırır: 1 araç zinciri kontrolü → 2 altı
 REM 4 cargo fetch + iki Rust FFI derleme → 5 FLTK + CMake ile Pecia'yı derleme →
 REM varsayılan: penceresiz testler; PECIA_GUI_TESTS=1 GUI ve gerçek MCP dahil tüm testleri çalıştırır.
 REM İlk çalışma süresi internet ve bilgisayara bağlıdır; bundan sonra önbellek kullanılır, artımlı derleme + test yaklaşık 1-2 dakika sürer.
-build\full.bat
+tools\build\full.bat
 ```
 
-> Step-by-step build scripts, tests and packaging: see `tools/build/build_readme.md`. Release process: see `docs/RELEASE_CHECKLIST.md`. Mimari tasarım (süreç modeli/katmanlama/alt sistemler): `开发指南.md` başındaki 'Mimari Genel Bakış'a bakın.
+> Step-by-step build scripts, tests and packaging: see `tools/build/build_readme.md`. Release process: see `docs/RELEASE_CHECKLIST.md`. Mimari tasarım (süreç modeli/katmanlama/alt sistemler): `docs/开发指南.md` başındaki 'Mimari Genel Bakış'a bakın.
 
 ## Dizin Yapısı
 

@@ -48,10 +48,10 @@ REM Он последовательно выполняет: 1 проверка �
 REM 4 cargo fetch + сборка двух Rust FFI → 5 сборка FLTK + CMake сборка Pecia →
 REM по умолчанию: тесты без окон; PECIA_GUI_TESTS=1 запускает полный набор (GUI + реальный MCP).
 REM Время первой сборки зависит от сети и мощности ПК; повторные сборки используют кэш, инкрементальная сборка + тесты занимают ~1-2 минуты.
-build\full.bat
+tools\build\full.bat
 ```
 
-> Step-by-step build scripts, tests and packaging: see `tools/build/build_readme.md`. Release process: see `docs/RELEASE_CHECKLIST.md`. Архитектурный дизайн (модель процессов/слои/подсистемы): см. «Обзор архитектуры» в начале `开发指南.md`.
+> Step-by-step build scripts, tests and packaging: see `tools/build/build_readme.md`. Release process: see `docs/RELEASE_CHECKLIST.md`. Архитектурный дизайн (модель процессов/слои/подсистемы): см. «Обзор архитектуры» в начале `docs/开发指南.md`.
 
 ## Структура каталогов
 

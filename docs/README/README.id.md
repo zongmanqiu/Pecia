@@ -49,10 +49,10 @@ REM Ini menjalankan secara berurutan: 1 pengecekan toolchain → 2 mengunduh 6 p
 REM 4 cargo fetch + mengkompilasi dua Rust FFI → 5 mengkompilasi FLTK + CMake mengkompilasi Pecia →
 REM default: pemeriksaan tanpa jendela; PECIA_GUI_TESTS=1 menjalankan rangkaian lengkap (GUI + MCP nyata).
 REM Waktu pertama bergantung pada kecepatan internet dan komputer; setelah itu menggunakan cache, kompilasi increment + test sekitar 1-2 menit.
-build\full.bat
+tools\build\full.bat
 ```
 
-> Step-by-step build scripts, tests and packaging: see `tools/build/build_readme.md`. Release process: see `docs/RELEASE_CHECKLIST.md`. Desain arsitektur (model proses/lapisan/subsistem): lihat 'Ikhtisar Arsitektur' di awal `开发指南.md`.
+> Step-by-step build scripts, tests and packaging: see `tools/build/build_readme.md`. Release process: see `docs/RELEASE_CHECKLIST.md`. Desain arsitektur (model proses/lapisan/subsistem): lihat 'Ikhtisar Arsitektur' di awal `docs/开发指南.md`.
 
 ## Struktur Direktori
 

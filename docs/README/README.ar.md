@@ -52,10 +52,10 @@ REM يعمل بالترتيب: 1 فحص سلسلة الأدوات ← 2 تنزي
 REM 4 cargo fetch + ترجمة مكتبتين Rust FFI ← 5 ترجمة FLTK + CMake ترجمة حزمة Pecia ←
 REM الافتراضي: فحوص بدون نوافذ؛ PECIA_GUI_TESTS=1 يشغّل المجموعة الكاملة مع GUI و MCP حقيقي.
 REM يعتمد وقت البناء الأول على سرعة الإنترنت والجهاز؛ بعدها يُعاد استخدام الكاش، والترجمة التدريجية + الاختبارات تستغرق حوالي 1-2 دقيقة.
-build\full.bat
+tools\build\full.bat
 ```
 
-> Step-by-step build scripts, tests and packaging: see `tools/build/build_readme.md`. Release process: see `docs/RELEASE_CHECKLIST.md`. التصميم المعماري (نموذج العمليات/الطبقات/الأنظمة الفرعية): انظر «نظرة عامة على الهندسة» في بداية `开发指南.md`.
+> Step-by-step build scripts, tests and packaging: see `tools/build/build_readme.md`. Release process: see `docs/RELEASE_CHECKLIST.md`. التصميم المعماري (نموذج العمليات/الطبقات/الأنظمة الفرعية): انظر «نظرة عامة على الهندسة» في بداية `docs/开发指南.md`.
 
 ## هيكل المجلدات
 

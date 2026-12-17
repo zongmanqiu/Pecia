@@ -48,10 +48,10 @@ REM Nó chạy lần lượt: 1 kiểm tra công cụ build → 2 tải 6 thư v
 REM 4 cargo fetch + biên dịch 2 Rust FFI → 5 biên dịch FLTK + CMake biên dịch Pecia →
 REM mặc định: kiểm tra không cửa sổ; PECIA_GUI_TESTS=1 chạy đủ bộ kiểm tra (GUI + MCP thật).
 REM Thời gian lần đầu phụ thuộc vào mạng và máy; sau đó dùng lại cache, build tăng dần + test khoảng 1-2 phút.
-build\full.bat
+tools\build\full.bat
 ```
 
-> Step-by-step build scripts, tests and packaging: see `tools/build/build_readme.md`. Release process: see `docs/RELEASE_CHECKLIST.md`. Thiết kế kiến trúc (mô hình tiến trình/phân lớp/hệ thống con): xem 'Tổng quan kiến trúc' ở đầu `开发指南.md`.
+> Step-by-step build scripts, tests and packaging: see `tools/build/build_readme.md`. Release process: see `docs/RELEASE_CHECKLIST.md`. Thiết kế kiến trúc (mô hình tiến trình/phân lớp/hệ thống con): xem 'Tổng quan kiến trúc' ở đầu `docs/开发指南.md`.
 
 ## Cấu trúc thư mục
 

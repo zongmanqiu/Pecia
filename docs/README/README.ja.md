@@ -49,10 +49,10 @@ REM ④ cargo fetch + Rust FFI 2つのコンパイル → ⑤ FLTK + CMake で P
 REM 既定は窓なし検査。PECIA_GUI_TESTS=1 でGUIと実MCPを含む全検査を実行。
 REM 初回の所要時間はネットワークとマシンに依存。2回目以降はキャッシュを再利用し、
 REM インクリメンタルビルド + テストで約1〜2分。
-build\full.bat
+tools\build\full.bat
 ```
 
-> Step-by-step build scripts, tests and packaging: see `tools/build/build_readme.md`. Release process: see `docs/RELEASE_CHECKLIST.md`. アーキテクチャ設計(プロセスモデル/レイヤリング/サブシステム)は `开发指南.md` の冒頭「アーキテクチャ概要」を参照。
+> Step-by-step build scripts, tests and packaging: see `tools/build/build_readme.md`. Release process: see `docs/RELEASE_CHECKLIST.md`. アーキテクチャ設計(プロセスモデル/レイヤリング/サブシステム)は `docs/开发指南.md` の冒頭「アーキテクチャ概要」を参照。
 
 ## ディレクトリ構成
 

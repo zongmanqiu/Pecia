@@ -18,7 +18,7 @@ Pecia 是一个 **Windows x64（Win10/11）** 的轻量 Markdown 文本编辑器
 - 预览里的 **Mermaid 图**和 **LaTeX 公式**靠两个 **Rust FFI 静态库**
   （`mermaid_ffi.lib` / `ratex_ffi.lib`）在进程内渲染。
 
-目录边界（务必分清，详见 `目录结构说明.md`）：
+目录边界（务必分清，详见 `docs/目录结构说明.md`）：
 
 ```
 main/          源码（要上传仓库，含本文件）
@@ -66,7 +66,7 @@ build/         最终分发目录（项目根：Pecia.exe / lang/ / theme/ / scr
 | md4c | 2026-10-19 (f9e5eb23, 0.6.0) | Markdown 解析 |
 | stb | 2026-12-11 (21866938) | 单头文件库（图片等） |
 
-### B. 我们的源码补丁 / FFI 壳（**必须进仓库**，位于 `main/patches/`）
+### B. 我们的源码补丁 / FFI 壳（**必须进仓库**，位于 `main/tools/patches/`）
 - `fltk-1.4.5/FL/` 与 `fltk-1.4.5/src/` —— 对 FLTK 的修改（完整文件）
 - `litehtml-0.10/src/` —— 对 litehtml 的修改（完整文件）
 - **`mermaid-rs-renderer-0.3.1/mmdr-ffi/`** —— 我们写的 Mermaid+SVG 渲染 FFI 绑定壳
@@ -76,7 +76,7 @@ build/         最终分发目录（项目根：Pecia.exe / lang/ / theme/ / scr
 
 > 关于 Rust FFI 的归属（常见疑问）：
 > 这两个 FFI 目录是**我们自己写的绑定 crate**，不是对上游 crate 的“修改”，
-> 而是我们额外加的一层绑定；按项目约定统一放在 `main/patches/` 下管理，
+> 而是我们额外加的一层绑定；按项目约定统一放在 `main/tools/patches/` 下管理，
 > 与 FLTK/litehtml 的补丁并列，作为“全部库相关源码的权威归档”。
 > 它们**必须进仓库**——拿到 `main/` 即可重建出这两个 `.lib`。
 
@@ -99,7 +99,7 @@ build/         最终分发目录（项目根：Pecia.exe / lang/ / theme/ / scr
 
 ## 四、从零开始的完整步骤（编号脚本）
 
-`main\build\` 下有**五个编号脚本**，职责单一、可单独重跑任一步；
+`main\tools\build\` 下有**五个编号脚本**，职责单一、可单独重跑任一步；
 末尾的 `full.bat` 是总入口，按顺序把 ①→⑤ 全跑完。
 
 > **最容易漏掉的一步是 ④**：Rust 并不只是"拿来用"——它要
@@ -144,7 +144,7 @@ full.bat
 ## 五、分步说明
 
 ### 步骤 ①：检查工具链（`1_check_env.bat`，只读、不下载不编译）
-运行位置：`main\build\`（**普通 cmd 即可**，无需开发者命令提示符）。
+运行位置：`main\tools\build\`（**普通 cmd 即可**，无需开发者命令提示符）。
 逐项打印 `[OK]` / `[ERROR]`，末尾汇总未通过项数并以退出码 1 结束：
 
 | 检查项 | 说明 |
@@ -159,7 +159,7 @@ full.bat
 > `msvc_env.bat` 的输出是否合理。任何一项缺了都会明确告诉你缺哪个。
 
 ### 步骤 ②：下载依赖（`2_download.bat`，幂等，可重复跑）
-运行位置：`main\build\`（**普通 cmd 即可**，无需开发者命令提示符）。
+运行位置：`main\tools\build\`（**普通 cmd 即可**，无需开发者命令提示符）。
 1. 检查工具（curl / tar）+ 调用 `msvc_env.bat` 配置 MSVC 环境
 2. 创建 `.thirdparty/` 与 `temp/download_cache/`
 3. 按 `deps.txt` 逐条下载（已存在且**探针文件完整**则跳过）；下载包缓存在 `temp/download_cache/`
@@ -194,7 +194,7 @@ full.bat
 FLTK 从旧源码重编、源码随后恢复，而 `5_build_pecia.bat` 看到"补丁比库旧"就再没重建过。
 无变化时脚本**一个文件都不打印**，空跑一眼可辨。
 
-> 紧随其后，`5_build_pecia.bat` 还会跑 `check_fltk_patch.ps1`：从 `patches/fltk-1.4.5/`
+> 紧随其后，`5_build_pecia.bat` 还会跑 `check_fltk_patch.ps1`：从 `tools/patches/fltk-1.4.5/`
 > 抽出补丁声明的每个 `pecia*` 外部钩子，逐个确认 `fltk.lib` 里真有这个符号。
 > 因为 FLTK 补丁用 `/alternatename` 给了空实现兜底，**库缺钩子时链接照过、程序照跑、
 > 功能静默消失**。缺符号时脚本强制重建（删库 + 删 obj），重建后再验一次；
@@ -243,7 +243,7 @@ FLTK 从旧源码重编、源码随后恢复，而 `5_build_pecia.bat` 看到"�
 编译 FLTK 时用 `cmake -G "NMake Makefiles"` 并关闭 examples/test，
 以及 `FLTK_BUILD_FLUID` / `FLTK_BUILD_FLTK_OPTIONS` 两个多余可执行。
 > 关闭后两者的原因：`fluid.exe` / `fltk-options.exe` 也链接 `fltk.lib`，
-> 但**不含 Pecia 在 `core/Theme.cpp` 里定义的 `g_popupCheckColor`**，会链接失败。
+> 但**不含 Pecia 在 `src/core/Theme.cpp` 里定义的 `g_popupCheckColor`**，会链接失败。
 > Pecia 只链 FLTK 静态库，不受影响。
 
 ### 步骤 ★：一键全跑（`full.bat`）
@@ -272,7 +272,7 @@ FLTK 从旧源码重编、源码随后恢复，而 `5_build_pecia.bat` 看到"�
 
 ## 六、构建产物与分发
 
-`5_build_pecia.bat`（或 `full.bat`）完成后，最终 exe 与资源输出到**项目根 `build/`**（与 `main\build\` 是两个不同目录）：
+`5_build_pecia.bat`（或 `full.bat`）完成后，最终 exe 与资源输出到**项目根 `build/`**（与 `main\tools\build\` 是两个不同目录）：
 
 ```
 build/
@@ -284,7 +284,7 @@ build/
 └── licenses/          各直接链接库的许可证原文（自 .thirdparty/ 拷贝 ×7）
 ```
 
-- **历史残留（勿删）**：`main/build/pecia_ai.rc`、`main/build/pecia_lua.rc` 是旧
+- **历史残留（勿删）**：`main/tools/build/pecia_ai.rc`、`main/tools/build/pecia_lua.rc` 是旧
   `PeciaAIChat.exe` / `PeciaLua.exe` 的资源脚本；CMakeLists 已无引用、**不再使用**，
   仅为历史归档保留。
 
@@ -354,7 +354,7 @@ build/
 
 - `main/patches/` 是全部库修改与 FFI 壳的**唯一权威归档**，只增不减。
 - 禁止把 `.thirdparty/` 的文件反向复制回 `main/patches/`（可能把完整归档覆盖成残缺版）。
-- 构建**强制** `patches → .thirdparty` 同步；改了 `patches/` 后必须重编对应库再编主程序。
+- 构建**强制** `patches → .thirdparty` 同步；改了 `tools/patches/` 后必须重编对应库再编主程序。
 - 仓库只存“我们改的 / 我们写的”；上游库（C/C++ 与 Rust crate 本体）靠构建脚本拉取，
   不手动下载、不进仓库。
 - `main/` 内**禁止**出现任何编译产物（`.exe/.lib/.obj/.pdb/.zip`）；发布包统一输出到 `release/`。

@@ -52,10 +52,10 @@ REM 它按順序跑完：1 體檢工具鏈 → 2 下載 6 個第三方庫 → 3 
 REM 4 cargo fetch + 編兩個 Rust FFI → 5 編 FLTK + CMake 編 Pecia →
 REM 預設執行無視窗檢查；設 PECIA_GUI_TESTS=1 執行完整檢查（GUI + 真實 MCP）。
 REM 首次耗時取決於網路與機器；之後複用快取，增量編譯 + 測試約 1-2 分鐘。
-build\full.bat
+tools\build\full.bat
 ```
 
-> Step-by-step build scripts, tests and packaging: see `tools/build/build_readme.md`. Release process: see `docs/RELEASE_CHECKLIST.md`. 架構設計(進程模型/分層/子系統)見 `开发指南.md` 開頭「架構速覽」。
+> Step-by-step build scripts, tests and packaging: see `tools/build/build_readme.md`. Release process: see `docs/RELEASE_CHECKLIST.md`. 架構設計(進程模型/分層/子系統)見 `docs/开发指南.md` 開頭「架構速覽」。
 
 ## 目錄結構
 
