@@ -611,6 +611,30 @@ static void test_save_to_readonly_target_fails_loudly() {
 #endif
 }
 
+static void test_disk_state_four_values() {
+    // rank2 (MiniDocs 412) 补强：把磁盘变更检测的四态语义暴露为公开查询，
+    // 为「外部修改主动提示」打地基。四态：Unchanged/Changed/Missing/
+    // Unreadable/Unknown，与 412 响应带回磁盘现状同构。
+    const std::string original = "disk-state-original";
+    const fs::path p = writeFile("disk_state.txt", original.data(), original.size());
+
+    Document fresh;
+    CHECK(fresh.diskState() == Document::DiskState::Unknown);  // 无基线
+
+    Document doc;
+    CHECK(doc.loadFile(p.string().c_str()));
+    CHECK(doc.diskState() == Document::DiskState::Unchanged);  // 基线匹配
+
+    {
+        std::ofstream out(p, std::ios::binary | std::ios::trunc);
+        out << "disk-state-CHANGED-by-external";
+    }
+    CHECK(doc.diskState() == Document::DiskState::Changed);    // 指纹不同
+
+    fs::remove(p);
+    CHECK(doc.diskState() == Document::DiskState::Missing);    // 跟踪文件消失
+}
+
 static void test_save_writable_target_no_dialog() {
     // A normal save must not pop any dialog (guards against over-eager
     // error reporting on the success path).
@@ -650,6 +674,7 @@ static void run_all() {
     test_nul_file_rejected_without_touching_source();
     test_utf16_odd_tail_is_rejected();
     test_external_disk_change_blocks_stale_save();
+    test_disk_state_four_values();
     test_path_alias_and_missing_tracked_file_fail_closed();
     test_equal_length_replace_after_nul_marks_dirty_and_revision();
     test_late_ansi_after_8k_prefix();

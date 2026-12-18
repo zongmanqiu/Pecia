@@ -5,8 +5,8 @@
 
 ---
 
-**⬇️ डाउनलोड करें 1.3.3: [Gitee](https://gitee.com/qiuzongman/pecia/releases/download/1.3.3/Pecia_x64_1.3.3.zip)**
- ｜ **[GitHub](https://github.com/zongmanqiu/Pecia/releases/download/1.3.3/Pecia_x64_1.3.3.zip)**
+**⬇️ डाउनलोड करें 1.3.4: [Gitee](https://gitee.com/qiuzongman/pecia/releases/download/1.3.4/Pecia_x64_1.3.4.zip)**
+ ｜ **[GitHub](https://github.com/zongmanqiu/Pecia/releases/download/1.3.4/Pecia_x64_1.3.4.zip)**
 
 > रिपॉज़िटरी: [Gitee](https://gitee.com/qiuzongman/pecia) | [GitHub](https://github.com/zongmanqiu/Pecia)
 
@@ -65,6 +65,7 @@ main/
 ├── THIRD-PARTY-NOTICES.md  तृतीय-पक्ष लाइब्रेरी सूचनाएँ (नाम/संस्करण/लाइसेंस/पैच संख्या)
 ├── .gitignore  संस्करण-नियंत्रण अनदेखा नियम
 ├── .gitattributes  पंक्ति-अंत और पाठ विशेषता नियम
+├── AGENTS.md  AI सहयोगी नियम राउटर (रेड लाइनें/परिवर्तन रूटिंग)
 ├── src/  शुद्ध मूल तर्क (UI रहित)
 ├── assets/  छवि संसाधन (pecia.ico / ai_bot.ico / lua.ico …)
 ├── tools/  बिल्ड स्क्रिप्ट और बिल्ड सहायक स्रोत कोड

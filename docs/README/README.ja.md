@@ -5,8 +5,8 @@
 
 ---
 
-**⬇️ ダウンロード 1.3.3: [Gitee](https://gitee.com/qiuzongman/pecia/releases/download/1.3.3/Pecia_x64_1.3.3.zip)**
- ｜ **[GitHub](https://github.com/zongmanqiu/Pecia/releases/download/1.3.3/Pecia_x64_1.3.3.zip)**
+**⬇️ ダウンロード 1.3.4: [Gitee](https://gitee.com/qiuzongman/pecia/releases/download/1.3.4/Pecia_x64_1.3.4.zip)**
+ ｜ **[GitHub](https://github.com/zongmanqiu/Pecia/releases/download/1.3.4/Pecia_x64_1.3.4.zip)**
 
 > リポジトリ: [Gitee](https://gitee.com/qiuzongman/pecia) | [GitHub](https://github.com/zongmanqiu/Pecia)
 
@@ -65,6 +65,7 @@ main/
 ├── THIRD-PARTY-NOTICES.md  サードパーティライブラリの通知（名称/バージョン/ライセンス/パッチ数）
 ├── .gitignore  バージョン管理の無視ルール
 ├── .gitattributes  改行コードとテキスト属性のルール
+├── AGENTS.md  AI 協働ルールのルーティング表（レッドライン/変更ルート）
 ├── src/  コア純論理（UI 無し）
 ├── assets/  画像リソース（pecia.ico / ai_bot.ico / lua.ico …）
 ├── tools/  ビルドスクリプトとビルド補助ソース

@@ -13,6 +13,19 @@
 //   modified state. Used by MainWindow as the model behind each editor.
 class Document {
 public:
+    // Result of comparing the tracked disk file against the baseline captured
+    // at load/last-save time. Mirrors the four-way outcome a 412-style
+    // optimistic-concurrency response carries, so a future UI can surface a
+    // proactive "file changed externally" hint instead of only refusing at
+    // save time. Unknown means there is no baseline (new document / Save As).
+    enum class DiskState {
+        Unchanged,   // fingerprint matches the baseline
+        Changed,     // tracked file exists but its content differs
+        Missing,     // tracked file no longer exists
+        Unreadable,  // tracked file exists but its fingerprint cannot be read
+        Unknown      // no baseline (m_diskFingerprint == 0)
+    };
+
     Document();
     ~Document();
 
@@ -27,6 +40,9 @@ public:
     bool isDirty() const { return m_dirty; }
     void markClean();
     const char *filePath() const { return m_filePath; }
+    // Four-way disk state of the tracked file vs. our save baseline. Pure
+    // query: no UI, no mutation. External-change detection only.
+    DiskState diskState() const;
     Encoding encoding() const { return m_encoding; }
     const char *encodingName() const;     // human-readable ("UTF-8", "UTF-8 with BOM", ...)
     void setEncoding(Encoding e);         // change encoding for next save

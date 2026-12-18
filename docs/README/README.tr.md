@@ -5,8 +5,8 @@
 
 ---
 
-**⬇️ indir 1.3.3: [Gitee](https://gitee.com/qiuzongman/pecia/releases/download/1.3.3/Pecia_x64_1.3.3.zip)**
- ｜ **[GitHub](https://github.com/zongmanqiu/Pecia/releases/download/1.3.3/Pecia_x64_1.3.3.zip)**
+**⬇️ indir 1.3.4: [Gitee](https://gitee.com/qiuzongman/pecia/releases/download/1.3.4/Pecia_x64_1.3.4.zip)**
+ ｜ **[GitHub](https://github.com/zongmanqiu/Pecia/releases/download/1.3.4/Pecia_x64_1.3.4.zip)**
 
 > Deposu: [Gitee](https://gitee.com/qiuzongman/pecia) | [GitHub](https://github.com/zongmanqiu/Pecia)
 
@@ -64,6 +64,7 @@ main/
 ├── THIRD-PARTY-NOTICES.md  Üçüncü taraf kütüphane bildirimleri (ad/sürüm/lisans/yama sayısı)
 ├── .gitignore  Sürüm kontrolü yoksayma kuralları
 ├── .gitattributes  Satır sonu ve metin özniteliği kuralları
+├── AGENTS.md  Yapay zekâ işbirliği kuralları yönlendiricisi (kırmızı çizgiler/değişiklik yönlendirme)
 ├── src/  Çekirdek saf mantık (UI yok)
 ├── assets/  Görüntü kaynakları (pecia.ico / ai_bot.ico / lua.ico …)
 ├── tools/  Derleme betikleri ve yardımcı kaynak kodu

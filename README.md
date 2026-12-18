@@ -20,8 +20,8 @@
 
 ---
 
-**⬇️ 下载 1.3.3: [Gitee](https://gitee.com/qiuzongman/pecia/releases/download/1.3.3/Pecia_x64_1.3.3.zip)**
- ｜ **[GitHub](https://github.com/zongmanqiu/Pecia/releases/download/1.3.3/Pecia_x64_1.3.3.zip)**
+**⬇️ 下载 1.3.4: [Gitee](https://gitee.com/qiuzongman/pecia/releases/download/1.3.4/Pecia_x64_1.3.4.zip)**
+ ｜ **[GitHub](https://github.com/zongmanqiu/Pecia/releases/download/1.3.4/Pecia_x64_1.3.4.zip)**
 
 > 仓库: [Gitee](https://gitee.com/qiuzongman/pecia) | [GitHub](https://github.com/zongmanqiu/Pecia)
 
@@ -88,6 +88,7 @@ main/
 ├── THIRD-PARTY-NOTICES.md  第三方库声明(名称/版本/许可证/补丁数量)
 ├── .gitignore  版本控制忽略规则
 ├── .gitattributes  行尾符与文本属性规则
+├── AGENTS.md  AI 协作规则路由表(红线/改动路由/补丁归档)
 ├── src/  核心纯逻辑(无 UI)
 ├── assets/  图片资源(pecia.ico / ai_bot.ico / lua.ico …)
 ├── tools/  构建脚本与构建辅助源码

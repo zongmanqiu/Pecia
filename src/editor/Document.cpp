@@ -715,6 +715,27 @@ bool Document::verifyUnchangedDiskVersion(const char *path)
     return current == m_diskFingerprint;
 }
 
+Document::DiskState Document::diskState() const
+{
+    // rank2 补强（MiniDocs 412 同构）：把保存时的 fail-closed 指纹判定升级
+    // 为公开四态查询，供未来「外部修改主动提示」使用。纯查询、不改保存行为；
+    // 与 verifyUnchangedDiskVersion 同源（同一 m_diskFingerprint 基线 +
+    // streamFileFingerprint），但独立实现以免触碰已验证的保存路径。
+    if (!m_filePath[0] || m_diskFingerprint == 0)
+        return DiskState::Unknown;   // 无基线：新建 / Save As
+    unsigned long long current = 0;
+    if (!streamFileFingerprint(m_filePath, current)) {
+        DWORD attr = GetFileAttributesA(m_filePath);
+        if (attr == INVALID_FILE_ATTRIBUTES) {
+            DWORD err = GetLastError();
+            if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND)
+                return DiskState::Missing;    // 跟踪文件已消失
+        }
+        return DiskState::Unreadable;         // 存在但读不出指纹
+    }
+    return current == m_diskFingerprint ? DiskState::Unchanged : DiskState::Changed;
+}
+
 bool Document::saveFile(const char *path) {
     return saveWithEncoding(path, m_encoding);
 }

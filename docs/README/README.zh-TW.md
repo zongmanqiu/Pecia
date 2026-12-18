@@ -5,8 +5,8 @@
 
 ---
 
-**⬇️ 下載 1.3.3: [Gitee](https://gitee.com/qiuzongman/pecia/releases/download/1.3.3/Pecia_x64_1.3.3.zip)**
- ｜ **[GitHub](https://github.com/zongmanqiu/Pecia/releases/download/1.3.3/Pecia_x64_1.3.3.zip)**
+**⬇️ 下載 1.3.4: [Gitee](https://gitee.com/qiuzongman/pecia/releases/download/1.3.4/Pecia_x64_1.3.4.zip)**
+ ｜ **[GitHub](https://github.com/zongmanqiu/Pecia/releases/download/1.3.4/Pecia_x64_1.3.4.zip)**
 
 > 主倉: [Gitee](https://gitee.com/qiuzongman/pecia) | [GitHub](https://github.com/zongmanqiu/Pecia)
 
@@ -68,6 +68,7 @@ main/
 ├── THIRD-PARTY-NOTICES.md  第三方函式庫聲明（名稱/版本/授權/修補數量）
 ├── .gitignore  版本控制忽略規則
 ├── .gitattributes  換行與文字屬性規則
+├── AGENTS.md  AI 協作規則路由表(紅線/變更路由/補丁歸檔)
 ├── src/  核心純邏輯（無 UI）
 ├── assets/  圖片資源（pecia.ico / ai_bot.ico / lua.ico …）
 ├── tools/  建構腳本與建構輔助原始碼

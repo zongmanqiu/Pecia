@@ -5,8 +5,8 @@
 
 ---
 
-**⬇️ Unduh 1.3.3: [Gitee](https://gitee.com/qiuzongman/pecia/releases/download/1.3.3/Pecia_x64_1.3.3.zip)**
- ｜ **[GitHub](https://github.com/zongmanqiu/Pecia/releases/download/1.3.3/Pecia_x64_1.3.3.zip)**
+**⬇️ Unduh 1.3.4: [Gitee](https://gitee.com/qiuzongman/pecia/releases/download/1.3.4/Pecia_x64_1.3.4.zip)**
+ ｜ **[GitHub](https://github.com/zongmanqiu/Pecia/releases/download/1.3.4/Pecia_x64_1.3.4.zip)**
 
 > Repo: [Gitee](https://gitee.com/qiuzongman/pecia) | [GitHub](https://github.com/zongmanqiu/Pecia)
 
@@ -65,6 +65,7 @@ main/
 ├── THIRD-PARTY-NOTICES.md  Pemberitahuan pustaka pihak ketiga (nama/versi/lisensi/jumlah patch)
 ├── .gitignore  Aturan abaikan kontrol versi
 ├── .gitattributes  Aturan akhir baris dan atribut teks
+├── AGENTS.md  Router aturan kolaborasi AI (garis merah/perutean perubahan)
 ├── src/  Logika inti murni (tanpa UI)
 ├── assets/  Sumber daya gambar (pecia.ico / ai_bot.ico / lua.ico …)
 ├── tools/  Script build dan source code pendukung build

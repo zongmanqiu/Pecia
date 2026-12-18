@@ -14,6 +14,12 @@
 
 ---
 
+## 1.3.4 (2026-12-18)
+
+**Changed**
+
+- **Stronger on-disk state detection (internal)**: the editor can now classify an open file's disk state into four cases (unchanged / changed / missing / unreadable), preparing for a future proactive hint when a file is modified by an external program. This release only strengthens the underlying detection; the interface and usage are unchanged.
+
 ## 1.3.3 (2026-12-17)
 
 **Fixed**

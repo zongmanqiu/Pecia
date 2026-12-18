@@ -20,7 +20,7 @@
 | `tools/build/cargo-about.toml` | cargo-about 生成 Rust 许可汇总时接受的 SPDX 许可证列表 | Rust 依赖引入新许可证或生成策略变化时 |
 | `tools/build/FLTK_PATCHES.md` | FLTK 源码修改记录 | 修改 `.thirdparty/fltk-*` 源码时（升级 FLTK 按此重放） |
 | `tools/build/LITEHTML_PATCHES.md` | litehtml 源码修改记录（超长非 CJK 词拆词断行） | 修改 `.thirdparty/litehtml-*` 源码时（升级 litehtml 按此重放） |
-| `docs/AGENTS.md` | 项目规则 | 本文件自身规则变化 |
+| `AGENTS.md` | 项目规则 | 本文件自身规则变化 |
 | `tools/build/deps.txt` | 第三方库下载清单(2_download.bat 读取,`name=url\|marker` 格式,marker 为完整性探针) | 新增/移除/更换依赖库或下载地址、调整探针文件时 |
 | `tools/build/full.bat` | 总入口脚本(双击即用,按序调用 1(体检工具链)→2→3→4→5) | 构建总流程/脚本编排变化时 |
 | `tools/build/1_check_env.bat` | 只读工具链体检(cmake/cargo/cl/nmake/rc/tar/curl + Rust host 校验) | 工具链要求/检查项变化时 |

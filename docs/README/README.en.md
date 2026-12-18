@@ -5,8 +5,8 @@
 
 ---
 
-**⬇️ Download 1.3.3: [Gitee](https://gitee.com/qiuzongman/pecia/releases/download/1.3.3/Pecia_x64_1.3.3.zip)**
- ｜ **[GitHub](https://github.com/zongmanqiu/Pecia/releases/download/1.3.3/Pecia_x64_1.3.3.zip)**
+**⬇️ Download 1.3.4: [Gitee](https://gitee.com/qiuzongman/pecia/releases/download/1.3.4/Pecia_x64_1.3.4.zip)**
+ ｜ **[GitHub](https://github.com/zongmanqiu/Pecia/releases/download/1.3.4/Pecia_x64_1.3.4.zip)**
 
 > Repo: [Gitee](https://gitee.com/qiuzongman/pecia) | [GitHub](https://github.com/zongmanqiu/Pecia)
 
@@ -64,6 +64,7 @@ main/
 ├── THIRD-PARTY-NOTICES.md  Third-party library notices (name/version/license/patch count)
 ├── .gitignore  Version-control ignore rules
 ├── .gitattributes  Line-ending and text attribute rules
+├── AGENTS.md  AI collaborator rules router (red lines/change routing)
 ├── src/  Core pure logic (no UI)
 ├── assets/  Image resources (pecia.ico / ai_bot.ico / lua.ico …)
 ├── tools/  Build scripts and build helper source code

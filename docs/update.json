@@ -1,8 +1,8 @@
 {
-  "version": "1.3.3",
-  "published": "2026-12-17",
-  "url_gitee": "https://gitee.com/qiuzongman/pecia/releases/download/1.3.3/Pecia_x64_1.3.3.zip",
-  "url_github": "https://github.com/zongmanqiu/Pecia/releases/download/1.3.3/Pecia_x64_1.3.3.zip",
-  "notes": "**修复**\n\n- **超大 Markdown 文档预览不再卡住**：打开含大量标题的长文档时的预处理从逐次搬动整篇内容改为一次线性重建；实测 6 MB / 40 万行的文档，标题锚点注入由约 11.8 秒降到约 0.1 秒，预览整体出现时间从约 11.8 秒降到 0.13 秒。\n- **预览区滚动条滑块在长文档中不再消失**：快速拖动垂直滑块时，滚到很深的位置滑块可能被画到可视区外（表现为\"滑块消失\"）或拖动方向反转。滚动位置与滑块几何改为 64 位计算，任意文档长度下都稳定。\n",
-  "notes_en": "**Fixed**\n\n- **Huge Markdown documents no longer stall the preview.** Heading anchor injection on long documents now does a single linear rebuild instead of shifting the whole document once per heading. On a 6 MB / 400k-line file that step fell from about 11.8 s to 0.1 s, and the preview now appears in 0.13 s instead of 11.8 s.\n- **The preview scrollbar thumb no longer disappears in long documents.** Fast drags deep into a large document could push the thumb off-screen (it looked like it vanished) or flip the drag direction. Scroll positions and thumb geometry are now computed in 64 bits and stay correct at any document length.\n"
+  "version": "1.3.4",
+  "published": "2026-12-18",
+  "url_gitee": "https://gitee.com/qiuzongman/pecia/releases/download/1.3.4/Pecia_x64_1.3.4.zip",
+  "url_github": "https://github.com/zongmanqiu/Pecia/releases/download/1.3.4/Pecia_x64_1.3.4.zip",
+  "notes": "**变更**\n\n- **磁盘状态检测能力增强（内部）**：编辑器新增了对已打开文件的磁盘状态做四态识别（内容未变 / 内容已变 / 文件已消失 / 无法读取），为将来在文件被外部程序改动时主动提示做准备。本次只增强底层检测能力，界面与使用方式不变。\n",
+  "notes_en": "**Changed**\n\n- **Stronger on-disk state detection (internal)**: the editor can now classify an open file's disk state into four cases (unchanged / changed / missing / unreadable), preparing for a future proactive hint when a file is modified by an external program. This release only strengthens the underlying detection; the interface and usage are unchanged.\n"
 }

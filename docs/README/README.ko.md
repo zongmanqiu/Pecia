@@ -5,8 +5,8 @@
 
 ---
 
-**⬇️ 다운로드 1.3.3: [Gitee](https://gitee.com/qiuzongman/pecia/releases/download/1.3.3/Pecia_x64_1.3.3.zip)**
- ｜ **[GitHub](https://github.com/zongmanqiu/Pecia/releases/download/1.3.3/Pecia_x64_1.3.3.zip)**
+**⬇️ 다운로드 1.3.4: [Gitee](https://gitee.com/qiuzongman/pecia/releases/download/1.3.4/Pecia_x64_1.3.4.zip)**
+ ｜ **[GitHub](https://github.com/zongmanqiu/Pecia/releases/download/1.3.4/Pecia_x64_1.3.4.zip)**
 
 > 저장소: [Gitee](https://gitee.com/qiuzongman/pecia) | [GitHub](https://github.com/zongmanqiu/Pecia)
 
@@ -65,6 +65,7 @@ main/
 ├── THIRD-PARTY-NOTICES.md  서드파티 라이브러리 고지(이름/버전/라이선스/패치 수)
 ├── .gitignore  버전 관리 무시 규칙
 ├── .gitattributes  줄 끝과 텍스트 속성 규칙
+├── AGENTS.md  AI 협업 규칙 라우팅 표(레드라인/변경 라우팅)
 ├── src/  핵심 순수 로직(UI 없음)
 ├── assets/  이미지 리소스(pecia.ico / ai_bot.ico / lua.ico …)
 ├── tools/  빌드 스크립트 및 빌드 보조 소스 코드
