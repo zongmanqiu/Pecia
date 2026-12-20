@@ -11,6 +11,7 @@
 | `docs/` | 文档目录:`docs/README/` 子目录(15 份语言 README + 6 张界面截图)、发行流程清单 RELEASE_CHECKLIST.md、更新清单 update.json、帮助手册 使用说明.zh-CN.html / 使用说明.en.html(帮助菜单按界面语言打开,缺省英文,随包分发)、`docs/history/` 多语言版本历史(只放翻译) | 新增/删除语种、修改相对链接、main/ 顶层目录树变化、更新清单字段含义变化、使用说明.*.html 与功能不同步、或发版时漏写 `docs/history/en.md` 对应小节 |
 | `docs/目录结构说明.md` | 每个目录/文件的职责、测试清单、新增代码规则 | 新增/删除/重命名/改职责的任何文件或目录；新增测试 |
 | `docs/开发指南.md` | 架构速览、开发流程、改代码后需同步的文档对照、提交前检查清单、UI 改动规约（复用与刷新）、版本号位置、**第十节「平台契约与已知缺口」**（UI 线程/异常边界/持久化/更新/分层例外的现状与缺口，均带文件:行号） | 开发流程/检查项/版本号位置/构建方式/UI 复用与刷新约定变化时；**修复第十节某条缺口后必须同步删改对应条目** |
+| `docs/开发候选.md` | 经源码复核后保留的开发方向与候选议题（A 推荐优先 / B 值得评估 / C 低优先，含价值理由、当前源码依据、启动前验证与红线边界）。**是方向研判，不是待办清单、排期或版本承诺，不随安装包分发** | 方向取舍或优先级变化、源码演进使证据失效、候选落地或复核更新时；新增方向前先确认真实价值且不触碰冻结区 |
 | `docs/MCP接入.md` | MCP stdio 接入说明（配置示例/边界/工具一览/排错，面向用户与 AI） | 新增/改名/删除任何宿主操作（src/core/HostOps 注册表）、协议版本支持范围、或 --mcp 命令行开关变化时 |
 | `src/ui/ToolHost.h` · `src/ui/WidgetRegistry.{h,cpp}` · `src/ui/ScriptDialogs.{h,cpp}` | 工具窗与主窗口的窄接口、脚本界面的登记与量测面、脚本可弹的现成组件 | 新增宿主为脚本弹出的界面（必须 `enableInspection`）、增删 `win:*` 组件、或改动 `ui.*` / `lua.*` / `script.*` 宿主操作时（同步 `src/script/scripts/lua_api.txt` 与 `docs/MCP接入.md`） |
 | `src/script/scripts/lua_api.txt` | Lua 脚本指南（==Meta==/@name 声明规范 + src/editor/win/regex API、params、pecia_lang、folder.ini、--!pui；随 scripts 文件夹复制到 build/script；`doc.api("lua_api.txt")` 也读它；AI 对话窗**不**拼接它，脚本 API 由 agent 通过 MCP 的 `doc.api` 按需读取） | 新增/修改/删除任何 Lua API 或脚本声明语法 |
