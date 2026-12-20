@@ -2,9 +2,11 @@
 REM ============================================================================
 REM 2_download.bat - download + extract the C/C++ third-party libraries
 REM ----------------------------------------------------------------------------
-REM Reads build/deps.txt: each active line is "name=url" or "name=url|marker".
+REM Reads build/deps.txt: each active line is "name=url|marker|sha256".
 REM
 REM   * archives are cached under temp/download_cache/<name>.tar.gz
+REM   * both fresh and cached archives are checked against the pinned SHA-256
+REM     before extraction; missing digests or mismatches fail the build step
 REM   * they are extracted into .thirdparty/<name>/
 REM   * "marker" (a path relative to .thirdparty/<name>/) is the integrity
 REM     probe - a library is treated as present only if that file exists, so a
@@ -73,7 +75,7 @@ echo   xia zai: %DL_COUNT% ge, tiao guo: %SKIP_COUNT% ge, xiu fu: %FIX_COUNT% ge
 echo.
 
 REM ---- Rust FFI shells must exist for the build step -------------------------
-REM They are created by 3_patch.bat (copied from main/patches/), so we only warn
+REM They are created by 3_patch.bat (copied from main/tools/patches/), so we only warn
 REM here; 5_build_pecia.bat re-runs the patch step anyway.
 set "FFI_MISSING="
 if not exist "%THIRDPARTY%\mermaid-rs-renderer-0.3.1\mmdr-ffi\Cargo.toml" set "FFI_MISSING=1"

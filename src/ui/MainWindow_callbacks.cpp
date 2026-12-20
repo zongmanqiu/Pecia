@@ -787,7 +787,7 @@ void MainWindow::cbAbout(Fl_Widget * /*w*/, void *data) {
 }
 
 // Help > Check for Updates - opens the update page (see ui/UpdateDialog.h).
-// Everything network-related (check, download, hash verify, hand-off to the
+// Everything network-related (check, download, hand-off to the
 // updater script) lives behind that window, so this callback stays a one-liner
 // and the old "verdict dialog + second progress window" pair is gone.
 // Help > User Guide: open the offline HTML handbook shipped next to the exe.

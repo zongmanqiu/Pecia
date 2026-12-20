@@ -17,7 +17,7 @@ REM   PECIA_CHAINED=1      suppress the final "press any key" (set by full.bat)
 REM   PECIA_SKIP_PATCH=1   do not re-run 3_patch.bat (full.bat already did)
 REM   PECIA_SKIP_RUST=1    do not re-run 4_build_rust.bat (full.bat already did)
 REM   PECIA_SKIP_TESTS=1   compile only, skip ctest (quick local iteration)
-REM   PECIA_GUI_TESTS=1   run the full 40-test release gate (GUI + real MCP)
+REM   PECIA_GUI_TESTS=1   run the full 44-test release gate (GUI + real MCP)
 REM
 REM Run from main\build\. Plain cmd is fine.
 REM ============================================================================
@@ -288,7 +288,7 @@ echo.
 REM ---- 5. tests --------------------------------------------------------------
 REM ctest is a GATE, not a report. The default gate excludes tests labelled gui so
 REM normal builds create no visible windows. Set PECIA_GUI_TESTS=1 for the full
-REM 37-test release gate, or PECIA_SKIP_TESTS=1 for compile-only iteration.
+REM 44-test release gate, or PECIA_SKIP_TESTS=1 for compile-only iteration.
 if "%PECIA_SKIP_TESTS%"=="1" (
     echo [7/7] ce shi - tiao guo - PECIA_SKIP_TESTS=1
     echo.

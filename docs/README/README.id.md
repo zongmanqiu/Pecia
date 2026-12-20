@@ -5,8 +5,8 @@
 
 ---
 
-**⬇️ Unduh 1.3.4: [Gitee](https://gitee.com/qiuzongman/pecia/releases/download/1.3.4/Pecia_x64_1.3.4.zip)**
- ｜ **[GitHub](https://github.com/zongmanqiu/Pecia/releases/download/1.3.4/Pecia_x64_1.3.4.zip)**
+**⬇️ Unduh 1.3.5: [Gitee](https://gitee.com/qiuzongman/pecia/releases/download/1.3.5/Pecia_x64_1.3.5.zip)**
+ ｜ **[GitHub](https://github.com/zongmanqiu/Pecia/releases/download/1.3.5/Pecia_x64_1.3.5.zip)**
 
 > Repo: [Gitee](https://gitee.com/qiuzongman/pecia) | [GitHub](https://github.com/zongmanqiu/Pecia)
 
@@ -66,9 +66,9 @@ main/
 ├── .gitignore  Aturan abaikan kontrol versi
 ├── .gitattributes  Aturan akhir baris dan atribut teks
 ├── AGENTS.md  Router aturan kolaborasi AI (garis merah/perutean perubahan)
-├── src/  Logika inti murni (tanpa UI)
-├── assets/  Sumber daya gambar (pecia.ico / ai_bot.ico / lua.ico …)
-├── tools/  Script build dan source code pendukung build
+├── src/  Seluruh kode sumber modul: core / editor / ui / mdview / script / AIChat / agent
+├── assets/  Sumber daya gambar, contoh, bahasa, tema, dan lisensi (image / example / lang / theme / licenses)
+├── tools/  Script build, alat bantu, dan arsip patch (tools/patches)
 ├── test/  Source code unit test
 └── docs/  Versi README dalam bahasa lain (README.<lang>.md) + tangkapan layar antarmuka
 ```

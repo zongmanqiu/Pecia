@@ -5,8 +5,8 @@
 
 ---
 
-**⬇️ indir 1.3.4: [Gitee](https://gitee.com/qiuzongman/pecia/releases/download/1.3.4/Pecia_x64_1.3.4.zip)**
- ｜ **[GitHub](https://github.com/zongmanqiu/Pecia/releases/download/1.3.4/Pecia_x64_1.3.4.zip)**
+**⬇️ indir 1.3.5: [Gitee](https://gitee.com/qiuzongman/pecia/releases/download/1.3.5/Pecia_x64_1.3.5.zip)**
+ ｜ **[GitHub](https://github.com/zongmanqiu/Pecia/releases/download/1.3.5/Pecia_x64_1.3.5.zip)**
 
 > Deposu: [Gitee](https://gitee.com/qiuzongman/pecia) | [GitHub](https://github.com/zongmanqiu/Pecia)
 
@@ -65,9 +65,9 @@ main/
 ├── .gitignore  Sürüm kontrolü yoksayma kuralları
 ├── .gitattributes  Satır sonu ve metin özniteliği kuralları
 ├── AGENTS.md  Yapay zekâ işbirliği kuralları yönlendiricisi (kırmızı çizgiler/değişiklik yönlendirme)
-├── src/  Çekirdek saf mantık (UI yok)
-├── assets/  Görüntü kaynakları (pecia.ico / ai_bot.ico / lua.ico …)
-├── tools/  Derleme betikleri ve yardımcı kaynak kodu
+├── src/  Tüm modüllerin kaynak kodu: core / editor / ui / mdview / script / AIChat / agent
+├── assets/  Görüntü, örnek, dil, tema ve lisans kaynakları (image / example / lang / theme / licenses)
+├── tools/  Derleme betikleri, yardımcı araçlar ve yama arşivi (tools/patches)
 ├── test/  Birim test kaynak kodu
 └── docs/  Diğer dillerdeki README sürümleri (README.<lang>.md) + arayüz ekran görüntüleri
 ```

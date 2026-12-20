@@ -6,9 +6,8 @@ Pecia Lua 脚本指南 / Script Reference
 - 脚本的**顶层代码直接执行**（加载后立即运行一次）；**没有 main() 约定**——
   不要写 `function main()` 却不调用它，那样什么都不会发生。
 - 需要执行的代码**直接写在顶层**；可以定义辅助函数，但必须在顶层调用。
-- 用 `print(...)` 输出额外信息（显示在控制台）；**运行成功/失败的状态
-  由控制台自动提示**（成功显示完成信息，失败显示错误），脚本无需自己 print。
-- 运行时错误会显示在控制台；请自行校验输入（如选区为空时 print 提示）。
+- 用 `print(...)` 输出额外信息（进入运行结果 `output`，MCP 可直接读取）；脚本栏运行的成败显示在状态行，失败详情进信息窗口。
+- 运行时错误进入结果/状态行与错误详情（MCP 的 `lua.run` 返回 `verdict:"error"`）；请自行校验输入（如选区为空时 print 提示）。
 - 脚本执行有**双重超时保护**：
   - **指令预算**（默认约 500 万条 VM 指令）——纯 Lua 死循环一定会被
     `lua_sethook` 掐断并报错，绝不会把 UI 冻住；
@@ -277,7 +276,10 @@ pecia.doc_api(name)                   -- 读发行文档（lua_api.txt 等，限
 pecia.tab_list()                      -- [{index,path,dirty,active}]
 pecia.doc_reveal(pos)                 -- 滚动到指定字节位置（不改文本）
 
-写入 / Write（仅预览锁定或只读文件时一律返回 perm_denied）
+写入 / Write（预览锁拦正文编辑四项；文件只读拦保存及正文改动）
+  * doc_apply_edit / doc_replace_all / lua_run / script_run 受编辑锁 isEditable 约束。
+  * doc_save 只在文件只读时拒绝；预览锁下可保存原文。
+  * doc_open / doc_new / tab_switch 是会话/导航操作，仅校验自身参数与未保存守卫。
 --------------------------------------------------
 pecia.doc_apply_edit(old_text, new_text, anchor?, start?)
                               -- anchor=从 old_text 起点开始的唯一上下文串定位
@@ -295,8 +297,10 @@ pecia.tab_switch(index)       -- 切换标签（0-based）
 --------------------------------------------------
 pecia.lua_validate(code)      -- 只编译不执行：{ok,error,line}；跑脚本前先验
 pecia.lua_run(code, sel_start?, sel_end?, timeout_ms?, out_cap?, headless?, answer?)
-                              -- 对当前文档执行脚本（scratch 副本：失败即
-                              -- 什么都没改）。返回 {verdict:pass|error,
+                              -- 通常对当前文档的快照执行，普通改动失败不写回；
+                              -- 但 pecia.doc_* 宿主直写会立即作用于活文档/磁盘，
+                              -- 直写后脚本报错或超时仍可能已生效，必须读回核对。
+                              -- 返回 {verdict:pass|error,
                               -- output, result, error, line, truncated, applied}。
                               -- sel_start/sel_end 显式给选区（字节偏移）：脚本栏
                               -- 类脚本只处理选区，而 agent 没有鼠标。
@@ -313,10 +317,10 @@ pecia.script_run(name, params?, sel_start?, sel_end?, timeout_ms?, out_cap?, hea
                               -- params 为 map：--!param 直传，跳过参数弹窗；
                               -- 声明了必填而 params 缺项 → bad_arg，不弹模态。
 pecia.console_get()           -- Lua 草稿文本（无控制台窗口，m037；持久化在 script.last.txt）
-pecia.console_set(code)       -- 覆盖草稿（不运行、不落盘、不弹窗）
+pecia.console_set(code)       -- 覆盖草稿并立即持久化到 script.last.txt（不运行、不弹窗）
 pecia.console_show()          -- 把草稿开成一个普通编辑器标签给人过目（空草稿回错误）
 pecia.script_save(name, group?, overwrite?)
-                              -- 把控制台编辑区存为 script/<group>/<name>.lua
+                              -- 把当前草稿存为运行时脚本根 script/<group>/<name>.lua
                               -- 并刷新脚本栏；重名默认拒绝，overwrite=true 才覆盖
 pecia.ai_send(text)           -- 把文本作为用户消息追加进内置 AI 对话；返回该消息的字节 offset（供 ai_get 等待本问回复）
 pecia.ai_get(after?)          -- 内置 AI 对话回复；不给 after 时=最近一条（无则 ""）

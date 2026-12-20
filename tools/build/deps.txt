@@ -61,8 +61,8 @@ md4c-2026-10-19=https://codeload.github.com/mity/md4c/tar.gz/f9e5eb232b95b737373
 # date. Bump via https://api.github.com/repos/nothings/stb/commits/master
 stb-2026-12-11=https://codeload.github.com/nothings/stb/tar.gz/21866938dc8288aec83f31bb02e655a0d3847cd7|stb_image.h|53acae7521c3456309e5ca44a738819040e2c458b1a8e808d2950abbea5e146c
 
-# ---- Rust FFI shells (copied from main/patches/, no download) -------------
-# 3_patch.bat copies these from main/patches/ into .thirdparty/:
+# ---- Rust FFI shells (copied from main/tools/patches/, no download) --------
+# 3_patch.bat copies these from main/tools/patches/ into .thirdparty/:
 #   mermaid-rs-renderer-0.3.1/mmdr-ffi/  - Mermaid + SVG render FFI
 #   RaTeX-0.1.16/ratex-ffi/              - LaTeX formula render FFI
 # (No marker here: these two dirs are created by the patch step, not by

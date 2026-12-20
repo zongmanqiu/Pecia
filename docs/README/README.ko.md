@@ -5,8 +5,8 @@
 
 ---
 
-**⬇️ 다운로드 1.3.4: [Gitee](https://gitee.com/qiuzongman/pecia/releases/download/1.3.4/Pecia_x64_1.3.4.zip)**
- ｜ **[GitHub](https://github.com/zongmanqiu/Pecia/releases/download/1.3.4/Pecia_x64_1.3.4.zip)**
+**⬇️ 다운로드 1.3.5: [Gitee](https://gitee.com/qiuzongman/pecia/releases/download/1.3.5/Pecia_x64_1.3.5.zip)**
+ ｜ **[GitHub](https://github.com/zongmanqiu/Pecia/releases/download/1.3.5/Pecia_x64_1.3.5.zip)**
 
 > 저장소: [Gitee](https://gitee.com/qiuzongman/pecia) | [GitHub](https://github.com/zongmanqiu/Pecia)
 
@@ -66,9 +66,9 @@ main/
 ├── .gitignore  버전 관리 무시 규칙
 ├── .gitattributes  줄 끝과 텍스트 속성 규칙
 ├── AGENTS.md  AI 협업 규칙 라우팅 표(레드라인/변경 라우팅)
-├── src/  핵심 순수 로직(UI 없음)
-├── assets/  이미지 리소스(pecia.ico / ai_bot.ico / lua.ico …)
-├── tools/  빌드 스크립트 및 빌드 보조 소스 코드
+├── src/  모든 모듈 소스 코드: core / editor / ui / mdview / script / AIChat / agent
+├── assets/  이미지·예제·언어·테마·라이선스 리소스(image / example / lang / theme / licenses)
+├── tools/  빌드 스크립트, 보조 도구 및 패치 아카이브(tools/patches)
 ├── test/  단위 테스트 소스 코드
 └── docs/  다른 언어 README(README.<lang>.md) + 인터페이스 스크린샷
 ```

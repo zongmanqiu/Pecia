@@ -23,7 +23,9 @@
 > （如 `.thirdparty/fltk-1.4.5/COPYING`、`.thirdparty/md4c-2026-10-19/LICENSE.md`、
 > `.thirdparty/pcre2-10.49/LICENCE.md`），随源码分发。被修改的文件内
 > **保留上游版权头**（如 FLTK 源码头 `Copyright 1998-2024 by Bill Spitzak
-> and others`），新增改动处均留有 `PATCHED by Pecia` 注释标记。
+> and others`）。修改标记不要求逐字相同：新增改动可写 `PATCH (Pecia)` / `Pecia patch`
+> 等说明；无论采用哪种标记，完整修改文件与逐项记录始终以 `tools/patches/` 归档及
+> `tools/build/*_PATCHES.md` 为准。
 
 ## 二、Rust 依赖树（crates.io 拉取）
 
@@ -51,8 +53,8 @@ MIT / Apache-2.0 / BSD-2/3-Clause / Zlib，以及 MIT + Unicode-3.0 组合；
 
 | 库 | 内容 | 记录文档 | 归档位置 |
 |----|------|----------|----------|
-| FLTK | 菜单勾选框填充色分离（check_color）；禁用内部 fakemenu 冗余窗口；菜单高亮切换强制双缓冲；文本撤销事务分组（undo_begin/undo_end）；超链接下划线 1px 细化；垂直滚动量程封顶（`update_v_scrollbar`）；滚动条单一整轨道（去箭头区，`Fl_Scrollbar`）；弹出菜单分隔线扁平化（单色 1px，取 `g_borderColour`，`Fl_Menu.cxx`） | `tools/build/FLTK_PATCHES.md` | `main/tools/patches/fltk-1.4.5/` |
-| litehtml | 超长非 CJK 词（长 URL / 长英文）按 8 字符拆词断行；CSS 属性实例共享（预览内存优化，含写时复制与文档级样式池）；`position::round()` 改为边对齐取整；深嵌套输入（数千层嵌套 `var()`）的栈溢出防护 | `tools/build/LITEHTML_PATCHES.md` | `main/tools/patches/litehtml-0.10/` |
+| FLTK | 既有：菜单勾选框填色分离、禁用内部 fakemenu 冗余窗口、菜单高亮切换强制双缓冲、文本撤销事务分组、超链接下划线 1px、垂直滚动量程封顶、滚动条单一整轨道、菜单分隔线扁平化、菜单外发光钩子、CJK/超长 token 折行、禁用内建右键菜单。2026-12-20/21 新增：可见行宽度/最宽行代次缓存、纯 ASCII 等宽零 GDI 快路径、折行行数缓存、不换行物理行与折行显示行稀疏检查点（编辑增量维护/失效重建）、未折行长行按视口右缘裁剪不可见后缀。详见 `tools/build/FLTK_PATCHES.md` | `tools/build/FLTK_PATCHES.md` | `main/tools/patches/fltk-1.4.5/` |
+| litehtml | 超长非 CJK 词（长 URL / 长英文）按 8 字符拆词断行；CSS 属性实例共享（预览内存优化，含写时复制与文档级样式池）；`position::round()` 改为边对齐取整；深嵌套输入（数千层嵌套 `var()`）的栈溢出防护；行内盒按索引平移；`prev_sibling` 相邻兄弟优化。详见 `tools/build/LITEHTML_PATCHES.md` | `tools/build/LITEHTML_PATCHES.md` | `main/tools/patches/litehtml-0.10/` |
 
 `main/tools/patches/` 存放的是**修改后完整文件**，构建时由 `3_patch.bat` 自动覆盖到 `.thirdparty/`；将来升级库版本时按两张
 `*_PATCHES.md` 重新应用。

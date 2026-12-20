@@ -29,8 +29,8 @@ WorkBuddy 等）直接驱动编辑器：读文档、改文本、跑内置 Lua �
   会同时存在两个窗口（各自编辑会话独立，共用同一个 settings.ini；设置写入有跨进程合并与锁，
   但这不代表可以无限制地同时编辑同一文件或同一份 AI 会话）。MCP 用哪个就只开哪个。
 - **编辑锁优先**：「仅预览」模式或只读文件下，改动当前正文的四个操作
-  （`doc.apply_edit` / `doc.replace_all` / `lua.run` / `script.run`）以及
-  `doc.save` 会返回 `perm_denied`——这不是故障，是保护。切回编辑模式即可。
+  （`doc.apply_edit` / `doc.replace_all` / `lua.run` / `script.run`）会返回 `perm_denied`；
+  `doc.save` 只在文件只读时拒绝，仅预览锁下仍可保存原文。这不是故障，是保护。切回编辑模式即可。
   注意「仅预览」**只锁正文编辑，不等于整个 MCP 只读**：`doc.open` / `doc.new` /
   `tab.switch` / `console.set` / `script.save` / `ai.send` 等不直接改写当前正文
   的操作仍可用；它们各自校验路径、未保存改动与 IO 错误。**没有打开任何文档时**
@@ -56,7 +56,7 @@ WorkBuddy 等）直接驱动编辑器：读文档、改文本、跑内置 Lua �
   这道截止时间统一推导，所以脚本栏与 MCP 侧拿到的是同一份额度。
 - Lua 环境**非沙箱**（与脚本栏同一口径）：脚本可访问文件与系统，请只接入你信任的
   模型与提示词。`script.save` 会把当前 Lua 草稿（`console.get/set` 读写的那份）保存为
-  受限脚本根目录 `src/script/<group>/<name>.lua`，随后出现在脚本栏；`group` 必须是不含路径
+  运行时脚本根目录 `<安装目录>/script/<group>/<name>.lua`（开发运行即 `build/script/...`，不是源码 `main/src/script/...`），随后出现在脚本栏；`group` 必须是不含路径
   分隔符的一级子目录名（目标目录须实际存在且可写），`name` 不能带路径，默认不覆盖已有文件。它**不能写任意路径**，也不等于
   `console.set` 会直接落盘为正式脚本。
 
@@ -66,13 +66,13 @@ WorkBuddy 等）直接驱动编辑器：读文档、改文本、跑内置 Lua �
 |---|---|---|
 | 读 | `doc.get_text` `doc.info` `doc.api` `outline.list` `find.all` `script.list` `tab.list` `doc.reveal` | 文本/状态/文档/大纲/检索 |
 | 写 | `doc.apply_edit` `doc.replace_all` `doc.save` `doc.open` `doc.new` `tab.switch` | 锚点定位=唯一命中才动；普通工具级 `isError` 表示未完成，`-32603`/超时例外见下 |
-| 执行 | `lua.validate` `lua.run` `script.run` | 先验后跑；脚本在文档快照上执行，脚本错误不写回；传输或宿主超时仍需先读回核对 |
+| 执行 | `lua.validate` `lua.run` `script.run` | 先验后跑；普通脚本输出基于文档快照，但 `pecia.doc_*` 宿主直写会立即作用于活文档：直写后即使脚本报错/超时也可能已生效，须实际读回核对（已知行为缺口，见全量审计） |
 | 草稿 | `console.get` `console.set` `console.show` `script.save` | 读写那份草稿（**已无控制台窗口**，m037）；`console.show` 把它开成普通编辑器标签给人看 |
 | 内置对话 | `ai.send` `ai.get` | 喂 Pecia 自己的 AI 对话面板（主窗口独立一栏；用的是编辑器里配置的端点，与 MCP 无关）。`ai.send` 返回这次提问的字节 offset；`ai.get(after=offset)` 只认该 offset 之后的回复，用于可靠等待自己的答案 |
 | 界面量测 | `ui.windows` `ui.inspect` `ui.pixel` `ui.send` `ui.wait` | 脚本弹出的界面（参数框、输入框、选择框）可看、可点、可取色 |
 
-`tools/list` 的清单与 `doc.api("lua_api.txt")`、`pecia.ops()` 三者同源——宿主只在
-一处定义能力，看到的即生效的。
+`tools/list` 与 `pecia.ops()` 由宿主 `HostRegistry` 动态投影；`doc.api("lua_api.txt")` 是随包手写参考，
+门禁主要核对名称覆盖，不证明权限、默认值或落盘/失败语义与实现完全一致——涉及边界时以源码为准。
 
 `doc.open` 只接受绝对安全 Windows 路径：ADS、设备名、尾点/尾空格、设备命名空间和
 不完整 UNC 会在文件 I/O 前返回 `bad_arg`；UNC 与 `\\?\` 长路径仍受支持。
@@ -146,8 +146,8 @@ WorkBuddy 等）直接驱动编辑器：读文档、改文本、跑内置 Lua �
 
 Pecia embeds an MCP stdio server: add `<install dir>\Pecia.exe --mcp-stdio` to your
 client's `mcpServers`. The client launches a visible Pecia window; tools read/edit the
-active tab only. All write/exec tools honor the editor's live read-only/preview lock
-(`perm_denied` = protection, not failure; with no document open they answer `not_found`
+active tab only. The four tools that modify document text (`doc.apply_edit`, `doc.replace_all`, `lua.run`,
+`script.run`) are blocked by the preview lock; read-only files also reject `doc.save` (`perm_denied` = protection, not failure; with no document open they answer `not_found`
 instead). Ordinary tool-level `isError` results mean the operation did not complete;
 a JSON-RPC `-32603` may race a late UI operation, so read the document with
 `doc.get_text` before retrying. Requests queue

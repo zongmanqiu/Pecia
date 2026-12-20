@@ -922,11 +922,10 @@ void MainWindow::saveSettings() {
     // long as the main window does, so the close path is here).
     m_cfg->setWindowPos(persistX, persistY);
     m_cfg->setWindowMax(persistMax);
-    // NOTE: Font size is intentionally NOT persisted here. The zoom level
-    // (set via Ctrl+/-/0 or Ctrl+wheel) is per-session; saving it would
-    // make the next startup show e.g. 107% instead of 100% (a saved size
-    // of 14 compared against the hard-coded BASE_FONT of 13). The Font
-    // dialog is the only path that persists the base font size.
+    // NOTE: This routine does not overwrite the editor zoom. Zoom is saved
+    // separately as editor_zoom_size by the zoom actions and restored at
+    // startup; the Font dialog is the only path that changes the base UI
+    // font size used to compute the zoom ratio.
     // Menu toggles - use cached pointers (saved before translation) so
     // this still works after the menu has been switched to Chinese.
     if (m_wrapItem && (m_wrapItem->flags & FL_MENU_TOGGLE))

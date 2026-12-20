@@ -1,10 +1,10 @@
 # Pecia changelog (English)
 
-> Translated version history. The Chinese source of truth stays `main/HISTORY.md`
+> Translated version history. The Chinese source of truth stays `main/docs/HISTORY.md`
 > and is **not** duplicated here; this folder carries translations only, one
 > section per release, newest first.
 >
-> `build/gen_update_json.py` reads the section whose heading matches the version
+> `tools/build/gen_update_json.py` reads the section whose heading matches the version
 > being published and puts it into the `notes_en` field of `docs/update.json`, so
 > the update page can show release notes in the user's language. A missing section
 > is a hard error, not a silent fallback to Chinese.
@@ -13,6 +13,13 @@
 > `lang/`). Languages without a file fall back to the Chinese `notes`.
 
 ---
+
+## 1.3.5 (2026-12-21)
+
+**Fixed**
+
+- **Very large files with extremely long lines open without stalling.** In session-log-style documents, whitespace display no longer re-measures the entire line prefix for every space, so the file appears promptly and remains usable.
+- **Faster, lighter vertical scrolling in large files.** Scrolling reuses cached line widths, line counts and compact line-position checkpoints instead of repeatedly scanning or remeasuring the whole file; very long lines draw only the visible part, and wrapped documents scroll more smoothly too.
 
 ## 1.3.4 (2026-12-18)
 

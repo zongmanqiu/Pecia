@@ -13,7 +13,7 @@
 | `main/CMakeLists.txt` | `project(Pecia VERSION x.y.z ...)` | **唯一权威来源**。`PECIA_VERSION` 宏由此注入（见同文件 `target_compile_definitions`），关于页与更新检查自动跟随 |
 | `main/README.md` + `main/docs/README/README.<lang>.md` ×15 | 下载链接与版本表述：`releases/download/<ver>/Pecia_x64_<ver>.zip`（Gitee + GitHub 各一条） | 16 份文件**必须同步**（根与 docs/README 内各 2 处下载行） |
 | `main/assets/example/ex1.markdown/ex1.md` | 版本表 `Pecia \| x.y.z` | 示例文档中的版本引用 |
-| `main/HISTORY.md` | 在文件**顶部**追加新版本小节（日期 + 新增/修复/变更） | **增量原则：只追加，旧内容一律保持原样**，不修改不删除 |
+| `main/docs/HISTORY.md` | 在文件**顶部**追加新版本小节（日期 + 新增/修复/变更） | **增量原则：只追加，旧内容一律保持原样**，不修改不删除 |
 
 > **Windows 文件属性（VERSIONINFO）自动跟随，不算手工同步项**：exe 的
 > 「属性 → 详细信息」版本由 `main/tools/build/version_info.rc.in` 在 CMake 配置阶段
@@ -42,8 +42,7 @@
 
 - 把项目根 `build/` 里的产物复制到 `release/<版本>/`，再压成
   **`Pecia_x64_<版本>.zip`**；
-- zip 内容：`exe（Pecia，工具窗已并入主程序）+ VC 运行库 DLL + assets/lang/ + assets/theme/ +
-  src/script/ + docs/ + LICENSE + THIRD-PARTY-NOTICES.md + assets/licenses/`。REL-1 已由 CMake 的
+- zip 内容取自 `build/` 的运行时布局：`Pecia.exe + VC 运行库 DLL + lang/ + theme/ + script/ + docs/ + licenses/ + LICENSE + THIRD-PARTY-NOTICES.md`（对应源码侧 `assets/lang`、`assets/theme`、`src/script`、`assets/licenses`；不要照抄源码目录名进 zip）。REL-1 已由 CMake 的
   `pecia_copy_crt` 从所用 MSVC 的 Redist 目录复制 x64 release CRT DLL；打包前仍须确认实际 `build/`
   包含 `msvcp140.dll`、`vcruntime140.dll`、`vcruntime140_1.dll` 及当前工具集所需的其他运行库，
   并在干净 Windows VM 验证。若 configure 阶段警告找不到 Redist 目录，则该次构建未完成随包复制，
@@ -56,13 +55,16 @@
   不必放进用户 zip），并保存链接日志；`/FORCE:MULTIPLE` 仅用于两个 Rust staticlib 的重复 std 符号，
   需检查 LNK4006 没有扩大到非预期符号。崩溃 dump 的模块基址必须与该版本匹配后才能可靠反查。
 - **第三方许可（REL-3）**：`assets/licenses/` 收录直接链接的 C/C++ 库文本，并新增
-  `RUST-THIRD-PARTY-NOTICES.txt`（当前锁文件 178 个唯一 crate 的完整版权/许可汇总，源在
-  `main/assets/licenses/`，由 `pecia_copy_licenses` 复制）。发布前确认该文件确实进入 `build/licenses/`
-  和 zip；依赖变化后用 `cargo-about` + `tools/build/cargo-about.toml` 重新生成，不要只更新关键组件表。
+  `RUST-THIRD-PARTY-NOTICES.txt`（源在 `main/assets/licenses/`，由 `pecia_copy_licenses` 复制）。
+  当前生成文件列出 **163** 个唯一 crate、正文摘要为 cargo-about 落盘口径；独立按两个当前
+  `Cargo.lock` 的 `name@version` 并集得到 **166**，其中 `autocfg`、`euclid`、`num-traits` 未出现在
+  当前文本。该差异登记在 `docs/开发候选.md` R11，**发版前必须用 `cargo-about` +
+  `tools/build/cargo-about.toml` 重生成并核实口径，补齐/解释差异后统一本处、`THIRD-PARTY-NOTICES.md`
+  与该文本的数量**；不要手写伪造缺失许可正文。发布前确认汇总确实进入 `build/licenses/` 和 zip。
   同时核对 FLTK 归档数（当前 7）、litehtml（当前 25）与 `THIRD-PARTY-NOTICES.md` 一致。
-- **依赖完整性（REL-8，仍有缺口）**：`deps.txt` 的 marker 只证明目录/探针存在，不证明内容或摘要。
-  本次发布仍需人工确认第三方版本/commit 与锁文件、检查下载来源；在 SHA-256 固定与校验落地前，
-  不要把现有缓存机制描述成供应链完整性验证。
+- **依赖完整性（REL-8）**：`deps.txt` 已固定归档 SHA-256；`2_download.bat` 对新下载和缓存归档在解压前强校验，
+  缺摘要或摘要不符直接失败。缺口是已存在且 marker 完整的 `.thirdparty` 目录会跳过校验（未逐文件复验），
+  且没有发布签名/信任根；仍需人工确认版本/commit、锁文件与下载来源，不要把归档摘要描述成完整供应链验证。
 - **无人值守构建（REL-10）**：CI/自动化调用设置 `PECIA_NO_PAUSE=1`（或让 `full.bat` 设置
   `PECIA_CHAINED=1`），避免失败时停在 `pause`；发布机仍应保留完整退出码与日志。
 - ⚠️ **zip 文件名不可改**：清单里的下载地址由 `gen_update_json.py` 按
@@ -88,7 +90,7 @@
 4. 在 gitee 与 GitHub 两个仓库创建 release，**tag 名 = 版本号**（如 `1.0.1`），
    上传第三节的 `Pecia_x64_<版本>.zip` 作为附件（附件名不可改，下载地址与 §三 同源）；
    两仓内容不需要人工比对——GitHub 是 Gitee 的自动镜像，一致是结构上的保证；
-5. 清单文件**不要进发布包**（包里是 exe + assets/lang/theme/script + 许可，见 §三）：
+5. 清单文件**不要进发布包**（包里是 exe + lang/ + theme/ + script/ + docs/ + licenses/ + 许可，见 §三）：
    程序运行时的缓存放 exe 同级的 `update.cache.json`，名字刻意不同，
    robocopy 覆盖安装目录时不会把出厂清单盖回用户机器上；
 6. **自动更新验证要用旧版本 exe 点"检查更新"**——远端产物会覆盖被测 exe（本机实测教训）。

@@ -5,8 +5,8 @@
 
 ---
 
-**⬇️ Tải 1.3.4: [Gitee](https://gitee.com/qiuzongman/pecia/releases/download/1.3.4/Pecia_x64_1.3.4.zip)**
- ｜ **[GitHub](https://github.com/zongmanqiu/Pecia/releases/download/1.3.4/Pecia_x64_1.3.4.zip)**
+**⬇️ Tải 1.3.5: [Gitee](https://gitee.com/qiuzongman/pecia/releases/download/1.3.5/Pecia_x64_1.3.5.zip)**
+ ｜ **[GitHub](https://github.com/zongmanqiu/Pecia/releases/download/1.3.5/Pecia_x64_1.3.5.zip)**
 
 > Kho: [Gitee](https://gitee.com/qiuzongman/pecia) | [GitHub](https://github.com/zongmanqiu/Pecia)
 
@@ -65,9 +65,9 @@ main/
 ├── .gitignore  Quy tắc bỏ qua của hệ thống quản lý phiên bản
 ├── .gitattributes  Quy tắc ký tự xuống dòng và thuộc tính văn bản
 ├── AGENTS.md  Bảng định tuyến quy tắc cộng tác AI (đường đỏ/định tuyến thay đổi)
-├── src/  Logic thuần lõi (không UI)
-├── assets/  Tài nguyên hình ảnh (pecia.ico / ai_bot.ico / lua.ico …)
-├── tools/  Script build và mã nguồn hỗ trợ build
+├── src/  Mã nguồn của mọi mô-đun: core / editor / ui / mdview / script / AIChat / agent
+├── assets/  Tài nguyên hình ảnh, ví dụ, ngôn ngữ, chủ đề và giấy phép (image / example / lang / theme / licenses)
+├── tools/  Script build, công cụ hỗ trợ và lưu trữ bản vá (tools/patches)
 ├── test/  Mã nguồn unit test
 └── docs/  Các phiên bản README bằng ngôn ngữ khác (README.<lang>.md) + ảnh chụp giao diện
 ```

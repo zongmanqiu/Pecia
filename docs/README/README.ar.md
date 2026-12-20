@@ -5,8 +5,8 @@
 
 ---
 
-**⬇️ تنزيل 1.3.4: [Gitee](https://gitee.com/qiuzongman/pecia/releases/download/1.3.4/Pecia_x64_1.3.4.zip)**
- ｜ **[GitHub](https://github.com/zongmanqiu/Pecia/releases/download/1.3.4/Pecia_x64_1.3.4.zip)**
+**⬇️ تنزيل 1.3.5: [Gitee](https://gitee.com/qiuzongman/pecia/releases/download/1.3.5/Pecia_x64_1.3.5.zip)**
+ ｜ **[GitHub](https://github.com/zongmanqiu/Pecia/releases/download/1.3.5/Pecia_x64_1.3.5.zip)**
 
 > مستودع: [Gitee](https://gitee.com/qiuzongman/pecia) | [GitHub](https://github.com/zongmanqiu/Pecia)
 
@@ -69,9 +69,9 @@ main/
 ├── .gitignore  قواعد تجاهل نظام إدارة الإصدارات
 ├── .gitattributes  قواعد نهايات الأسطر وسمات النص
 ├── AGENTS.md  جدول توجيه قواعد التعاون مع الذكاء الاصطناعي (الخطوط الحمراء/توجيه التغييرات)
-├── src/  المنطق الأساسي النقي (بدون واجهة مستخدم)
-├── assets/  موارد الصور (pecia.ico / ai_bot.ico / lua.ico …)
-├── tools/  سكريبتات البناء وملفات مصدر مساعدة للبناء
+├── src/  جميع الشيفرات المصدرية: core / editor / ui / mdview / script / AIChat / agent
+├── assets/  موارد الصور والأمثلة واللغات والسمات والتراخيص (image / example / lang / theme / licenses)
+├── tools/  سكريبتات البناء والأدوات المساعدة وأرشيف الرقع (tools/patches)
 ├── test/  كود اختبارات الوحدة
 └── docs/  إصدارات README بلغات أخرى (README.<lang>.md) + لقطات شاشة الواجهة
 ```

@@ -3,7 +3,7 @@
 """生成 Pecia 的更新清单 docs/update.json。
 
 用法：
-    python build/gen_update_json.py        # 出清单（不需要 zip，不联网）
+    python tools/build/gen_update_json.py        # 出清单（不需要 zip，不联网）
 
 字段与唯一来源：
     version    <- CMakeLists.txt 的 project(Pecia VERSION ...)（开发指南 §五：权威值）

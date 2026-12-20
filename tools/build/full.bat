@@ -6,7 +6,7 @@ REM Runs the complete build pipeline in order:
 REM
 REM   [1/7] 1_check_env.bat      verify the toolchain is installed
 REM   [2/7] 2_download.bat       download + extract the C/C++ third-party libs
-REM   [3/7] 3_patch.bat          apply main/patches/ into .thirdparty/
+REM   [3/7] 3_patch.bat          apply main/tools/patches/ into .thirdparty/
 REM   [4/7] 4_build_rust.bat     cargo fetch + build the 2 Rust FFI static libs
 REM   [5/7] 5_build_pecia.bat    build FLTK
 REM   [6/7] 5_build_pecia.bat    configure + build Pecia -> build/*.exe
@@ -19,7 +19,7 @@ REM
 REM Each step is also runnable on its own - handy when only one thing changed:
 REM   * new machine / no toolchain      -> 1_check_env.bat
 REM   * added or broken a library       -> 2_download.bat
-REM   * changed main/patches/           -> 3_patch.bat  (+ 4 or 5 to rebuild)
+REM   * changed main/tools/patches/           -> 3_patch.bat  (+ 4 or 5 to rebuild)
 REM   * changed Rust FFI code           -> 4_build_rust.bat (+ 5_build_pecia.bat)
 REM   * changed C++ code only           -> 5_build_pecia.bat
 REM
@@ -27,7 +27,7 @@ REM Flags this script sets for its children:
 REM   PECIA_CHAINED=1      suppress intermediate "press any key" prompts
 REM   PECIA_SKIP_PATCH=1   5_build_pecia.bat must not re-run 3_patch.bat
 REM   PECIA_SKIP_RUST=1    5_build_pecia.bat must not re-run 4_build_rust.bat
-REM   PECIA_GUI_TESTS=1    release pipeline runs the full 40-test gate
+REM   PECIA_GUI_TESTS=1    release pipeline runs the full 44-test gate
 REM   PECIA_MCP_GATE=1     the mcp_stdio gate performs a real Pecia handshake
 REM
 REM The flags are set inside this script's own setlocal scope. Child scripts

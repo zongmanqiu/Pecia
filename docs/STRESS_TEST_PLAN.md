@@ -25,11 +25,11 @@
 
 ```bat
 REM 大 Markdown（ex3）：双击对应 bat 生成，产物不入库
-cd main\example\ex3.LargeMarkdown
+cd main\assets\example\ex3.LargeMarkdown
 100kb.bat      1mb.bat      5mb.bat
 
 REM 大纯文本（ex2）：500MB / 1.5GB，生成较久
-cd main\example\ex2.LargeFile
+cd main\assets\example\ex2.LargeFile
 50mb.bat       500mb.bat      1500mb.bat
 ```
 
@@ -142,7 +142,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\gen_large_md.ps1 `
 
 | # | 步骤 | 判据 |
 |---|---|---|
-| H1 | 按 `docs/RELEASE_CHECKLIST.md` 第三节手动打包 | zip 内**不含** `test_*.exe`；`assets/lang/ assets/theme/ src/script/ docs/ assets/licenses/` 齐全（`docs/` 内含两份使用说明与 `MCP接入.md`，帮助菜单要用） |
+| H1 | 按 `docs/RELEASE_CHECKLIST.md` 第三节手动打包 | zip 内**不含** `test_*.exe`；`lang/ theme/ script/ docs/ licenses/` 等运行时目录齐全（源码侧分别对应 `assets/lang/ assets/theme/ src/script/ docs/ assets/licenses/`）（`docs/` 内含两份使用说明与 `MCP接入.md`，帮助菜单要用） |
 | H2 | zip 名 `Pecia_x64_<版本>.zip` 与 tag 一致 | `docs/update.json` 的 `url_gitee` / `url_github` 指向该 Release 资产；地址由 `tools/build/gen_update_json.py` 按 `releases/download/<tag>/Pecia_x64_<tag>.zip` 生成，`Updater.cpp` 只读取清单，不再自行拼接文件名。同时核对版本、tag 与实际上传资产 |
 | H3 | 用上一个版本 exe 点「检查更新」 | 检测到新版本 → 下载 → 覆盖 → 重启后关于页版本号正确 |
 
@@ -222,7 +222,7 @@ $env:PECIA_PROFILE='1'
 $repo=(Resolve-Path '.').Path
 $exe=Join-Path $repo 'build\Pecia.exe'
 $log=Join-Path $repo 'build\preview_profile.log'
-$dir=Join-Path $repo 'main\example\ex3.LargeMarkdown'
+$dir=Join-Path $repo 'main\assets\example\ex3.LargeMarkdown'
 foreach($n in @('100kb','1mb','5mb')){
   if(Test-Path $log){Remove-Item $log -Force}  # 日志为追加模式；每轮开始前清空
   $p=Start-Process $exe -ArgumentList (Join-Path $dir "$n.md") -PassThru

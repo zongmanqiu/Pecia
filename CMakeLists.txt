@@ -15,7 +15,7 @@ if(CMAKE_GENERATOR MATCHES "Makefiles")
     set(CMAKE_DEPENDS_USE_COMPILER FALSE)
 endif()
 
-project(Pecia VERSION 1.3.4 LANGUAGES C CXX)
+project(Pecia VERSION 1.3.5 LANGUAGES C CXX)
 
 # ── Supported target is strictly Windows x64 (64-bit) only. ────────────────
 # The project is deliberately single-platform / single-arch: it uses Windows
@@ -821,6 +821,49 @@ if(MSVC)
 endif()
 add_test(NAME text_width_cache COMMAND test_text_width_cache)
 set_tests_properties(text_width_cache PROPERTIES TIMEOUT 30)
+
+# --- space-symbol layout (visible display rows only) -------------------------
+# 旧实现每个可见空格调一次 position_to_xy()，未折行的超长物理行上每次都
+# 从行首重测前缀，一行 S 个空格、长度 L 即 O(S*L)。这里用纯标准库假测量
+# 钉住「只测可见字节、右移视口至多对数级测量」并覆盖样式/制表符/UTF-8。
+add_executable(test_space_symbol_layout
+    test/test_space_symbol_layout.cpp
+)
+target_include_directories(test_space_symbol_layout PRIVATE
+    ${CMAKE_SOURCE_DIR}
+    ${CMAKE_SOURCE_DIR}/src
+)
+if(MSVC)
+    target_compile_options(test_space_symbol_layout PRIVATE /utf-8 /permissive- /W4 /WX /MD)
+    target_compile_definitions(test_space_symbol_layout PRIVATE _CRT_SECURE_NO_WARNINGS)
+endif()
+add_test(NAME space_symbol_layout COMMAND test_space_symbol_layout)
+set_tests_properties(space_symbol_layout PROPERTIES TIMEOUT 30)
+
+# --- FLTK scroll hot-path caches (Pecia P0/P1/P3, 2026-12-20) ---------------
+# Headless white-box test against patched FLTK: row-width cache and
+# invalidation, ASCII monospace fast path, wrap line-count caching, and
+# differential checks for the physical/display-row sparse indexes across edits.
+# It is not a GUI smoke test and does not exercise the product window startup.
+add_executable(test_fltk_scroll_cache
+    test/test_fltk_scroll_cache.cpp
+    test/test_stubs.cpp
+)
+target_include_directories(test_fltk_scroll_cache PRIVATE
+    ${CMAKE_SOURCE_DIR}
+    ${CMAKE_SOURCE_DIR}/src
+    ${FLTK_INCLUDE_DIRS}
+)
+if(MSVC)
+    target_compile_options(test_fltk_scroll_cache PRIVATE /utf-8 /permissive- /W4 /WX /MD)
+    target_compile_definitions(test_fltk_scroll_cache PRIVATE _CRT_SECURE_NO_WARNINGS)
+endif()
+target_link_libraries(test_fltk_scroll_cache PRIVATE
+    ${FLTK_LIBRARIES}
+    comctl32 shell32 user32 imm32 gdi32 kernel32 winspool ole32 oleaut32 uuid comdlg32 advapi32 ws2_32 gdiplus
+)
+add_test(NAME fltk_scroll_cache COMMAND test_fltk_scroll_cache)
+set_tests_properties(fltk_scroll_cache PROPERTIES TIMEOUT 30)
 
 # --- preview scrollbar geometry (64-bit, no int32 overflow on huge docs) -----
 # 自绘滚动条 draw()/命中/拖动三处共用 mdview/scroll_geom.h。6.29 MB 文档总高
@@ -1673,12 +1716,12 @@ add_dependencies(test_ui_tool_smoke pecia_copy_theme)
 # ---------------------------------------------------------------------------
 # Main-window assembly smoke test.
 #
-# Links the SAME source set as Pecia.exe (minus main.cpp / the .rc files), so
-# the window it builds IS the product window: custom frame + native subclass
-# chain + shadow + title bar + menu table + tab bar + side panel + preview
-# pane + status bar. Before this target existed, all eleven
-# ui/MainWindow_*.cpp, ui/MenuTable.cpp and ui/SidePanel.cpp were compiled by
-# no test at all (see 开发指南 十节 §7).
+# Links the product UI source set (minus main.cpp / the .rc files and the
+# src/agent/Mcp*.cpp protocol files), so the window it builds is the product
+# window: custom frame + native subclass chain + shadow + title bar + menu
+# table + tab bar + side panel + preview pane + status bar. Before this target
+# existed, all eleven ui/MainWindow_*.cpp, ui/MenuTable.cpp and
+# ui/SidePanel.cpp were compiled by no test at all (see 开发指南 十节 §7).
 #
 # Deliberately NOT an *_stubs.cpp job: needing stubs would mean the layering is
 # wrong. If this fails to link, fix the dependency direction, do not stub.
@@ -1851,15 +1894,15 @@ set_tests_properties(shortcut_core PROPERTIES TIMEOUT 30)
 set(PECIA_ALL_TESTS
     host_ops mcp_selftest mcp_stdio search_core encoding_core
     encoding_core_no_gb18030 document preview_gate preview_mem block_layout
-    preview_selection litehtml_css_pool text_width_cache nest_depth md_export
-    vscroll_geom vscroll_reach export_e2e match_highlight paste_media config
+    preview_selection litehtml_css_pool text_width_cache space_symbol_layout
+    fltk_scroll_cache scroll_geom nest_depth md_export vscroll_geom vscroll_reach export_e2e match_highlight paste_media config
     i18n ai_api_client update_url draft_store param_parser docs lua_engine
     undo_guard script_manager builtin_scripts ui_smoke rounded_corners
     outline_collapse preview_mode ai_chat_log ai_log_concurrency image_attach
     ui_tool_smoke mainwindow_smoke shortcut_core)
 set(PECIA_TESTS_WITH_TIMEOUT
     preview_mem block_layout preview_selection litehtml_css_pool
-    text_width_cache nest_depth md_export export_e2e undo_guard ui_smoke
+    text_width_cache space_symbol_layout fltk_scroll_cache scroll_geom nest_depth md_export export_e2e undo_guard ui_smoke
     rounded_corners outline_collapse preview_mode ai_chat_log ai_log_concurrency
     image_attach ui_tool_smoke mainwindow_smoke shortcut_core)
 foreach(t IN LISTS PECIA_ALL_TESTS)

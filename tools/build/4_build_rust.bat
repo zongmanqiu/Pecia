@@ -91,7 +91,7 @@ if /I "%PECIA_FORCE_REBUILD%"=="1" set "FORCE=1"
 set "BUILT=0"
 set "SKIPPED=0"
 
-call :build_one "%MMDR_FFI_DIR%" "mermaid-rs-renderer-0.3.1" "mermaid_ffi.lib" "mermaid-ffi" 2
+call :build_one "%MMDR_FFI_DIR%" "mermaid-rs-renderer-0.3.1" "mermaid_ffi.lib" "mmdr-ffi" 2
 if !ERRORLEVEL! neq 0 (
     if not "!PECIA_CHAINED!"=="1" if not "!PECIA_NO_PAUSE!"=="1" pause
     exit /b 1
@@ -123,7 +123,7 @@ exit /b 0
 REM ============================================================================
 REM :build_one <ffi-dir> <thirdparty-name> <lib-name> <label> <step-no>
 REM   Rebuilds one FFI crate unless its .lib already beats every source file
-REM   under main/patches/<thirdparty-name>/<label>/. Returns 1 on build failure.
+REM   under main/tools/patches/<thirdparty-name>/<label>/. Returns 1 on build failure.
 REM ============================================================================
 :build_one
 set "B_FFI_DIR=%~1"

@@ -8,6 +8,7 @@
 #include "core/I18n.h"
 #include "core/OpLog.h"
 #include "ImageAttach.h"      // 粘贴图片/文件 → 落盘 + Markdown 链接
+#include "SpaceSymbolLayout.h"
 #include "ui/MainWindow.h"   // 右键菜单回调（Edit 子菜单项）
 
 #include <filesystem>
@@ -1270,24 +1271,7 @@ void Editor::drawSpaceSymbols() {
     fl_font(textfont(), textsize());
     int spaceW = (int)fl_width(' ');
     int lineH  = fl_height();
-
-    // text_area 与 position_to_xy/xy_to_position 使用【父窗口坐标】
-    // （taY = 控件在父窗口的 y() + TOP_MARGIN，含控件偏移）——
-    // 坐标必须加 x()/y()，否则 last 只算到“控件高度”而漏掉
-    // 控件偏移对应的底部几行（实测固定缺底部 4 行）。
-    // 顶部边界：用 FLTK 内部维护的 mFirstChar（可视区首字符）作为 first。
-    // 理由：xy_to_position(x(), y()) 的 X 与 handle_vline 内部 startX
-    // (= text_area.x - mHorizOffset) 坐标系错位时，find_x 会把左边距
-    // 宽度误判为“前 N 个字符”而返回 first≈3，恰好跳过行首空格点。
-    // topfix-20260813: first uses mFirstChar
-    int first = mFirstChar;
-    int last  = xy_to_position(x() + w(), y() + h(), Fl_Text_Display::CURSOR_POS);
-    if (first < 0) first = 0;
-    if (last > len) last = len;
-    if (first >= last) return;
-
-    char *vis = buf->text_range(first, last);
-    if (!vis) return;
+    const double tabWidth = col_to_x(buf->tab_distance());
 
     // 覆盖层绘制：显式重置 clip 到整个控件（窗口坐标），避免
     // 增量重绘的裁剪区域把底部行的点裁掉。
@@ -1301,15 +1285,38 @@ void Editor::drawSpaceSymbols() {
     // 实测在双缓冲（Fl_Image_Surface）下底部行的 fl_rectf 点不显示，
     // 而文本层（同机制 fl_draw）在底部行正常，故改用文本输出。
     static const char kDot[] = "\xC2\xB7";   // '·' UTF-8
-    for (int i = 0; vis[i]; ++i) {
-        if (vis[i] != ' ') continue;
-        int px, py;
-        if (!position_to_xy(first + i, &px, &py)) continue;
-        // 5 参版 fl_draw：文本在空格区域 (px,py,spaceW,lineH) 内
-        // 垂直水平居中，不依赖基线计算（原 3 参版基线位置偏高）。
-        fl_draw(kDot, px, py, spaceW, lineH, FL_ALIGN_CENTER, 0, 0);
+
+    // 逐条可见显示行走一遍并累计 x。旧实现把首个可见字符到右下角之间的
+    // 每个空格都交给 position_to_xy()，未折行时每次调用都从物理行首重测
+    // 前缀——一行上万空格的长行会退化成 O(空格数×行长)，首帧即卡死。
+    // SpaceSymbolLayout 只测视口内字节，超出右界立刻停；FLTK 的光标/选区
+    // 仍走原生路径，这里只负责空格点覆盖层。
+    const double viewLeft  = static_cast<double>(mHorizOffset);
+    const double viewRight = viewLeft + text_area.w;
+    for (int row = 0; row < mNVisibleLines; ++row) {
+        const int lineStart = mLineStarts[row];
+        if (lineStart < 0) continue;
+        const int lineLen = vline_length(row);
+        if (lineLen <= 0) continue;
+        char *lineText = buf->text_range(lineStart, lineStart + lineLen);
+        if (!lineText) continue;
+        const int dotY = text_area.y + row * mMaxsize;
+
+        space_symbol_layout::forEachVisibleSpace(
+            lineText, lineLen, viewLeft, viewRight, tabWidth,
+            [&](int index) { return position_style(lineStart, lineLen, index); },
+            [&](const char *s, int n, int style) { return string_width(s, n, style); },
+            [&](int, double x, double) {
+                // string_width() 会把全局当前字体切到被测样式；点是按
+                // 编辑器当前字体画的中性符号，画前恢复，避免串到上一个样式。
+                fl_font(textfont(), textsize());
+                const int px = text_area.x + static_cast<int>(x) - mHorizOffset;
+                // 5 参版 fl_draw：文本在空格区域 (px,dotY,spaceW,lineH) 内
+                // 垂直水平居中，不依赖基线计算（原 3 参版基线位置偏高）。
+                fl_draw(kDot, px, dotY, spaceW, lineH, FL_ALIGN_CENTER, 0, 0);
+            });
+        free(lineText);
     }
-    free(vis);
     fl_pop_clip();
 }
 

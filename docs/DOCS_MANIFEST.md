@@ -17,12 +17,12 @@
 | `src/script/scripts/lua_api.txt` | Lua 脚本指南（==Meta==/@name 声明规范 + src/editor/win/regex API、params、pecia_lang、folder.ini、--!pui；随 scripts 文件夹复制到 build/script；`doc.api("lua_api.txt")` 也读它；AI 对话窗**不**拼接它，脚本 API 由 agent 通过 MCP 的 `doc.api` 按需读取） | 新增/修改/删除任何 Lua API 或脚本声明语法 |
 | `assets/lang/en.ini` `lang/zh-CN.ini` + 其余 14 份（ar/de/es/fr/hi/id/it/ja/ko/pt-BR/ru/tr/vi/zh-TW） | 官方 UI 文案：en/zh-CN 为母本，其余为翻译 | 新增/修改/删除任何 I18n 键——**16 份全改，键集一致**。`test_docs` 会比对**全部 16 份**的键集（不是只比 en↔zh-CN），漏改任何一份都会让门禁变红；键的**顺序**各文件按自己的分节注释排，不参与比对 |
 | `THIRD-PARTY-NOTICES.md` | 第三方组件许可证清单、修改说明与分发义务（随发布包分发）；完整 Rust 文本在 `assets/licenses/RUST-THIRD-PARTY-NOTICES.txt` | 新增/移除/更换/修改任何第三方依赖（含 Rust crate 版本变化）时；锁文件变化后重新生成 Rust 汇总 |
-| `assets/licenses/RUST-THIRD-PARTY-NOTICES.txt` | 两个 Rust FFI 当前依赖图的完整 crate/版权/许可汇总（由 `pecia_copy_licenses` 随包复制；不要手工删减） | Cargo.lock 或 Rust 依赖变化后，用 `cargo-about` + `build/cargo-about.toml` 重新生成 |
+| `assets/licenses/RUST-THIRD-PARTY-NOTICES.txt` | 两个 Rust FFI 当前依赖图的完整 crate/版权/许可汇总（由 `pecia_copy_licenses` 随包复制；不要手工删减） | Cargo.lock 或 Rust 依赖变化后，用 `cargo-about` + `tools/build/cargo-about.toml` 重新生成 |
 | `tools/build/cargo-about.toml` | cargo-about 生成 Rust 许可汇总时接受的 SPDX 许可证列表 | Rust 依赖引入新许可证或生成策略变化时 |
 | `tools/build/FLTK_PATCHES.md` | FLTK 源码修改记录 | 修改 `.thirdparty/fltk-*` 源码时（升级 FLTK 按此重放） |
 | `tools/build/LITEHTML_PATCHES.md` | litehtml 源码修改记录（超长非 CJK 词拆词断行） | 修改 `.thirdparty/litehtml-*` 源码时（升级 litehtml 按此重放） |
 | `AGENTS.md` | 项目规则 | 本文件自身规则变化 |
-| `tools/build/deps.txt` | 第三方库下载清单(2_download.bat 读取,`name=url\|marker` 格式,marker 为完整性探针) | 新增/移除/更换依赖库或下载地址、调整探针文件时 |
+| `tools/build/deps.txt` | 第三方库下载清单(2_download.bat 读取,`name=url\|marker\|sha256` 格式,marker 为完整性探针,SHA-256 固定归档摘要) | 新增/移除/更换依赖库、下载地址、探针文件或归档摘要时 |
 | `tools/build/full.bat` | 总入口脚本(双击即用,按序调用 1(体检工具链)→2→3→4→5) | 构建总流程/脚本编排变化时 |
 | `tools/build/1_check_env.bat` | 只读工具链体检(cmake/cargo/cl/nmake/rc/tar/curl + Rust host 校验) | 工具链要求/检查项变化时 |
 | `tools/build/2_download.bat` | 下载+解压第三方库到 .thirdparty/(含探针校验与残缺自动修复) | 下载/解压/完整性校验逻辑变化时 |
@@ -35,6 +35,7 @@
 | `tools/build/_common.bat` | 编号脚本共用的路径变量、tar/curl 解析、MSVC 环境装载与 `:fetch_rust_deps` 子例程 | 路径变量定义/tool 解析/环境探测入口变化时 |
 | `tools/build/pecia_ai.rc` · `build/pecia_lua.rc` | 历史残留：旧 `PeciaAIChat.exe` / `PeciaLua.exe` 的资源脚本，CMakeLists 已无引用、**不再使用**；保留仅为历史归档，勿删 | 无（当前构建不引用） |
 | `tools/build/msvc_env.bat` | MSVC/Windows SDK 环境自动探测(vswhere) | 环境探测逻辑变化时 |
+| `tools/build/normalize_eol.py` | 以 `.gitattributes` 为唯一真源检查/归一第一方文本行尾（`--check` / `--fix`） | 行尾规则、参与范围或检测逻辑变化时 |
 | `tools/build/gen_update_json.py` | 生成更新清单 `docs/update.json`(版本取 CMakeLists、中文说明取 HISTORY.md、英文说明取 docs/history/en.md；清单不含哈希，也不比对两仓——GitHub 是 Gitee 的自动镜像) | 更新清单的字段、下载地址形态、或发布资产命名规则变化时 |
 | `.gitattributes` | 行尾与二进制属性(**.bat/.cmd 强制 CRLF**——cmd.exe 需要, LF 会导致解析错乱) | 新增文件类型/调整行尾策略时 |
 | `docs/RELEASE_CHECKLIST.md` | 版本发行流程清单(版本号同步/质量门禁/打包/gitee 发行/自动更新验证) | 发行步骤或自动更新地址规则变化时 |

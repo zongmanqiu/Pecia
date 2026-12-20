@@ -56,7 +56,7 @@ private:
     void setStatus(const char *text);
     void renderManifest(const UpdateManifest &m);   // version fields + changelog
     void showCachedState();                         // the local manifest, no network
-    void applyInstallability(bool newer);           // newer + URL + hash all present
+    void applyInstallability(bool newer);           // newer version + usable download URL
     void setInstallable(bool can);
     std::string downloadUrl() const;
     Fl_Color normalColour() const;

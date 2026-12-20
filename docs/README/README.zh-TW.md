@@ -5,8 +5,8 @@
 
 ---
 
-**⬇️ 下載 1.3.4: [Gitee](https://gitee.com/qiuzongman/pecia/releases/download/1.3.4/Pecia_x64_1.3.4.zip)**
- ｜ **[GitHub](https://github.com/zongmanqiu/Pecia/releases/download/1.3.4/Pecia_x64_1.3.4.zip)**
+**⬇️ 下載 1.3.5: [Gitee](https://gitee.com/qiuzongman/pecia/releases/download/1.3.5/Pecia_x64_1.3.5.zip)**
+ ｜ **[GitHub](https://github.com/zongmanqiu/Pecia/releases/download/1.3.5/Pecia_x64_1.3.5.zip)**
 
 > 主倉: [Gitee](https://gitee.com/qiuzongman/pecia) | [GitHub](https://github.com/zongmanqiu/Pecia)
 
@@ -69,9 +69,9 @@ main/
 ├── .gitignore  版本控制忽略規則
 ├── .gitattributes  換行與文字屬性規則
 ├── AGENTS.md  AI 協作規則路由表(紅線/變更路由/補丁歸檔)
-├── src/  核心純邏輯（無 UI）
-├── assets/  圖片資源（pecia.ico / ai_bot.ico / lua.ico …）
-├── tools/  建構腳本與建構輔助原始碼
+├── src/  全部模組原始碼(core / editor / ui / mdview / script / AIChat / agent)
+├── assets/  圖片、範例、語言、主題與授權等資源(image / example / lang / theme / licenses …)
+├── tools/  建構腳本、輔助工具與補丁歸檔(tools/patches)
 ├── test/  單元測試原始碼
 └── docs/  其他語言的 README(README.<語言>.md) + 介面截圖
 ```

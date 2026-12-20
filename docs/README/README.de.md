@@ -5,8 +5,8 @@
 
 ---
 
-**⬇️ herunterladen 1.3.4: [Gitee](https://gitee.com/qiuzongman/pecia/releases/download/1.3.4/Pecia_x64_1.3.4.zip)**
- ｜ **[GitHub](https://github.com/zongmanqiu/Pecia/releases/download/1.3.4/Pecia_x64_1.3.4.zip)**
+**⬇️ herunterladen 1.3.5: [Gitee](https://gitee.com/qiuzongman/pecia/releases/download/1.3.5/Pecia_x64_1.3.5.zip)**
+ ｜ **[GitHub](https://github.com/zongmanqiu/Pecia/releases/download/1.3.5/Pecia_x64_1.3.5.zip)**
 
 > Repo: [Gitee](https://gitee.com/qiuzongman/pecia) | [GitHub](https://github.com/zongmanqiu/Pecia)
 
@@ -65,9 +65,9 @@ main/
 ├── .gitignore  Ignorierregeln der Versionsverwaltung
 ├── .gitattributes  Regeln für Zeilenenden und Textattribute
 ├── AGENTS.md  Regel-Router für KI-Mitarbeit (rote Linien/Änderungsrouting)
-├── src/  Kernlogik (kein UI)
-├── assets/  Bildressourcen (pecia.ico / ai_bot.ico / lua.ico …)
-├── tools/  Build-Skripte und Build-Hilfsquellcode
+├── src/  Gesamter Quellcode: core / editor / ui / mdview / script / AIChat / agent
+├── assets/  Ressourcen für Bilder, Beispiele, Sprachen, Themes und Lizenzen (image / example / lang / theme / licenses)
+├── tools/  Build-Skripte, Hilfswerkzeuge und Patch-Archiv (tools/patches)
 ├── test/  Unit-Test-Quellcode
 └── docs/  README in anderen Sprachen (README.<lang>.md) + Schnittstellen-Screenshots
 ```

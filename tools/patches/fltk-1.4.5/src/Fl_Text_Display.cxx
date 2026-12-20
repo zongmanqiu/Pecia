@@ -214,6 +214,30 @@ Fl_Text_Display::Fl_Text_Display(int X, int Y, int W, int H, const char* l)
   mColumnScale = 0;
   mCursor_color = FL_FOREGROUND_COLOR;
 
+  // PATCH (Pecia): scroll hot-path caches.
+  mPeciaRowCacheNext = 0;
+  mPeciaWidthGeneration = 1;
+  mPeciaLongestGeneration = 1;
+  mPeciaLongestCachedGeneration = 0;
+  mPeciaLongestWidth = 0;
+  for (int pi = 0; pi < 256; ++pi) mPeciaMonoCellWidth[pi] = 0;
+  mPeciaTabDistance = -1;
+  mPeciaWidthComputeCount = 0;
+  mPeciaWidthCacheHitCount = 0;
+  mPeciaAsciiFastCount = 0;
+  mPeciaRawLineCountRecomputeCount = 0;
+  mPeciaWrapLayoutRecomputeCount = 0;
+  mPeciaRawLineCount = 0;
+  mPeciaRawLineCountValid = false;
+  mPeciaWrappedLayoutWidth = -1;
+  mPeciaLineIndexValid = false;
+  mPeciaLineIndexBuildCount = 0;
+  mPeciaLineIndexUpdateCount = 0;
+  mPeciaLineIndexLookupCount = 0;
+  mPeciaWrapLineIndexValid = false;
+  mPeciaWrapIndexBuildCount = 0;
+  mPeciaWrapIndexLookupCount = 0;
+
   mHScrollBar = new Fl_Scrollbar(0,0,1,1);
   mHScrollBar->callback((Fl_Callback*)h_scrollbar_cb, this);
   mHScrollBar->type(FL_HORIZONTAL);
@@ -299,6 +323,7 @@ Fl_Text_Display::~Fl_Text_Display() {
 void Fl_Text_Display::linenumber_width(int width) {
   if (width < 0) return;
   mLineNumWidth = width;
+  peciaInvalidateLayoutCaches();
   display_needs_recalc(); // recalc line#s        // resize(x(), y(), w(), h());
   if (width > 0) reset_absolute_top_line_number();
 }
@@ -431,6 +456,7 @@ void Fl_Text_Display::buffer( Fl_Text_Buffer *buf ) {
   /* If the text display is already displaying a buffer, clear it off
    of the display and remove our callback from it */
   if ( buf == mBuffer) return;
+  peciaInvalidateLineIndex();
   if ( mBuffer != 0 ) {
     // we must provide a copy of the buffer that we are deleting!
     char *deletedText = mBuffer->text();
@@ -453,6 +479,8 @@ void Fl_Text_Display::buffer( Fl_Text_Buffer *buf ) {
   }
 
   /* Resize the widget to update the screen... */
+  peciaInvalidateTextCaches();
+  peciaInvalidateLayoutCaches();
   display_needs_recalc(); // resize(x(), y(), w(), h());
 }
 
@@ -510,6 +538,8 @@ void Fl_Text_Display::highlight_data(Fl_Text_Buffer *styleBuffer,
   mUnfinishedHighlightCB = unfinishedHighlightCB;
   mHighlightCBArg = cbArg;
   mColumnScale = 0;
+  peciaInvalidateFontCaches();
+  peciaInvalidateLayoutCaches();
 
   if (mStyleBuffer)
     mStyleBuffer->canUndo(0);
@@ -521,11 +551,357 @@ void Fl_Text_Display::highlight_data(Fl_Text_Buffer *styleBuffer,
 
  \return the width of the longest visible line in pixels
  */
+// PATCH (Pecia): scroll hot-path caches (2026-12-20).
+// Vertical scrolling asks for the longest visible line several times per
+// event (recalc_display, scroll_ clamp, update_h_scrollbar). Measure each
+// visible row once per width generation, reuse unchanged rows while scrolling,
+// and bypass GDI for uniform-style monospace ASCII rows.
+void Fl_Text_Display::peciaInvalidateLongestCache() const {
+  ++mPeciaLongestGeneration;
+  if (!mPeciaLongestGeneration) mPeciaLongestGeneration = 1;
+}
+
+void Fl_Text_Display::peciaInvalidateTextCaches() const {
+  ++mPeciaWidthGeneration;
+  if (!mPeciaWidthGeneration) mPeciaWidthGeneration = 1;
+  peciaInvalidateLongestCache();
+  mPeciaRawLineCountValid = false;
+  peciaInvalidateWrapLineIndex();
+}
+
+void Fl_Text_Display::peciaInvalidateFontCaches() const {
+  ++mPeciaWidthGeneration;
+  if (!mPeciaWidthGeneration) mPeciaWidthGeneration = 1;
+  peciaInvalidateLongestCache();
+  for (int pi = 0; pi < 256; ++pi) mPeciaMonoCellWidth[pi] = 0;
+  mPeciaWrappedLayoutWidth = -1;
+  peciaInvalidateWrapLineIndex();
+}
+
+void Fl_Text_Display::peciaInvalidateLayoutCaches() const {
+  ++mPeciaWidthGeneration;
+  if (!mPeciaWidthGeneration) mPeciaWidthGeneration = 1;
+  peciaInvalidateLongestCache();
+  mPeciaWrappedLayoutWidth = -1;
+  peciaInvalidateWrapLineIndex();
+}
+
+void Fl_Text_Display::peciaEnsureRowWidthCache() const {
+  if (mNVisibleLines > 0 &&
+      mPeciaRowWidths.size() < static_cast<size_t>(mNVisibleLines)) {
+    const PeciaRowWidthEntry empty = { 0, 0, 0, 0 };
+    mPeciaRowWidths.resize(static_cast<size_t>(mNVisibleLines), empty);
+  }
+}
+
+bool Fl_Text_Display::peciaMonoCellWidth(int styleByte, int &cellWidth) const {
+  if (styleByte < 0 || styleByte > 255) return false;
+  const int cached = mPeciaMonoCellWidth[styleByte];
+  if (cached < 0) return false;
+  if (cached > 0) { cellWidth = cached; return true; }
+
+  double firstWidth = -1.0;
+  for (int ch = 0x20; ch <= 0x7E; ++ch) {
+    const char one[2] = { static_cast<char>(ch), 0 };
+    const double w = string_width(one, 1, styleByte);
+    if (ch == 0x20) firstWidth = w;
+    else if (w != firstWidth) {
+      mPeciaMonoCellWidth[styleByte] = -1;
+      return false;
+    }
+  }
+  if (firstWidth <= 0.0) {
+    mPeciaMonoCellWidth[styleByte] = -1;
+    return false;
+  }
+  const int whole = static_cast<int>(firstWidth);
+  if (whole <= 0 || static_cast<double>(whole) != firstWidth) {
+    mPeciaMonoCellWidth[styleByte] = -1;
+    return false;
+  }
+  mPeciaMonoCellWidth[styleByte] = whole;
+  cellWidth = whole;
+  return true;
+}
+
+bool Fl_Text_Display::peciaAsciiMonoWidth(const char *lineText, int lineLen,
+                                          int lineStartPos, int &width) const {
+  int styleByte = 0;
+  if (mStyleBuffer) {
+    // Do not bypass the unfinished-style callback: it may lazily restyle.
+    if (mUnfinishedHighlightCB) return false;
+    styleByte = static_cast<unsigned char>(mStyleBuffer->byte_at(lineStartPos));
+    for (int i = 1; i < lineLen; ++i) {
+      if (static_cast<unsigned char>(mStyleBuffer->byte_at(lineStartPos + i)) !=
+          static_cast<unsigned char>(styleByte))
+        return false;
+    }
+  }
+  bool hasTab = false;
+  for (int i = 0; i < lineLen; ++i) {
+    const unsigned char c = static_cast<unsigned char>(lineText[i]);
+    if (c == '\t') { hasTab = true; continue; }
+    if (c == '\r' || c == '\n') continue;
+    if (c < 0x20 || c > 0x7E) return false;   // non-ASCII/control -> native path
+  }
+  int cellWidth = 0;
+  if (!peciaMonoCellWidth(styleByte, cellWidth)) return false;
+  const double tabW = col_to_x(mBuffer ? mBuffer->tab_distance() : 8);
+  if (hasTab && tabW <= 0.0) return false;
+
+  double x = 0.0;
+  for (int i = 0; i < lineLen; ++i) {
+    const unsigned char c = static_cast<unsigned char>(lineText[i]);
+    if (c == '\r' || c == '\n') continue;
+    if (c == '\t')
+      x = (static_cast<int>(x / tabW) + 1) * tabW;
+    else
+      x += cellWidth;
+  }
+  width = static_cast<int>(x);
+  return true;
+}
+
+int Fl_Text_Display::peciaMeasureVLineCached(int visLineNum, int lineStartPos,
+                                             int lineLen) const {
+  const int tabDist = mBuffer ? mBuffer->tab_distance() : 0;
+  if (tabDist != mPeciaTabDistance) {
+    mPeciaTabDistance = tabDist;
+    ++mPeciaWidthGeneration;
+    if (!mPeciaWidthGeneration) mPeciaWidthGeneration = 1;
+    peciaInvalidateLongestCache();
+    mPeciaWrappedLayoutWidth = -1;
+  }
+  peciaEnsureRowWidthCache();
+  (void)visLineNum;   // cache identity is the row's byte range, not its screen slot
+  if (mPeciaRowWidths.empty())
+    return handle_vline(GET_WIDTH, lineStartPos, lineLen, 0, 0, 0, 0, 0, 0);
+
+  // Rows shift screen slots when scrolling. Look up by byte range so rows
+  // that stay visible reuse their width; stale slots are recycled round-robin.
+  PeciaRowWidthEntry *slot = NULL;
+  for (size_t ri = 0; ri < mPeciaRowWidths.size(); ++ri) {
+    PeciaRowWidthEntry &e = mPeciaRowWidths[ri];
+    if (e.generation == mPeciaWidthGeneration &&
+        e.start == lineStartPos && e.length == lineLen) {
+      ++mPeciaWidthCacheHitCount;
+      return e.width;
+    }
+    if (!slot && e.generation != mPeciaWidthGeneration) slot = &e;
+  }
+  if (!slot) {
+    slot = &mPeciaRowWidths[mPeciaRowCacheNext % mPeciaRowWidths.size()];
+    mPeciaRowCacheNext = (mPeciaRowCacheNext + 1) % mPeciaRowWidths.size();
+  }
+
+  ++mPeciaWidthComputeCount;
+  int width = 0;
+  char *lineText = mBuffer ? mBuffer->text_range(lineStartPos, lineStartPos + lineLen) : NULL;
+  if (lineText && peciaAsciiMonoWidth(lineText, lineLen, lineStartPos, width)) {
+    ++mPeciaAsciiFastCount;
+  } else {
+    width = handle_vline(GET_WIDTH, lineStartPos, lineLen, 0, 0, 0, 0, 0, 0);
+  }
+  if (lineText) free(lineText);
+
+  slot->generation = mPeciaWidthGeneration;
+  slot->start = lineStartPos;
+  slot->length = lineLen;
+  slot->width = width;
+  return width;
+}
+
 int Fl_Text_Display::longest_vline() const {
+  if (mPeciaLongestCachedGeneration == mPeciaLongestGeneration)
+    return mPeciaLongestWidth;
   int longest = 0;
   for (int i = 0; i < mNVisibleLines; i++)
     longest = max(longest, measure_vline(i));
+  mPeciaLongestWidth = longest;
+  mPeciaLongestCachedGeneration = mPeciaLongestGeneration;
   return longest;
+}
+
+// PATCH (Pecia): sparse physical-line checkpoints for unwrapped documents
+// (2026-12-20, P1). Scroll jumps previously called skip_lines/rewind_lines
+// from the previous viewport or EOF, scanning every byte between. Checkpoints
+// keep the scan bounded to a few blocks; edits update them in place.
+static const int PECIA_LINE_CHECKPOINT_STEP = 256;
+
+void Fl_Text_Display::peciaInvalidateLineIndex() const {
+  mPeciaLineIndexValid = false;
+  mPeciaLineIndex.clear();
+  peciaInvalidateWrapLineIndex();
+}
+
+void Fl_Text_Display::peciaInvalidateWrapLineIndex() const {
+  mPeciaWrapLineIndexValid = false;
+  mPeciaWrapLineIndex.clear();
+}
+
+void Fl_Text_Display::peciaBuildWrapLineIndex() const {
+  mPeciaWrapLineIndex.clear();
+  mPeciaWrapLineIndexValid = false;
+  if (!mContinuousWrap || !mBuffer) return;
+  const int wrapStep = 64;
+  mPeciaWrapLineIndex.push_back({ 1, 0 });
+  const int totalRows = mNBufferLines + 1;
+  const int bufLen = mBuffer->length();
+  Fl_Text_Display *self = const_cast<Fl_Text_Display*>(this);
+  int row = 1;
+  int offset = 0;
+  while (row + wrapStep <= totalRows) {
+    const int next = self->skip_lines(offset, wrapStep, true);
+    if (next <= offset || next > bufLen) break;
+    row += wrapStep;
+    offset = next;
+    mPeciaWrapLineIndex.push_back({ row, offset });
+  }
+  mPeciaWrapLineIndexValid = true;
+  ++mPeciaWrapIndexBuildCount;
+}
+
+bool Fl_Text_Display::peciaWrapLineStartFromIndex(int line, int &offset) const {
+  if (!mBuffer || !mContinuousWrap || line < 1) return false;
+  if (!mPeciaWrapLineIndexValid) peciaBuildWrapLineIndex();
+  if (!mPeciaWrapLineIndexValid || mPeciaWrapLineIndex.empty()) return false;
+  size_t lo = 0, hi = mPeciaWrapLineIndex.size();
+  while (lo + 1 < hi) {
+    const size_t mid = lo + (hi - lo) / 2;
+    if (mPeciaWrapLineIndex[mid].line <= line) lo = mid;
+    else hi = mid;
+  }
+  const PeciaLineCheckpoint &cp = mPeciaWrapLineIndex[lo];
+  if (cp.line > line) return false;
+  const int steps = line - cp.line;
+  int result = cp.offset;
+  if (steps > 0)
+    result = const_cast<Fl_Text_Display*>(this)->skip_lines(cp.offset, steps, true);
+  if (result < cp.offset || result > mBuffer->length()) return false;
+  offset = result;
+  ++mPeciaWrapIndexLookupCount;
+  return true;
+}
+
+void Fl_Text_Display::peciaBuildLineIndex() const {
+  mPeciaLineIndex.clear();
+  mPeciaLineIndexValid = false;
+  if (!mContinuousWrap) {
+    mPeciaLineIndex.push_back({ 1, 0 });
+    if (mBuffer) {
+      const int totalLines = mNBufferLines + 1;
+      const int bufLen = mBuffer->length();
+      int line = 1;
+      int offset = 0;
+      while (line + PECIA_LINE_CHECKPOINT_STEP <= totalLines) {
+        const int next = mBuffer->skip_lines(offset, PECIA_LINE_CHECKPOINT_STEP);
+        if (next <= offset || next > bufLen) break;
+        line += PECIA_LINE_CHECKPOINT_STEP;
+        offset = next;
+        mPeciaLineIndex.push_back({ line, offset });
+      }
+    }
+    mPeciaLineIndexValid = true;
+    ++mPeciaLineIndexBuildCount;
+  }
+}
+
+bool Fl_Text_Display::peciaLineStartFromIndex(int line, int &offset) const {
+  if (!mBuffer || line < 1) return false;
+  if (mContinuousWrap) return peciaWrapLineStartFromIndex(line, offset);
+  if (!mPeciaLineIndexValid) peciaBuildLineIndex();
+  if (!mPeciaLineIndexValid || mPeciaLineIndex.empty()) return false;
+
+  // Largest checkpoint with checkpoint.line <= line.
+  size_t lo = 0, hi = mPeciaLineIndex.size();
+  while (lo + 1 < hi) {
+    const size_t mid = lo + (hi - lo) / 2;
+    if (mPeciaLineIndex[mid].line <= line) lo = mid;
+    else hi = mid;
+  }
+  const PeciaLineCheckpoint &cp = mPeciaLineIndex[lo];
+  if (cp.line > line) return false;
+  const int steps = line - cp.line;
+  int result = cp.offset;
+  if (steps > 0) result = mBuffer->skip_lines(cp.offset, steps);
+  if (result < cp.offset || result > mBuffer->length()) return false;
+  offset = result;
+  ++mPeciaLineIndexLookupCount;
+  return true;
+}
+
+void Fl_Text_Display::peciaUpdateLineIndex(int pos, int nInserted, int nDeleted,
+                                          int linesInserted, int linesDeleted,
+                                          int totalLines) const {
+  if (!mPeciaLineIndexValid) return;
+  if (mContinuousWrap || !mBuffer) {
+    mPeciaLineIndexValid = false;
+    return;
+  }
+  const int charDelta = nInserted - nDeleted;
+  const int lineDelta = linesInserted - linesDeleted;
+  const int deleteEnd = pos + nDeleted;
+  const int bufLen = mBuffer->length();
+  if (totalLines < 1) totalLines = 1;
+
+  std::vector<PeciaLineCheckpoint> next;
+  next.reserve(mPeciaLineIndex.size() + 4);
+  for (size_t i = 0; i < mPeciaLineIndex.size(); ++i) {
+    const PeciaLineCheckpoint &cp = mPeciaLineIndex[i];
+    int newLine;
+    int newOffset;
+    if (cp.offset <= pos) {
+      // Starts before the edit (or is the start of the line containing it):
+      // the line keeps its number and start. At offset == pos an insertion
+      // extends this line; a deletion there makes the next byte its start.
+      newLine = cp.line;
+      newOffset = cp.offset;
+    } else if (cp.offset < deleteEnd) {
+      continue;   // checkpoint start was deleted
+    } else {
+      newLine = cp.line + lineDelta;
+      newOffset = cp.offset + charDelta;
+    }
+    if (newLine < 1 || newOffset < 0 || newOffset > bufLen) continue;
+    if (!next.empty() &&
+        (newLine <= next.back().line || newOffset < next.back().offset))
+      continue;
+    next.push_back({ newLine, newOffset });
+  }
+  if (next.empty() || next[0].line != 1 || next[0].offset != 0) {
+    next.clear();
+    next.push_back({ 1, 0 });
+  }
+
+  // Keep every gap at most 2*K lines. Normal single-line insertions merely
+  // widen one gap by one; only a large shift materialises new checkpoints.
+  for (size_t i = 0; i + 1 < next.size(); ) {
+    if (next[i + 1].line - next[i].line > 2 * PECIA_LINE_CHECKPOINT_STEP) {
+      const int targetLine = next[i].line + PECIA_LINE_CHECKPOINT_STEP;
+      const int targetOffset =
+          mBuffer->skip_lines(next[i].offset, PECIA_LINE_CHECKPOINT_STEP);
+      if (targetOffset <= next[i].offset || targetOffset > bufLen) {
+        mPeciaLineIndexValid = false;
+        return;
+      }
+      next.insert(next.begin() + static_cast<std::ptrdiff_t>(i + 1),
+                  { targetLine, targetOffset });
+      continue;
+    }
+    ++i;
+  }
+  // Extend coverage toward EOF when the document grew (append/paste at end).
+  while (totalLines - next.back().line > 2 * PECIA_LINE_CHECKPOINT_STEP) {
+    const int targetLine = next.back().line + PECIA_LINE_CHECKPOINT_STEP;
+    const int targetOffset =
+        mBuffer->skip_lines(next.back().offset, PECIA_LINE_CHECKPOINT_STEP);
+    if (targetOffset <= next.back().offset || targetOffset > bufLen) break;
+    next.push_back({ targetLine, targetOffset });
+  }
+
+  mPeciaLineIndex.swap(next);
+  mPeciaLineIndexValid = true;
+  ++mPeciaLineIndexUpdateCount;
 }
 
 /**
@@ -552,6 +928,7 @@ void Fl_Text_Display::resize(int X, int Y, int W, int H) {
 
   Fl_Widget::resize(X,Y,W,H);
   mColumnScale = 0; // force recomputation of the width of a column when display is rescaled
+  peciaInvalidateLayoutCaches();
   display_needs_recalc();
 }
 
@@ -572,6 +949,18 @@ void Fl_Text_Display::display_needs_recalc() {
  */
 void Fl_Text_Display::recalc_display() {
   if (!buffer()) return;
+  // PATCH (Pecia): synchronize tab width before the wrap pass may populate
+  // mPeciaWrappedLayoutWidth; measuring it later must not invalidate that pass.
+  {
+    const int tabDist = buffer()->tab_distance();
+    if (tabDist != mPeciaTabDistance) {
+      mPeciaTabDistance = tabDist;
+      ++mPeciaWidthGeneration;
+      if (!mPeciaWidthGeneration) mPeciaWidthGeneration = 1;
+      peciaInvalidateLongestCache();
+      mPeciaWrappedLayoutWidth = -1;
+    }
+  }
   // Make sure the display is opened.
   Fl_Display_Device::display_device();
   // did we have scrollbars initially?
@@ -606,15 +995,22 @@ void Fl_Text_Display::recalc_display() {
   // to determine line wrapping.
   // Note: active since Oct 25, 2017: commit eb772d027d (svn r12526)
 
-  // force _first_ calculation in loop (STR #3412)
-  int oldTAWidth = -1; // was: text_area.w (before STR #3412)
-
   if (mContinuousWrap && !mWrapMarginPix) {
 
     /* PATCH (Pecia): floor, not ceil -- see the long note at the second
      occurrence below (:591). Both places MUST agree. */
     int nvlines = text_area.h / mMaxsize;
-    int nlines = buffer()->count_lines(0,buffer()->length());
+    /* PATCH (Pecia): physical newline count only depends on buffer text.
+       Vertical scrolling used to rescan the whole buffer here on every event. */
+    int nlines;
+    if (mPeciaRawLineCountValid) {
+      nlines = mPeciaRawLineCount;
+    } else {
+      ++mPeciaRawLineCountRecomputeCount;
+      nlines = buffer()->count_lines(0,buffer()->length());
+      mPeciaRawLineCount = nlines;
+      mPeciaRawLineCountValid = true;
+    }
     if (nvlines < 1) nvlines = 1;
     if (nlines >= nvlines-1) {
       mVScrollBar->set_visible(); // we need a vertical scrollbar
@@ -629,25 +1025,23 @@ void Fl_Text_Display::recalc_display() {
      lines in the buffer, and can leave the top line number incorrect, and
      the top character no longer pointing at a valid line start */
 
-#ifdef DEBUG2
-     printf("*** again ... text_area.w = %d, oldTAWidth = %d, diff = %d\n",
-              text_area.w, oldTAWidth, text_area.w - oldTAWidth);
-#endif // DEBUG2
-
-    if (mContinuousWrap && !mWrapMarginPix && text_area.w != oldTAWidth) {
-
+    /* PATCH (Pecia): only recount wrapped display lines when the effective
+       text width actually changed since the last successful layout. The old
+       local oldTAWidth started at -1 on every recalc, so vertical scrolling
+       rescanned from mFirstChar to EOF on every drag event. */
+    if (mContinuousWrap && !mWrapMarginPix && text_area.w != mPeciaWrappedLayoutWidth) {
+      ++mPeciaWrapLayoutRecomputeCount;
       int oldFirstChar = mFirstChar;
       mFirstChar = line_start(mFirstChar);
       mTopLineNum = count_lines(0, mFirstChar, true)+1;
       mNBufferLines = mTopLineNum-1 + count_lines(mFirstChar, buffer()->length(), true);
       absolute_top_line_number(oldFirstChar);
+      mPeciaWrappedLayoutWidth = text_area.w;
 #ifdef DEBUG2
       printf("    mNBufferLines=%d\n", mNBufferLines);
 #endif // DEBUG2
 
     }
-
-    oldTAWidth = text_area.w;
 
     /* reallocate and update the line starts array, which may have changed
      size and / or contents.  */
@@ -1107,6 +1501,9 @@ void Fl_Text_Display::wrap_mode(int wrap, int wrapMargin) {
     mTopLineNum    = 1;
     mAbsTopLineNum = 1;         // changed from 0 to 1 -- LZA / STR#2621
   }
+  peciaInvalidateLayoutCaches();
+  peciaInvalidateTextCaches();
+  peciaInvalidateLineIndex();
 
   display_needs_recalc();             // resize(x(), y(), w(), h());
 }
@@ -1883,6 +2280,8 @@ void Fl_Text_Display::buffer_modified_cb( int pos, int nInserted, int nDeleted,
   /* buffer modification cancels vertical cursor motion column */
   if ( nInserted != 0 || nDeleted != 0 )
     textD->mCursorPreferredXPos = -1;
+  if (nInserted != 0 || nDeleted != 0)
+    textD->peciaInvalidateTextCaches();
 
   /* Count the number of lines inserted and deleted, and in the case
    of continuous wrap mode, how much has changed */
@@ -1920,6 +2319,9 @@ void Fl_Text_Display::buffer_modified_cb( int pos, int nInserted, int nDeleted,
 
   /* Update the line count for the whole buffer */
   textD->mNBufferLines += linesInserted - linesDeleted;
+  textD->peciaUpdateLineIndex(pos, nInserted, nDeleted,
+                              linesInserted, linesDeleted,
+                              textD->mNBufferLines + 1);
 
   /* Update the cursor position */
   if ( textD->mCursorToHint != NO_HINT ) {
@@ -2431,8 +2833,39 @@ void Fl_Text_Display::draw_vline(int visLineNum, int leftClip, int rightClip,
   leftClip = max( text_area.x, leftClip );
   rightClip = min( rightClip, text_area.x + text_area.w );
 
+  /* PATCH (Pecia): a long unwrapped row used to send every byte to GDI's
+     draw path even when the horizontal viewport only showed its first
+     screenful. Shape/draw only a prefix whose advance reaches rightClip; the
+     untrimmed suffix cannot contribute a visible pixel. Wrapped rows already
+     have viewport-sized lineLen and are left untouched. */
+  int drawLen = lineLen;
+  if (!mContinuousWrap && lineStartPos >= 0 && lineLen > 0) {
+    const int needed = rightClip - (text_area.x - mHorizOffset);
+    if (needed > 0) {
+      const int fullWidth = peciaMeasureVLineCached(visLineNum, lineStartPos, lineLen);
+      if (fullWidth > needed) {
+        int n = min(lineLen, max(1, needed));
+        for (;;) {
+          if (n < lineLen) {
+            while (n < lineLen &&
+                   (static_cast<unsigned char>(mBuffer->byte_at(lineStartPos + n)) & 0xC0) == 0x80)
+              ++n;
+          }
+          const int prefixWidth =
+              handle_vline(GET_WIDTH, lineStartPos, n, 0, 0, 0, 0, 0, 0);
+          if (prefixWidth >= needed || n >= lineLen) {
+            drawLen = n;
+            break;
+          }
+          if (n > lineLen / 2) n = lineLen;
+          else n *= 2;
+        }
+      }
+    }
+  }
+
   handle_vline(DRAW_LINE,
-               lineStartPos, lineLen, leftCharIndex, rightCharIndex,
+               lineStartPos, drawLen, leftCharIndex, rightCharIndex,
                Y, Y+fontHeight, leftClip, rightClip);
   return;
 }
@@ -2954,7 +3387,12 @@ void Fl_Text_Display::offset_line_starts( int newTopLineNum ) {
    known line start (start or end of buffer, or the closest value in the
    lineStarts array) */
   lastLineNum = oldTopLineNum + nVisLines - 1;
-  if ( newTopLineNum < oldTopLineNum && newTopLineNum < -lineDelta ) {
+  int peciaIndexedOffset = 0;
+  if (peciaLineStartFromIndex(newTopLineNum, peciaIndexedOffset)) {
+    // PATCH (Pecia): checkpoint lookup + bounded scan (P1). Avoids the
+    // byte-proportional skip_lines/rewind_lines chain below on large jumps.
+    mFirstChar = peciaIndexedOffset;
+  } else if ( newTopLineNum < oldTopLineNum && newTopLineNum < -lineDelta ) {
     mFirstChar = skip_lines( 0, newTopLineNum - 1, true );
   } else if ( newTopLineNum < oldTopLineNum ) {
     mFirstChar = rewind_lines( mFirstChar, -lineDelta );
@@ -2982,6 +3420,7 @@ void Fl_Text_Display::offset_line_starts( int newTopLineNum ) {
   /* Set lastChar and mTopLineNum */
   calc_last_char();
   mTopLineNum = newTopLineNum;
+  peciaInvalidateLongestCache();
 
   /* If we're numbering lines or being asked to maintain an absolute line
    number, re-calculate the absolute line number */
@@ -3122,6 +3561,7 @@ void Fl_Text_Display::calc_line_starts( int startLine, int endLine ) {
   if ( startLine >= nVis ) startLine = nVis - 1;
   if ( startLine > endLine )
     return;
+  peciaInvalidateLongestCache();
 
   /* Find the last known good line number -> position mapping */
   if ( startLine == 0 ) {
@@ -3442,7 +3882,7 @@ int Fl_Text_Display::measure_vline( int visLineNum ) const {
   int lineLen = vline_length( visLineNum );
   int lineStartPos = mLineStarts[ visLineNum ];
   if (lineStartPos < 0 || lineLen == 0) return 0;
-  return handle_vline(GET_WIDTH, lineStartPos, lineLen, 0, 0, 0, 0, 0, 0);
+  return peciaMeasureVLineCached(visLineNum, lineStartPos, lineLen);
 }
 
 

@@ -20,8 +20,8 @@
 
 ---
 
-**⬇️ 下载 1.3.4: [Gitee](https://gitee.com/qiuzongman/pecia/releases/download/1.3.4/Pecia_x64_1.3.4.zip)**
- ｜ **[GitHub](https://github.com/zongmanqiu/Pecia/releases/download/1.3.4/Pecia_x64_1.3.4.zip)**
+**⬇️ 下载 1.3.5: [Gitee](https://gitee.com/qiuzongman/pecia/releases/download/1.3.5/Pecia_x64_1.3.5.zip)**
+ ｜ **[GitHub](https://github.com/zongmanqiu/Pecia/releases/download/1.3.5/Pecia_x64_1.3.5.zip)**
 
 > 仓库: [Gitee](https://gitee.com/qiuzongman/pecia) | [GitHub](https://github.com/zongmanqiu/Pecia)
 
@@ -89,9 +89,9 @@ main/
 ├── .gitignore  版本控制忽略规则
 ├── .gitattributes  行尾符与文本属性规则
 ├── AGENTS.md  AI 协作规则路由表(红线/改动路由/补丁归档)
-├── src/  核心纯逻辑(无 UI)
-├── assets/  图片资源(pecia.ico / ai_bot.ico / lua.ico …)
-├── tools/  构建脚本与构建辅助源码
+├── src/  全部模块源码(core / editor / ui / mdview / script / AIChat / agent)
+├── assets/  图片、示例、语言、主题与许可等资源(image / example / lang / theme / licenses …)
+├── tools/  构建脚本、辅助工具与补丁归档(tools/patches)
 ├── test/  单元测试源码
 └── docs/  文档目录(docs/README/ 下其他语言 README + 界面截图;帮助/MCP/发行与压力测试文档;旧 intro.pptx 已删除)
 ```

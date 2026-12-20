@@ -1,6 +1,6 @@
 @echo off
 REM ============================================================================
-REM 3_patch.bat - apply our patches from main/patches/ into .thirdparty/
+REM 3_patch.bat - apply our patches from main/tools/patches/ into .thirdparty/
 REM ----------------------------------------------------------------------------
 REM Copies (ONE WAY: patches -> .thirdparty only):
 REM   * FLTK      : FL/*  and src/*        -> .thirdparty/fltk-1.4.5/

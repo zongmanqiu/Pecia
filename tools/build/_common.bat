@@ -33,7 +33,7 @@ set "BUILD_DIR=%PROJECT_ROOT%\temp\cmake_build"
 set "OUTPUT_DIR=%PROJECT_ROOT%\build"
 
 REM The two Rust FFI shells live under .thirdparty/ (placed there by 3_patch.bat
-REM from main/patches/). Their cargo dependencies come from crates.io, so they
+REM from main/tools/patches/). Their cargo dependencies come from crates.io, so they
 REM need an explicit "cargo fetch" step (see 4_build_rust.bat).
 set "MMDR_FFI_DIR=%THIRDPARTY%\mermaid-rs-renderer-0.3.1\mmdr-ffi"
 set "RATEX_FFI_DIR=%THIRDPARTY%\RaTeX-0.1.16\ratex-ffi"

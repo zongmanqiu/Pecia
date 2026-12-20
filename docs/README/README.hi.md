@@ -5,8 +5,8 @@
 
 ---
 
-**⬇️ डाउनलोड करें 1.3.4: [Gitee](https://gitee.com/qiuzongman/pecia/releases/download/1.3.4/Pecia_x64_1.3.4.zip)**
- ｜ **[GitHub](https://github.com/zongmanqiu/Pecia/releases/download/1.3.4/Pecia_x64_1.3.4.zip)**
+**⬇️ डाउनलोड करें 1.3.5: [Gitee](https://gitee.com/qiuzongman/pecia/releases/download/1.3.5/Pecia_x64_1.3.5.zip)**
+ ｜ **[GitHub](https://github.com/zongmanqiu/Pecia/releases/download/1.3.5/Pecia_x64_1.3.5.zip)**
 
 > रिपॉज़िटरी: [Gitee](https://gitee.com/qiuzongman/pecia) | [GitHub](https://github.com/zongmanqiu/Pecia)
 
@@ -66,9 +66,9 @@ main/
 ├── .gitignore  संस्करण-नियंत्रण अनदेखा नियम
 ├── .gitattributes  पंक्ति-अंत और पाठ विशेषता नियम
 ├── AGENTS.md  AI सहयोगी नियम राउटर (रेड लाइनें/परिवर्तन रूटिंग)
-├── src/  शुद्ध मूल तर्क (UI रहित)
-├── assets/  छवि संसाधन (pecia.ico / ai_bot.ico / lua.ico …)
-├── tools/  बिल्ड स्क्रिप्ट और बिल्ड सहायक स्रोत कोड
+├── src/  सभी मॉड्यूल का स्रोत कोड: core / editor / ui / mdview / script / AIChat / agent
+├── assets/  छवि, उदाहरण, भाषा, थीम और लाइसेंस संसाधन (image / example / lang / theme / licenses)
+├── tools/  बिल्ड स्क्रिप्ट, सहायक टूल और पैच संग्रह (tools/patches)
 ├── test/  यूनिट टेस्ट स्रोत कोड
 └── docs/  अन्य भाषाओं में README संस्करण (README.<lang>.md) + इंटरफ़ेस स्क्रीनशॉट
 ```

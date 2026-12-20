@@ -107,9 +107,9 @@ def fib(n):
 
 | 名称   | 版本  | 许可         |
 |--------|-------|--------------|
-| Pecia  | 1.3.4 | AGPL-3.0     |
+| Pecia  | 1.3.5 | AGPL-3.0     |
 | FLTK   | 1.4.5 | FLTK License |
-| md4c   | 2026-09-11 (10fa4f44) | MIT    |
+| md4c   | 2026-10-19 (f9e5eb23) | MIT    |
 
 列对齐（左 / 中 / 右）：
 
@@ -197,11 +197,11 @@ SVG（矢量）：
 
 本项目 Gitee 仓库的原始文件（raw 直链，PNG）：
 
-![Pecia 图标 PNG](https://gitee.com/qiuzongman/pecia/raw/main/image/pecia.png)
+![Pecia 图标 PNG](https://gitee.com/qiuzongman/pecia/raw/main/assets/image/pecia.png)
 
 本项目 Gitee 仓库的矢量图（raw 直链，SVG，由 resvg 渲染）：
 
-![Pecia 矢量图标](https://gitee.com/qiuzongman/pecia/raw/main/image/pecia.svg)
+![Pecia 矢量图标](https://gitee.com/qiuzongman/pecia/raw/main/assets/image/pecia.svg)
 
 百度站内图片（PNG）：
 

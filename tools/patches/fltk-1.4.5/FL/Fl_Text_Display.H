@@ -28,6 +28,7 @@
 #include "Fl_Widget.H"
 #include "Fl_Scrollbar.H"
 #include "Fl_Text_Buffer.H"
+#include <vector>               // PATCH (Pecia): scroll hot-path width caches
 
 /**
  \brief Rich text display widget.
@@ -366,7 +367,7 @@ public:
    Sets the default font used when drawing text in the widget.
    \param s default text font face
    */
-  void textfont(Fl_Font s) {textfont_ = s; mColumnScale = 0; }
+  void textfont(Fl_Font s) {textfont_ = s; mColumnScale = 0; peciaInvalidateFontCaches(); }
 
   /**
    Gets the default size of text in the widget.
@@ -378,7 +379,7 @@ public:
    Sets the default size of text in the widget.
    \param s new text size
    */
-  void textsize(Fl_Fontsize s) {textsize_ = s; mColumnScale = 0; }
+  void textsize(Fl_Fontsize s) {textsize_ = s; mColumnScale = 0; peciaInvalidateFontCaches(); }
 
   /**
    Gets the default color of text in the widget.
@@ -645,6 +646,78 @@ protected:
 
   bool display_needs_recalc_;  /* Set to true when the display needs
                                  to be recalculated. */
+
+  /* PATCH (Pecia): scroll hot-path caches (2026-12-20).
+     Vertical scrolling used to remeasure every visible row several times per
+     event (longest_vline() -> measure_vline() -> GDI) and, in continuous wrap
+     mode, recount the whole buffer during every recalc_display(). These caches
+     are scoped to this display instance; text edits, font/style changes, tab
+     distance, wrap mode and size changes invalidate the relevant generations. */
+  struct PeciaRowWidthEntry {
+    unsigned long long generation;
+    int start;
+    int length;
+    int width;
+  };
+  void peciaInvalidateTextCaches() const;
+  void peciaInvalidateFontCaches() const;
+  void peciaInvalidateLayoutCaches() const;
+  void peciaInvalidateLongestCache() const;
+  void peciaEnsureRowWidthCache() const;
+  int  peciaMeasureVLineCached(int visLineNum, int lineStartPos, int lineLen) const;
+  bool peciaAsciiMonoWidth(const char *lineText, int lineLen, int lineStartPos, int &width) const;
+  bool peciaMonoCellWidth(int styleByte, int &cellWidth) const;
+
+  mutable std::vector<PeciaRowWidthEntry> mPeciaRowWidths;
+  mutable size_t mPeciaRowCacheNext;
+  mutable unsigned long long mPeciaWidthGeneration;
+  mutable unsigned long long mPeciaLongestGeneration;
+  mutable unsigned long long mPeciaLongestCachedGeneration;
+  mutable int mPeciaLongestWidth;
+  mutable int mPeciaMonoCellWidth[256];   // 0 unknown, -1 not mono, >0 cell px
+  mutable int mPeciaTabDistance;
+  mutable unsigned long long mPeciaWidthComputeCount;
+  mutable unsigned long long mPeciaWidthCacheHitCount;
+  mutable unsigned long long mPeciaAsciiFastCount;
+  mutable unsigned long long mPeciaRawLineCountRecomputeCount;
+  mutable unsigned long long mPeciaWrapLayoutRecomputeCount;
+  mutable int mPeciaRawLineCount;
+  mutable bool mPeciaRawLineCountValid;
+  mutable int mPeciaWrappedLayoutWidth;
+
+  /* PATCH (Pecia): sparse physical-line checkpoints for unwrapped documents
+     (2026-12-20, P1). One entry every K lines; lookups binary-search the nearest
+     checkpoint then scan at most a small block instead of scanning from the
+     previous viewport/EOF across the whole jump. Updated incrementally by the
+     buffer modify callback; rebuilt lazily after buffer/wrap-mode reset. */
+  struct PeciaLineCheckpoint {
+    int line;       // 1-based physical line number
+    int offset;     // byte offset of its start
+  };
+  void peciaInvalidateLineIndex() const;
+  void peciaBuildLineIndex() const;
+  bool peciaLineStartFromIndex(int line, int &offset) const;
+  void peciaUpdateLineIndex(int pos, int nInserted, int nDeleted,
+                            int linesInserted, int linesDeleted,
+                            int totalLines) const;
+  mutable std::vector<PeciaLineCheckpoint> mPeciaLineIndex;
+  mutable bool mPeciaLineIndexValid;
+  mutable unsigned long long mPeciaLineIndexBuildCount;
+  mutable unsigned long long mPeciaLineIndexUpdateCount;
+  mutable unsigned long long mPeciaLineIndexLookupCount;
+
+  /* PATCH (Pecia): sparse display-row checkpoints for continuous-wrap
+     documents (2026-12-20, P3). Same bounded-lookup idea as the physical
+     index above, but rows are wrapped display rows at the current
+     text/style/font/tab/width generation. Any such change invalidates it and
+     it is rebuilt lazily; pure vertical scrolling reuses it. */
+  void peciaInvalidateWrapLineIndex() const;
+  void peciaBuildWrapLineIndex() const;
+  bool peciaWrapLineStartFromIndex(int line, int &offset) const;
+  mutable std::vector<PeciaLineCheckpoint> mPeciaWrapLineIndex;
+  mutable bool mPeciaWrapLineIndexValid;
+  mutable unsigned long long mPeciaWrapIndexBuildCount;
+  mutable unsigned long long mPeciaWrapIndexLookupCount;
 
   Fl_Color mCursor_color;
 

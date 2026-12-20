@@ -111,7 +111,7 @@ build/         最终分发目录（项目根：Pecia.exe / lang/ / theme/ / scr
 |---|---|---|---|
 | ① | **`1_check_env.bat`** | **只读**检查工具链：cmake / cargo / cl / nmake / rc / tar / curl，并校验 Rust host 是 `pc-windows-msvc` | 换机器、首次搭建、构建莫名失败时先跑它 |
 | ② | **`2_download.bat`** | 下载 + 解压 6 个 C/C++ 第三方库到 `.thirdparty/` | 首次搭建、或新增依赖库后 |
-| ③ | **`3_patch.bat`** | 把 `main/patches/` 应用到 `.thirdparty/`（单向） | 改了补丁、想单独同步 |
+| ③ | **`3_patch.bat`** | 把 `main/tools/patches/` 应用到 `.thirdparty/`（单向） | 改了补丁、想单独同步 |
 | ④ | **`4_build_rust.bat`** | `cargo fetch` 拉取 Rust 依赖 → `cargo build --release` 编出 `mermaid_ffi.lib` / `ratex_ffi.lib` | 改了 FFI 壳、或 Rust 依赖有变动时 |
 | ⑤ | **`5_build_pecia.bat`** | 编 FLTK → CMake 配置 + 编译 Pecia → `ctest` 跑全部测试（**测试不过 = 构建失败**） | 日常改代码后重编 |
 | ★ | **`full.bat`** | **总入口**：①→②→③→④→⑤ 全自动（① 为只读工具链体检，不下载不编译） | 只想双击一次完成全部工作 |
@@ -162,13 +162,14 @@ full.bat
 运行位置：`main\tools\build\`（**普通 cmd 即可**，无需开发者命令提示符）。
 1. 检查工具（curl / tar）+ 调用 `msvc_env.bat` 配置 MSVC 环境
 2. 创建 `.thirdparty/` 与 `temp/download_cache/`
-3. 按 `deps.txt` 逐条下载（已存在且**探针文件完整**则跳过）；下载包缓存在 `temp/download_cache/`
+3. 按 `deps.txt` 逐条取得归档并核对 **SHA-256**（已存在且**探针文件完整**则跳过；缓存归档仍须通过摘要校验）；下载包缓存在 `temp/download_cache/`
 4. `tar` 解压到 `.thirdparty/<name>/`（先解到 `<name>.extracting` 暂存目录，
    标记校验通过后才提升为正式目录，失败可诊断且不留残骸）
 
-> **完整性探针**：`deps.txt` 的每一行为 `name=url` 或 `name=url|marker`。
-> `marker` 是相对 `.thirdparty/<name>/` 的探针文件，只有它存在才算"依赖就绪"——
-> 用来识别上次解压中断留下的半截目录。
+> **完整性探针与摘要**：`deps.txt` 的每一行为 `name=url|marker|sha256`（历史两段写法仅兼容解析；当前活动项缺摘要会直接失败）。
+> `marker` 是相对 `.thirdparty/<name>/` 的探针文件，只有它存在才算"依赖就绪"；
+> 新下载与缓存归档在解压前都必须通过固定 SHA-256 校验，缺摘要或摘要不符即报错、不解压。
+> 已存在且探针完整的目录不会逐文件重新计算摘要（设 `PECIA_FORCE_DOWNLOAD=1` 可强制重下重验）。
 
 | 依赖 | 探针文件 |
 |---|---|
@@ -183,7 +184,7 @@ full.bat
 > 怀疑 `.thirdparty/` 整体损坏时，设 `PECIA_FORCE_DOWNLOAD=1` 强制全部重下重解。
 
 ### 步骤 ③：应用补丁（`3_patch.bat`，幂等）
-把 `main/patches/` 下的修改同步到 `.thirdparty/`，**只有 `patches → .thirdparty` 单向**：
+把 `main/tools/patches/` 下的修改同步到 `.thirdparty/`，**只有 `patches → .thirdparty` 单向**：
 - FLTK：`FL/*`、`src/*`
 - litehtml：`src/*`、`include/litehtml/*`、`src/gumbo/*`
 - Rust FFI 壳：`mmdr-ffi/`、`ratex-ffi/` 的 `Cargo.toml` / `Cargo.lock` / `src/*`
@@ -328,9 +329,9 @@ build/
    - 不能用 `%ProgramFiles(x86)%`：cmd 在 `)` 处截断变量名。
    - **不要在 `for` 体内再开 `for /f` 并依赖内层 `set` 的变量**——内层会重载环境，
      父作用域变量对外层不可见，表现为**静默跳过**。把逻辑抽成 `call :label` 子例程。
-6. **`.thirdparty` 可能被污染/重新解压**：构建每次都从 `main/patches/` 同步（内容不同才复制），
-   因此**只改 `.thirdparty` 而不归档到 `main/patches/` 会丢失修改**——
-   任何对第三方库的改动都要先写进 `main/patches/`（`main/patches/` 只增不减）。
+6. **`.thirdparty` 可能被污染/重新解压**：构建每次都从 `main/tools/patches/` 同步（内容不同才复制），
+   因此**只改 `.thirdparty` 而不归档到 `main/tools/patches/` 会丢失修改**——
+   任何对第三方库的改动都要先写进 `main/tools/patches/`（`main/tools/patches/` 只增不减）。
 7. **依赖目录残缺会被自动修复**：`.thirdparty/<name>` 存在但缺探针文件时，
    `2_download.bat` 会重新解压；若怀疑整体损坏，设 `PECIA_FORCE_DOWNLOAD=1` 强制重下。
    解压先落到 `<name>.extracting` 暂存目录，成功后才提升为正式目录，
@@ -352,8 +353,8 @@ build/
 
 ## 八、与补丁/源码归属相关的硬规则（摘自 AGENTS.md）
 
-- `main/patches/` 是全部库修改与 FFI 壳的**唯一权威归档**，只增不减。
-- 禁止把 `.thirdparty/` 的文件反向复制回 `main/patches/`（可能把完整归档覆盖成残缺版）。
+- `main/tools/patches/` 是全部库修改与 FFI 壳的**唯一权威归档**，只增不减。
+- 禁止把 `.thirdparty/` 的文件反向复制回 `main/tools/patches/`（可能把完整归档覆盖成残缺版）。
 - 构建**强制** `patches → .thirdparty` 同步；改了 `tools/patches/` 后必须重编对应库再编主程序。
 - 仓库只存“我们改的 / 我们写的”；上游库（C/C++ 与 Rust crate 本体）靠构建脚本拉取，
   不手动下载、不进仓库。
