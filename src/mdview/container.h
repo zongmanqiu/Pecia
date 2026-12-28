@@ -10,6 +10,7 @@
 #include <FL/fl_draw.H>
 #include <memory>
 #include <map>
+#include <set>
 #include <list>
 #include <unordered_map>
 #include <string>
@@ -90,14 +91,39 @@ public:
     size_t scaled_cache_bytes() const { return m_scaledBytes; }
     size_t scaled_cache_count() const { return m_scaledImages.size(); }
     size_t image_cache_count() const { return m_images.size(); }
+    bool has_image_in_cache(const std::string& key) const { return m_images.count(key) != 0; }
+    size_t image_cache_bytes() const { return m_imageBytes; }
+    uint64_t image_cache_pixels() const { return m_imagePixels; }
+    size_t logged_image_denials() const { return m_loggedImageDenials.size(); }
+    size_t logged_image_denial_bytes() const { return m_loggedImageDenialBytes; }
     size_t text_width_cache_size() const { return m_textWidthCache.size(); }
     size_t draw_image_calls() const { return m_draw_image_calls; }
     size_t draw_image_skipped() const { return m_draw_image_skipped; }
     void reset_draw_counters() { m_draw_image_calls = m_draw_image_skipped = 0; }
 
+    // 图片解码预算：单图上限保留，聚合预算覆盖所有已解码的位图/GIF 帧。
+    // 聚合预算高于单图上限，保证一张合规大 GIF 仍能显示；超出时按 LRU
+    // 淘汰最久未访问的图（含动画），而不是无限累积。
+    static constexpr uint64_t kMaxImagePixels = 64ull * 1024ull * 1024ull;
+    static constexpr uint64_t kMaxBitmapDecodePixels = 32ull * 1024ull * 1024ull;
+    static constexpr size_t kMaxImageFileBytes = 32u * 1024u * 1024u;
+    static constexpr uint64_t kMaxAggregateImagePixels = 96ull * 1024ull * 1024ull;
+    static constexpr size_t kMaxAggregateImageBytes = 384u * 1024u * 1024u;
+    static constexpr int kMinGifDelayMs = 100;
+    static constexpr size_t kMaxLoggedImageDenials = 64;
+    static constexpr size_t kMaxLoggedImageDenialBytes = 8u * 1024u;
+
     // 换文档时清空文本测量缓存。生命周期跟文档走：同一份 HTML 反复重排
     // （拖分隔条 / 缩放）时测量结果依然有效，换文件则整批作废。
     void clear_text_width_cache() { m_textWidthCache.clear(); }
+
+    // V-44: 绘制帧可见图追踪。begin_draw_frame 清空上一帧集合，draw_image
+    // 把真正落在视口内的图片 key 记入；分块模式在帧尾调用
+    // prune_images_to_visible 释放不可见图片/GIF 的像素缓冲并停掉其定时器。
+    void begin_draw_frame();
+    void prune_images_to_visible();
+    // GIF 帧变化后只重绘所属预览视图（不再 Fl::first_window()->redraw()）。
+    void set_repaint_callback(std::function<void()> cb) { m_repaint_cb = std::move(cb); }
 
     std::shared_ptr<litehtml::document> document() const { return m_doc; }
     void set_viewport_size(int w, int h);
@@ -217,6 +243,14 @@ private:
         std::make_shared<RemoteImageNameAllocator>();
     bool m_remoteDirReserved = false;
     std::map<std::string, Fl_Image*> m_images;
+    // 全容器解码图片聚合预算与 LRU（头部 = LRU，尾部 = MRU）。每个 key 的
+    // 像素/字节记账与 m_images / m_gifs / m_owned_pixels 同步维护。
+    struct ImageMem { size_t bytes; uint64_t pixels; };
+    std::unordered_map<std::string, ImageMem> m_imageMem;
+    std::list<std::string> m_imageLru;
+    std::unordered_map<std::string, std::list<std::string>::iterator> m_imageLruIndex;
+    size_t m_imageBytes = 0;
+    uint64_t m_imagePixels = 0;
     // 按 路径@WxH 键的缩放缓存。存的是「按布局框尺寸」的副本（1.65 MB/张量级），
     // 是图片内存的大头，所以用真 LRU（按字节淘汰单条）而不是「满 N 条全清」——
     // 后者在图片数超过上限的文档里会退化成每帧重建全部（见方案 6.2.2）。
@@ -231,9 +265,9 @@ private:
     litehtml::position m_view_clip;
     bool m_has_view_clip = false;
     int m_clip_depth = 0;               // litehtml set_clip/del_clip 的配对数
-    // 文本测量缓存。**不设容量上限**：它是文档级缓存，随换文档清空，
-    // 单文档的 unique 片段数由文档本身决定（实测 166 KB 的 md 只有 4,478 个）。
-    // 给它加上限只会让「文本种类多于上限」的文档反复重测，收益为负。
+    // 文本测量缓存。文档级缓存，但有容量上限（V-44：分块大文档跨块累积
+    // 几百万唯一词会吃掉几百 MB；TextWidthCache 内部按条目数/估算字节超限
+    // 清空重建 —— 宽度重测只影响速度，不影响正确性）。
     pecia::TextWidthCache m_textWidthCache;
     // 绘制计数（只读诊断用，零成本：两个自增）
     size_t m_draw_image_calls = 0;
@@ -244,7 +278,14 @@ private:
     // delete[]. stbi_load/stbi_load_gif return stbi_malloc'd memory while the
     // scaled copies are new unsigned char[] - the two MUST NOT be freed the
     // same way (delete[] on a malloc'd block is undefined behavior).
-    std::vector<std::pair<unsigned char*, bool>> m_owned_pixels;
+    struct OwnedPixels {
+        unsigned char* ptr = nullptr;
+        bool fromStbi = false;
+        std::string key;          // 归属的图片缓存 key（分块回收按 key 释放）
+    };
+    std::vector<OwnedPixels> m_owned_pixels;
+    std::set<std::string> m_visibleImageKeys;   // 最近一帧实际绘制到的图片 key
+    std::function<void()> m_repaint_cb;         // GIF 帧更新 → 重绘预览视图
     scroll_to_cb_t m_scroll_cb;
     anchor_cb_t m_anchor_cb;             // 分块模式的锚点跳转（见 set_anchor_callback）
     link_cb_t m_link_cb;                 // 非锚点链接（http(s)/本地相对路径）
@@ -256,15 +297,22 @@ private:
     // from erasing a newer generation's entry after clear_images().
     std::map<std::string, std::shared_ptr<RemoteGenerationState>> m_remoteInFlight;
     mutable std::map<std::string, bool> m_loggedImageDenials;
+    mutable size_t m_loggedImageDenialBytes = 0;
     std::map<std::string, ResolvedFont> m_font_map;   // CSS font-family 值 → 解析结果
     std::string m_base_font_name;                     // 预览基准字体名（编辑器字体）
     Fl_Font     m_base_face = -1;                     // 基准字体解析结果（-1=未安装）
     ResolvedFont resolve_family(const std::string&);
     Fl_Image* load_image_file(const std::string&);
-    Fl_Image* load_bitmap_file(const std::string&);   // stb_image 加载位图（本地/缓存）
+    Fl_Image* load_bitmap_file(const std::string&, const std::string& key);   // stb_image 加载位图（本地/缓存）
     Fl_Image* load_gif_file(const std::string& file, const std::string& key);  // GIF 多帧加载（本地/远程缓存），注册动画，返回首帧
     void dispose_gif(const std::map<std::string, GifAnim*>::iterator& it); // cancel timer + free one registered instance
-    Fl_Image* load_svg_text(const std::string&);      // mmdr FFI 渲染 SVG 文本为位图
+    Fl_Image* load_svg_text(const std::string&, const std::string& key);      // mmdr FFI 渲染 SVG 文本为位图
+    void remember_owned_pixels(const std::string& key, unsigned char* ptr, bool fromStbi);
+    void touch_image_key(const std::string& key);     // 提到图片 LRU 的 MRU 端
+    void forget_image_key(const std::string& key);    // 从聚合预算与 LRU 中摘除
+    bool reserve_image_budget(uint64_t pixels, size_t bytes); // 按 LRU 淘汰至预算内
+    void register_image_mem(const std::string& key, uint64_t pixels, size_t bytes);
+    void release_image_key(std::string key);   // 释放单张图（按值：调用方可能传入 m_imageLru 中的引用）
     // 按 URL 类型分派加载缓存文件（SVG/GIF/位图）。远程"下载完成"与
     // "缓存已存在"两条路径必须共用它，否则会首次显示、之后变占位。
     Fl_Image* load_cached_image(const std::string& cache_file, const std::string& url);
@@ -272,7 +320,7 @@ private:
 
     // 缩放缓存：真 LRU（命中提到 MRU；插入前按字节/条目淘汰最久未用的单条）
     Fl_Image* find_scaled(const std::string& key);
-    void insert_scaled(const std::string& key, Fl_Image* img);
+    bool insert_scaled(const std::string& key, Fl_Image* img);  // false = 由调用方显示并释放，不入缓存
     void drop_scaled(const std::string& key);
     void clear_scaled();
 };
@@ -347,6 +395,9 @@ public:
     ViewWidget(int x, int y, int w, int h, MyContainer*);
     ~ViewWidget() override;
     void load_and_render(const std::string& html);
+    // V-07: 远程图加载完成后的重排：保留滚动位置与选区（不像 load_and_render
+    // 那样把滚动清零、清空选区）。
+    void reload_preserving_view();
     void clear();
     bool has_content() const;
     // 是否处于分块模式（大文档）。诊断与测试用。

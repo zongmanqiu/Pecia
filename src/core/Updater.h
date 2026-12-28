@@ -106,6 +106,10 @@ bool writeUpdateBat(const std::string &exeDirUtf8,
 // immediately afterwards (e.g. Fl::exit(0)) so the bat can replace the exe.
 void launchUpdater(const std::string &batPathUtf8);
 
+// Same launch path, reporting whether cmd.exe was actually started. Used by
+// UpdateDialog so a failed launch keeps Pecia alive instead of exiting.
+bool launchUpdaterProcess(const std::string &batPathUtf8);
+
 // Directory of the running executable (UTF-8, with trailing backslash).
 // Wide-char safe for Chinese paths.
 std::string getExeDirUtf8();

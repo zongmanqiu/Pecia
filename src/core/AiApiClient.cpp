@@ -403,6 +403,12 @@ AiChatResult aiChatCompletion(const std::string &apiKey,
         return res;
     }
 
+    // Never let WinHTTP follow redirects automatically. WinHTTP replays
+    // custom headers and the POST body across hosts on 302/307, which would
+    // leak "Authorization: Bearer <API key>" and the request body to the
+    // redirect target. WinHTTP has no redirect flag on OpenRequest: the
+    // redirect feature must be disabled via WINHTTP_OPTION_DISABLE_FEATURE.
+    // BYOK endpoints should use the final URL; 3xx is reported as an error.
     HINTERNET hRequest = WinHttpOpenRequest(hConnect, L"POST", wpath.c_str(), nullptr,
                                              WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
                                              useTls ? WINHTTP_FLAG_SECURE : 0);
@@ -411,6 +417,11 @@ AiChatResult aiChatCompletion(const std::string &apiKey,
         WinHttpCloseHandle(hConnect);
         WinHttpCloseHandle(hSession);
         return res;
+    }
+    {
+        DWORD disabledFeatures = WINHTTP_DISABLE_REDIRECTS;
+        WinHttpSetOption(hRequest, WINHTTP_OPTION_DISABLE_FEATURE, &disabledFeatures,
+                         sizeof(disabledFeatures));
     }
 
     // Check cancellation before setting timeouts.
@@ -426,6 +437,10 @@ AiChatResult aiChatCompletion(const std::string &apiKey,
     // to a poll interval rejects legitimate slow model responses. The cancel
     // flag is checked between stages and reads; handles are only closed by
     // the worker that owns them, avoiding cross-thread close/UAF races.
+    // Cancellation is cooperative: the blocking WinHTTP calls below cannot be
+    // aborted mid-call, so a cancel that arrives after the request was sent
+    // is observed when the current send/receive stage returns (bounded by
+    // the remaining timeoutMs of that stage), never "immediately".
     WinHttpSetTimeouts(hRequest, timeoutMs, timeoutMs, timeoutMs, timeoutMs);
 
     std::wstring headers = L"Content-Type: application/json\r\n";
@@ -469,6 +484,16 @@ AiChatResult aiChatCompletion(const std::string &apiKey,
                             WINHTTP_HEADER_NAME_BY_INDEX, &status, &statusLen,
                             WINHTTP_NO_HEADER_INDEX);
         res.httpStatus = (int)status;
+    }
+
+    // Redirects are not followed (WINHTTP_DISABLE_REDIRECTS is set above), so
+    // neither the API key nor the request body can leave the configured host.
+    // Report an actionable error instead of parsing a 3xx body as an answer.
+    if (res.httpStatus >= 300 && res.httpStatus < 400) {
+        res.error = "HTTP " + std::to_string(res.httpStatus) +
+                    ": endpoint returned a redirect; check the base URL " +
+                    "(automatic redirects are disabled to protect the API key)";
+        goto done;
     }
 
     {

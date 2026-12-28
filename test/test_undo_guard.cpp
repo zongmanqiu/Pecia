@@ -239,6 +239,80 @@ static void test_grouped_transaction_redo_is_atomic() {
     free(text);
 }
 
+// V-56/V-57: adjacent transactions, redo boundaries and yankcut must be
+// separated by transaction id, not by a boolean group flag.
+static bool bufEquals(Fl_Text_Buffer &b, const char *s) {
+    char *t = b.text();
+    bool same = t && std::strcmp(t, s) == 0;
+    free(t);
+    return same;
+}
+
+static void test_cross_transaction_undo_boundaries() {
+    // 1. Two adjacent transactions: one undo() reverts only the second.
+    {
+        Fl_Text_Buffer b;
+        b.text("cat dog cat");
+        b.undo_begin(); b.replace(0, 3, "pig"); b.undo_end();   // "pig dog cat"
+        b.undo_begin(); b.replace(8, 11, "dog"); b.undo_end();  // "pig dog dog"
+        CHECK(bufEquals(b, "pig dog dog"));
+        CHECK(b.undo());
+        CHECK(bufEquals(b, "pig dog cat"));
+        CHECK(b.undo());
+        CHECK(bufEquals(b, "cat dog cat"));
+    }
+    // 2. Group G + plain P: first redo() must not eat P.
+    {
+        Fl_Text_Buffer b;
+        b.text("0123456789");
+        b.undo_begin(); b.replace(2, 3, "A"); b.replace(6, 7, "B"); b.undo_end();
+        b.insert(0, "P");
+        CHECK(bufEquals(b, "P01A345B789"));
+        CHECK(b.undo());
+        CHECK(bufEquals(b, "01A345B789"));
+        CHECK(b.undo());
+        CHECK(bufEquals(b, "0123456789"));
+        CHECK(b.redo());
+        CHECK(bufEquals(b, "01A345B789"));
+        CHECK(b.redo());
+        CHECK(bufEquals(b, "P01A345B789"));
+    }
+    // 3. V-57 direction A: pre-transaction remove + in-transaction insert.
+    {
+        Fl_Text_Buffer b;
+        b.text("0123456789");
+        b.remove(5, 8);                       // "0123489"
+        b.undo_begin();
+        b.insert(5, "ABC");
+        b.insert(0, "Z");
+        b.undo_end();
+        CHECK(b.undo());
+        CHECK(bufEquals(b, "0123489"));
+    }
+    // 4. V-57 direction B: in-transaction remove + post-transaction typing.
+    {
+        Fl_Text_Buffer b;
+        b.text("0123456789");
+        b.undo_begin(); b.remove(5, 8); b.undo_end();  // "0123489"
+        b.insert(5, "x");                              // "01234x89"
+        CHECK(b.undo());
+        CHECK(bufEquals(b, "0123489"));
+    }
+    // 5. Nested undo_begin/undo_end stays one transaction.
+    {
+        Fl_Text_Buffer b;
+        b.text("ab");
+        b.undo_begin(); b.insert(2, "c");
+        b.undo_begin(); b.insert(3, "d"); b.undo_end();
+        b.undo_end();
+        CHECK(bufEquals(b, "abcd"));
+        CHECK(b.undo());
+        CHECK(bufEquals(b, "ab"));
+        CHECK(b.redo());
+        CHECK(bufEquals(b, "abcd"));
+    }
+}
+
 int main() {
     test_fltk_hang_exists();
     test_clamped_calls_safe_on_empty();
@@ -246,6 +320,7 @@ int main() {
     test_clamp_does_not_affect_normal_buffer();
     test_production_keeps_the_clamp();
     test_grouped_transaction_redo_is_atomic();
+    test_cross_transaction_undo_boundaries();
     fprintf(stderr, "%s\n", g_failures == 0 ? "ALL PASS" : "FAILURES");
     return g_failures == 0 ? 0 : 1;
 }

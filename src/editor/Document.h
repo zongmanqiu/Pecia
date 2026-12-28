@@ -34,6 +34,11 @@ public:
     // (settable via setEncoding()).
     bool loadFile(const char *path);
     bool saveFile(const char *path);
+    // Save to `path` using `enc`; m_encoding is updated to `enc` only when the
+    // write succeeds, so a failed Save As never leaves the in-memory document
+    // claiming the new encoding while the old file on disk is still intact
+    // (V-29).
+    bool saveFile(const char *path, Encoding enc);
     bool saveFile();                 // save to current path (Save As if none)
 
     // State

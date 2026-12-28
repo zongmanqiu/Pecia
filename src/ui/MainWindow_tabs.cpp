@@ -193,10 +193,21 @@ void MainWindow::closeOtherTabs(int keepIndex) {
     if (keepIndex < 0 || keepIndex >= (int)m_tabsList.size()) return;
     if ((int)m_tabsList.size() <= 1) return;
 
-    // Close high indices first so the earlier indices (and keepIndex)
-    // stay valid while erasing.
+    // Remember the tab to keep by identity, not by index: erasing any tab
+    // before it shifts its index left, so keepIndex itself is stale as soon
+    // as a lower index is erased (old #8: the loop used to erase down to 0
+    // and then switchToTab(keepIndex) with the original index, which could
+    // point past the end of the shrunken list).
+    Fl_Group *keepPage = m_tabsList[keepIndex].page;
+    Document *keepDoc = m_tabsList[keepIndex].doc;
+
+    // Close high indices first, then walk down to 0. Each erase only
+    // invalidates indices greater than the erased one, so deleting from
+    // the end keeps the still-to-visit lower indices valid; the kept tab
+    // is matched by page pointer so it is skipped wherever it has shifted
+    // to. A cancelled save prompt breaks out with the remaining tabs intact.
     for (int i = (int)m_tabsList.size() - 1; i >= 0; --i) {
-        if (i == keepIndex) continue;
+        if (m_tabsList[i].page == keepPage) continue;
         switchToTab(i);
         if (!checkSaveBeforeClose(i)) break;   // user cancelled
         Tab t = m_tabsList[i];
@@ -212,7 +223,20 @@ void MainWindow::closeOtherTabs(int keepIndex) {
         retireDraft(t);
     }
 
-    switchToTab(keepIndex);
+    // Find the kept tab's new index in the surviving list (it is never
+    // deleted, so this always succeeds; the clamp is defensive only).
+    int keepNew = -1;
+    for (int i = 0; i < (int)m_tabsList.size(); ++i) {
+        if (m_tabsList[i].page == keepPage && m_tabsList[i].doc == keepDoc) {
+            keepNew = i;
+            break;
+        }
+    }
+    if (keepNew < 0) {
+        keepNew = (int)m_tabsList.size() - 1;
+        if (keepNew < 0) keepNew = 0;
+    }
+    switchToTab(keepNew);
     layoutTabs();
     syncTitleBar();
     redraw();

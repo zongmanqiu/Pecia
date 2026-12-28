@@ -118,6 +118,10 @@ public:
     // swapping style buffers and losing one of them.
     void setMatchRanges(const std::vector<std::pair<int,int>> &ranges);
     void clearMatchRanges();
+    // True while Find All ranges are installed. Any content edit drops them
+    // (stale byte offsets would paint unrelated words), so a Find All click
+    // can tell "still highlighted" from "invalidated by an edit".
+    bool hasMatchRanges() const { return !m_matchRanges.empty(); }
 
     // Style-buffer snapshot for tests (e.g. 'A'/'B'/'C'/'D'/'E'/'F',
     // plus the hover variants 'G'/'H'/'I').
@@ -284,6 +288,8 @@ private:
     int  mCursorAbsLineLineH = -1;
     int  mCursorAbsLineWrap  = -1;  // 折行开关（mContinuousWrap）
     int  mCursorAbsLineWrapPix = -1; // 折行边距（mWrapMarginPix）
+    unsigned long long mCursorAbsLineWidthGen = 0; // mPeciaWidthGeneration 快照
+                                                   // (文本编辑/字体变化都会递增)
 
     bool            m_compActive = false;       // IME composition in progress
     int             m_compStart = -1;           // buffer position where the composition lands

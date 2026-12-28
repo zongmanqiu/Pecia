@@ -212,6 +212,64 @@ size_t count_occurrences(const std::string& hay, const std::string& needle)
 // Build a document that is definitely large enough to split, with content that
 // exercises the traps: void elements, nested lists, a <pre> block (must never be
 // cut through) and enough bytes to fill many 12 KB blocks.
+std::string make_code(int lines)
+{
+    std::string code;
+    for (int i = 0; i < lines; ++i)
+        code += "int func_" + std::to_string(i) + "(int a, int b) { return a * " +
+                std::to_string(i) + " + b; }  // line " + std::to_string(i) + "\n";
+    return code;
+}
+
+// Common <pre> shapes: tutorial with trailing paragraphs, one huge <pre> alone,
+// and a huge <pre> at the very start of <body>. The code bytes must be restored
+// verbatim by concatenating the pieces, and every ordered visible marker must
+// appear exactly once in the same order as the source.
+void check_pre_shape(const char* name, const std::string& body,
+                     const std::string& code,
+                     const std::vector<std::string>& ordered)
+{
+    const std::string html =
+        "<!DOCTYPE html><html><head><meta charset=\"utf-8\">"
+        "<style>pre{background:#eee;padding:16px}</style></head><body>" +
+        body + "</body></html>";
+
+    pecia::BlockLayout bl;
+    CHECK(bl.split(html));
+    CHECK(bl.active());
+    CHECK(bl.count() > 1);
+    std::fprintf(stderr, "%s: %zu blocks from %zu bytes\n", name, bl.count(), html.size());
+    if (!bl.active()) return;
+
+    std::string all, joinedCode;
+    size_t pieces = 0;
+    for (size_t i = 0; i < bl.count(); ++i)
+    {
+        const std::string& h = bl.block(i).html;
+        all += h;
+        const size_t codeAt = h.find("<code");
+        const size_t bodyAt = codeAt == std::string::npos ? std::string::npos : h.find('>', codeAt);
+        const size_t endAt = h.rfind("</code>");
+        if (bodyAt != std::string::npos && endAt != std::string::npos && endAt > bodyAt)
+        {
+            ++pieces;
+            joinedCode.append(h, bodyAt + 1, endAt - bodyAt - 1);
+        }
+    }
+    CHECK(pieces >= 2);
+    CHECK(joinedCode == code);
+    size_t prevPos = 0;
+    for (const std::string& m : ordered)
+    {
+        CHECK_EQ(count_occurrences(html, m), (size_t)1);
+        CHECK_EQ(count_occurrences(all, m), (size_t)1);
+        const size_t pos = all.find(m);
+        CHECK(pos != std::string::npos && pos > prevPos);
+        if (pos == std::string::npos || pos <= prevPos) break;
+        prevPos = pos;
+    }
+}
+
 std::string make_doc(int sections)
 {
     std::string h =
@@ -455,6 +513,116 @@ int main()
             CHECK(joined == code);                    // lossless, ordered, no dupes
             CHECK(maxPiece > 0);
             CHECK(maxPiece * 3 <= code.size());        // really cut, not one giant piece
+        }
+    }
+
+    // --- 8. V-10: <code> 属性内的 '>' 不截断；with_style 不误配 data-style ---
+    {
+        std::string code;
+        for (int i = 0; i < 3000; ++i)
+            code += "int v_" + std::to_string(i) + " = " + std::to_string(i) + ";\n";
+        const std::string pre_html =
+            "<!DOCTYPE html><html><head><meta charset=\"utf-8\">"
+            "<style>pre{background:#eee;padding:16px}</style></head>"
+            "<body><h1>Attr code</h1>"
+            "<pre data-style=\"color:red\"><code class=\"src\" title=\"a -> b\">" +
+            code + "</code></pre></body></html>";
+
+        pecia::BlockLayout pb;
+        CHECK(pb.split(pre_html));
+        CHECK(pb.active());
+        if (pb.active())
+        {
+            const std::string codeOpen = "<code class=\"src\" title=\"a -> b\">";
+            std::string joined;
+            size_t pieces = 0;
+            for (size_t i = 0; i < pb.count(); ++i)
+            {
+                const std::string& h = pb.block(i).html;
+                const size_t ca = h.find(codeOpen);
+                const size_t ce = h.rfind("</code>");
+                if (ca == std::string::npos || ce == std::string::npos || ce <= ca) continue;
+                ++pieces;
+                joined.append(h, ca + codeOpen.size(), ce - ca - codeOpen.size());
+                // data-style 原样保留；真正的 style 属性由 with_style 追加
+                CHECK(h.find("data-style=\"color:red\"") != std::string::npos);
+                CHECK(h.find("data-style=\"color:red;") == std::string::npos);
+                CHECK(h.find(" style=\"") != std::string::npos);
+            }
+            CHECK(pieces >= 2);
+            CHECK(joined == code);
+        }
+    }
+
+    // --- 9. V-11: <body> 直属裸文本节点不得在分块后消失 ---
+    {
+        std::string body;
+        for (int i = 0; i < 12; ++i)
+        {
+            body += "<div>" + std::string(8000, 'D') + "</div>\n";
+            body += "BARE_" + std::to_string(i) + "_" + std::string(1500, 'Z') + "\n\n";
+        }
+        const std::string text_html =
+            "<!DOCTYPE html><html><head><meta charset=\"utf-8\"></head><body>" +
+            body + "</body></html>";
+        pecia::BlockLayout bt;
+        CHECK(bt.split(text_html));
+        CHECK(bt.active());
+        if (bt.active())
+        {
+            std::string joined;
+            for (size_t i = 0; i < bt.count(); ++i) joined += bt.block(i).html;
+            for (int i = 0; i < 12; ++i)
+            {
+                const std::string marker = "BARE_" + std::to_string(i) + "_";
+                CHECK_EQ(count_occurrences(joined, marker), (size_t)1);
+            }
+        }
+    }
+
+    // --- 10. 常见 <pre> 形状不得退回全量路径 ---------------------------------
+    // V-10/V-11 的覆盖度自检曾只适配「<h1> + 末尾 <pre>」这一种形状；一旦 <pre>
+    // 后面还有正文，或整篇只有一个大 <pre>，split() 就返回 false 退回全量。
+    {
+        const std::string code = make_code(3000);
+        const std::string pre = "<pre><code class=\"language-cpp\">" + code + "</code></pre>\n";
+        std::string paragraphs;
+        for (int i = 0; i < 40; ++i)
+            paragraphs += "<p>Trailing paragraph " + std::to_string(i) +
+                          " with enough text to be a real tutorial explanation after the code.</p>\n";
+        const std::string firstLine = code.substr(0, 30);
+
+        check_pre_shape("h1+pre+p", "<h1>Tutorial</h1>\n" + pre + paragraphs, code,
+                        {"<h1>Tutorial</h1>", firstLine,
+                         "<p>Trailing paragraph 0 ", "<p>Trailing paragraph 39 "});
+        check_pre_shape("only-pre", pre, code, {firstLine});
+        check_pre_shape("pre+p", pre + paragraphs, code,
+                        {firstLine, "<p>Trailing paragraph 0 ", "<p>Trailing paragraph 39 "});
+    }
+
+    // --- 11. V-10 延伸：<body> 属性引号内的 '>' 不截断开始标签 ---
+    {
+        std::string body;
+        for (int i = 0; i < 30; ++i)
+            body += "<p>BODY_ATTR_" + std::to_string(i) + "_" +
+                    std::string(1200, 'Q') + "</p>\n";
+        const std::string attr_html =
+            "<!DOCTYPE html><html><head><meta charset=\"utf-8\"></head>"
+            "<body data-x=\"a>b\"><h1>Attr body</h1>\n" + body + "</body></html>";
+        pecia::BlockLayout ba;
+        CHECK(ba.split(attr_html));
+        CHECK(ba.active());
+        if (ba.active())
+        {
+            std::string joined;
+            for (size_t i = 0; i < ba.count(); ++i)
+            {
+                CHECK(ba.block(i).html.find("<body data-x=\"a>b\">") != std::string::npos);
+                joined += ba.block(i).html;
+            }
+            for (int i = 0; i < 30; ++i)
+                CHECK_EQ(count_occurrences(joined, "BODY_ATTR_" + std::to_string(i) + "_"),
+                         (size_t)1);
         }
     }
 

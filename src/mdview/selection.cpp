@@ -259,6 +259,25 @@ void TextSelection::set_range(const Pos& a, const Pos& b)
     m_valid_range = !(a.run == b.run && a.offset == b.offset);
 }
 
+bool TextSelection::range(Pos& a, Pos& b) const
+{
+    if (!m_valid_range || m_start.run < 0 || m_end.run < 0) return false;
+    a = m_start;
+    b = m_end;
+    return true;
+}
+
+bool TextSelection::restore_range(const Pos& a, const Pos& b)
+{
+    if (a.run < 0 || b.run < 0) return false;
+    if ((size_t)a.run >= m_runs.size() || (size_t)b.run >= m_runs.size()) return false;
+    if (a.offset < 0 || b.offset < 0) return false;
+    if (a.offset > (int)m_runs[(size_t)a.run].text.size()) return false;
+    if (b.offset > (int)m_runs[(size_t)b.run].text.size()) return false;
+    set_range(a, b);
+    return m_valid_range;
+}
+
 // ---------- 预览内查找 ----------
 
 // run 列表按文档序拼成一条连续字符串，就是用户看到的文字（run 之间本来
@@ -280,11 +299,22 @@ bool TextSelection::find(const std::string& needle, bool caseSensitive,
     if (wrapped) *wrapped = false;
     if (needle.empty() || m_runs.empty()) return false;
 
+    // V-14：与 text() 用同一套块边界规则 —— 跨块补换行（已有换行/br 不重复
+    // 补），否则相邻两段的末尾与开头会被直接拼在一起，既会产生跨段假命中，
+    // 也会让整词查找把段首/段尾词误判为与邻段粘连。补出来的换行也计入下方
+    // starts 偏移表，命中偏移才能换算回正确的 (run, offset)。
     std::string flat;
     std::vector<int> starts(m_runs.size() + 1);
+    int prevBlock = -1;
     for (size_t i = 0; i < m_runs.size(); ++i) {
+        const Run& r = m_runs[i];
+        if (!r.brk && r.block >= 0 && prevBlock >= 0 && r.block != prevBlock &&
+            !flat.empty() && flat.back() != '\n') {
+            flat += '\n';
+        }
         starts[i] = (int)flat.size();
-        flat += m_runs[i].text;
+        flat += r.text;
+        prevBlock = r.block;
     }
     starts[m_runs.size()] = (int)flat.size();
     const int len = (int)flat.size();
@@ -319,7 +349,11 @@ bool TextSelection::find(const std::string& needle, bool caseSensitive,
             else hi = mid - 1;
         }
         p.run = lo;
-        p.offset = off - starts[(size_t)lo];
+        int offInRun = off - starts[(size_t)lo];
+        const int runLen = (int)m_runs[(size_t)lo].text.size();
+        if (offInRun < 0) offInRun = 0;
+        if (offInRun > runLen) offInRun = runLen;
+        p.offset = offInRun;
         return p;
     };
 

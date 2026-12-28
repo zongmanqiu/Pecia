@@ -14,6 +14,20 @@
 
 ---
 
+## 1.3.6 (2026-12-28)
+
+**Fixed**
+
+- **Rare-character and special-encoding documents no longer garble or get rewritten.** GB18030 four-byte characters, BOM-less UTF-16 Chinese text and configuration values with leading whitespace are recognised and round-tripped correctly.
+- **Wrapped large Chinese documents can still scroll to the end after editing.** Repeated edits no longer shorten the scroll range or hide the last lines.
+- **Preview memory stays bounded with many or high-resolution images.** Multiple GIFs, large bitmaps and oversized scaled images no longer accumulate unbounded memory, and off-screen GIFs no longer redraw at excessive speed.
+- **More reliable remote image links and downloads.** Signed image-host URLs and relative redirects work, and interrupted or truncated downloads no longer leave partial image files.
+- **More accurate block preview and outline for long code documents.** Code blocks followed by body text, quoted attributes and tilde fences no longer lose block layout or swallow headings, and math delimiters inside fences are no longer mis-rendered.
+- **Consistent search and replace across scripts and languages.** Accented and Cyrillic case-insensitive replacement now matches the reported count, and searching forward after searching backward no longer stays on the same hit.
+- **Safer scripting and interface calls.** Out-of-range cursor positions no longer crash, invalid bytes are kept out of documents, and duplicate parameters or out-of-range numbers are handled safely.
+- **Updates and downloads cancel promptly.** Cancelling a download stops it immediately, and the updater never deletes files outside its script directory.
+- **UI interaction fixes.** Refreshing while a settings menu is open no longer misbehaves, the IME caret no longer jumps to the start of the remaining composition, the dialog confirmation shortcut follows your settings, and chat-log line breaks are preserved.
+
 ## 1.3.5 (2026-12-21)
 
 **Fixed**

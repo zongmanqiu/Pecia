@@ -18,6 +18,7 @@
 #include "core/TextStatistics.h"
 #include "core/Theme.h"
 #include "core/I18n.h"
+#include "core/OpLog.h"
 #include "core/UiBridge.h"
 #include "ui/Layout.h"
 #include "ui/WindowFrame.h"   // windowChrome:: rounded corners
@@ -41,7 +42,13 @@
 // to avoid unnecessary redraws on every keystroke.
 void MainWindow::s_updateLinenumberWidthCb(void *data) {
     MainWindow *self = static_cast<MainWindow *>(data);
-    if (self) self->updateLinenumberWidth();
+    if (!self) return;
+    // Red line 6: timer callback - never let an exception escape.
+    try {
+        self->updateLinenumberWidth();
+    } catch (...) {
+        opLog("s_updateLinenumberWidthCb: swallowed exception");
+    }
 }
 
 void MainWindow::updateLinenumberWidth() {
@@ -77,6 +84,7 @@ void MainWindow::updateLinenumberWidth() {
 // FL_MENU_VALUE flag on popup menu items is unreliable (FLTK's internal
 // popup copy is not the same array as menuBar()->menu()).
 void MainWindow::cbToggleStatusbar(Fl_Widget * /*w*/, void *data) {
+    try {
     MainWindow *self = static_cast<MainWindow *>(data);
     if (!self) return;
     bool on = !self->m_cfg->getShowStatusbar();
@@ -85,10 +93,14 @@ void MainWindow::cbToggleStatusbar(Fl_Widget * /*w*/, void *data) {
     // Sync the main menu bar checkmark
     if (self->m_statusbarItem) { if (on) self->m_statusbarItem->set(); else self->m_statusbarItem->clear(); }
     self->layoutTabs();
+    } catch (...) {
+        opLog("MainWindow::cbToggleStatusbar: swallowed exception");
+    }
 }
 
 // View > Menu Bar - toggle the menu bar visibility.
 void MainWindow::cbToggleMenuBar(Fl_Widget * /*w*/, void *data) {
+    try {
     MainWindow *self = static_cast<MainWindow *>(data);
     if (!self) return;
     bool on = !self->m_cfg->getShowMenuBar();
@@ -96,6 +108,9 @@ void MainWindow::cbToggleMenuBar(Fl_Widget * /*w*/, void *data) {
     self->m_cfg->setShowMenuBar(on);
     if (self->m_menuBarItem) { if (on) self->m_menuBarItem->set(); else self->m_menuBarItem->clear(); }
     self->layoutTabs();
+    } catch (...) {
+        opLog("MainWindow::cbToggleMenuBar: swallowed exception");
+    }
 }
 
 // Query the current always-on-top state from config. The state is now
@@ -124,6 +139,7 @@ void MainWindow::setAlwaysOnTop(bool on) {
 
 // View > Highlight Current Line - toggle current line highlight.
 void MainWindow::cbToggleHighlightLine(Fl_Widget * /*w*/, void *data) {
+    try {
     MainWindow *self = static_cast<MainWindow *>(data);
     if (!self) return;
     bool on = !self->m_cfg->getHighlightCurrentLine();
@@ -132,10 +148,14 @@ void MainWindow::cbToggleHighlightLine(Fl_Widget * /*w*/, void *data) {
     for (auto &t : self->m_tabsList) {
         t.editor->setLineHighlight(on);
     }
+    } catch (...) {
+        opLog("MainWindow::cbToggleHighlightLine: swallowed exception");
+    }
 }
 
 // View > Show Space Symbol - toggle space-symbol dots.
 void MainWindow::cbToggleShowWhitespace(Fl_Widget * /*w*/, void *data) {
+    try {
     MainWindow *self = static_cast<MainWindow *>(data);
     if (!self) return;
     bool on = !self->m_cfg->getShowWhitespace();
@@ -144,12 +164,16 @@ void MainWindow::cbToggleShowWhitespace(Fl_Widget * /*w*/, void *data) {
     for (auto &t : self->m_tabsList) {
         t.editor->setShowSpaceSymbols(on);
     }
+    } catch (...) {
+        opLog("MainWindow::cbToggleShowWhitespace: swallowed exception");
+    }
 }
 
 // View > Rounded Corners - toggle rounded corners on every app window.
 // Win11 uses DWM with the theme border colour; Win10/8 fall back to
 // region + hard-drawn 1px arc.
 void MainWindow::cbToggleRoundedCorners(Fl_Widget * /*w*/, void *data) {
+    try {
     MainWindow *self = static_cast<MainWindow *>(data);
     if (!self) return;
     bool on = !self->m_cfg->getRoundedCorners();
@@ -167,12 +191,16 @@ void MainWindow::cbToggleRoundedCorners(Fl_Widget * /*w*/, void *data) {
     // Other Pecia instances (settings.ini is shared; m025 removed the
     // separate tool processes, so this is the only cross-process hop left).
     windowChrome::broadcastRoundedCorners(on);
+    } catch (...) {
+        opLog("MainWindow::cbToggleRoundedCorners: swallowed exception");
+    }
 }
 
 // View > Window Shadow - toggle the outer glow on every app window.
 // One process-wide switch: this window, any open dialog, and (via the
 // broadcast) the windows of other running Pecia instances.
 void MainWindow::cbToggleWindowShadow(Fl_Widget * /*w*/, void *data) {
+    try {
     MainWindow *self = static_cast<MainWindow *>(data);
     if (!self) return;
     const bool on = !self->m_cfg->getWindowShadow();
@@ -187,10 +215,14 @@ void MainWindow::cbToggleWindowShadow(Fl_Widget * /*w*/, void *data) {
     windowShadow::applyAll();
     // Already-running tool processes.
     windowShadow::broadcastEnabled(on);
+    } catch (...) {
+        opLog("MainWindow::cbToggleWindowShadow: swallowed exception");
+    }
 }
 
 // View > Font - opens FontDialog (system font picker).
 void MainWindow::cbSelectFont(Fl_Widget * /*w*/, void *data) {
+    try {
     MainWindow *self = static_cast<MainWindow *>(data);
     if (!self) return;
     char curFont[64];
@@ -214,10 +246,14 @@ void MainWindow::cbSelectFont(Fl_Widget * /*w*/, void *data) {
         self->m_previewGate.invalidate();
         self->refreshPreview();
     }
+    } catch (...) {
+        opLog("MainWindow::cbSelectFont: swallowed exception");
+    }
 }
 
 // View > Statistics... - full document plus the current non-empty selection.
 void MainWindow::cbStatistics(Fl_Widget * /*w*/, void *data) {
+    try {
     MainWindow *self = static_cast<MainWindow *>(data);
     if (!self || !self->activeTab()) return;
     Fl_Text_Buffer *buf = self->activeTab()->doc->buffer();
@@ -276,10 +312,14 @@ void MainWindow::cbStatistics(Fl_Widget * /*w*/, void *data) {
     iw.setWidth(340);
     iw.setRows(rows);
     iw.show();
+    } catch (...) {
+        opLog("MainWindow::cbStatistics: swallowed exception");
+    }
 }
 
 // Edit > Go To... - shows the Go To bar
 void MainWindow::cbGotoLine(Fl_Widget * /*w*/, void *data) {
+    try {
     MainWindow *self = static_cast<MainWindow *>(data);
     if (!self || !self->canGoToLine()) return;
     Tab *t = self->activeTab();
@@ -293,6 +333,9 @@ void MainWindow::cbGotoLine(Fl_Widget * /*w*/, void *data) {
     self->m_goToBar->setEditor(t->editor);
     self->m_goToBar->activate();
     self->layoutTabs();
+    } catch (...) {
+        opLog("MainWindow::cbGotoLine: swallowed exception");
+    }
 }
 
 // Tools > Lua Script... - lazily create and show the script dialog.

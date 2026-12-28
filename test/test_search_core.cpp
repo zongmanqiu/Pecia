@@ -253,6 +253,19 @@ static void test_raw_count_consistency() {
     CHECK_EQ(count, 4LL);
 }
 
+// V-14: non-overlapping counting must match navigation/replacement stepping.
+static void test_count_non_overlapping() {
+    const char *text = "aaaa";
+    long long count = 0;
+    int targetIdx = 0;
+    countRawRange(text, 4, 0, 4, "aa", 2, false, false, -1, count, targetIdx);
+    CHECK_EQ(count, 2LL);          // matches at 0 and 2, not 0/1/2 (3)
+    count = 0;
+    countRawRange(text, 4, 0, 4, "aa", 2, false, false, 2, count, targetIdx);
+    CHECK_EQ(count, 2LL);
+    CHECK_EQ(targetIdx, 2);
+}
+
 // ---------------------------------------------------------------------------
 // wholeWordOk (shared boundary check extracted from FindReplace)
 // ---------------------------------------------------------------------------
@@ -359,6 +372,7 @@ static void run_all() {
     test_raw_count_consistency();
     test_replace_all_forward();
     test_whole_word_ok();
+    test_count_non_overlapping();
 }
 
 int main() {

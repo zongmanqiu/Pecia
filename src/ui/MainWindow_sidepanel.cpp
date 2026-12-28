@@ -28,6 +28,7 @@
 #include "Config.h"
 #include "Document.h"
 #include "I18n.h"
+#include "OpLog.h"
 #include "PathUtils.h"
 #include "SidePanel.h"
 #include "Theme.h"
@@ -88,7 +89,10 @@ void MainWindow::toggleSidePanel()
 {
     if (!m_sidePanel) {
         m_sidePanel = new SidePanel(0, 0, kSideWMin, 100);
-        m_sidePanel->setPickFile([this](const std::string &path) {
+        // Take the path by value: the SidePanel row it comes from lives in
+        // m_rows, which syncSidePanel()/openFile() can rebuild while this
+        // open is in progress (V-06).
+        m_sidePanel->setPickFile([this](std::string path) {
             // 走现有 openFile：已开标签复用、未保存有确认、单/多标签策略一致
             openFile(path.c_str());
         });
@@ -300,6 +304,10 @@ void MainWindow::jumpToHeadingLine(const std::string &anchor)
 
 void MainWindow::cbToggleSidePanel(Fl_Widget * /*w*/, void *data)
 {
+    try {
     auto *win = static_cast<MainWindow *>(data);
     if (win) win->toggleSidePanel();
+    } catch (...) {
+        opLog("MainWindow::cbToggleSidePanel: swallowed exception");
+    }
 }

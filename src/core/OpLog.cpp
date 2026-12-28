@@ -78,9 +78,9 @@ static const char *logFileName() {
         // temp/ 目录（与预览缓存同一根，7 天统一清理）
         char dir[1024];
         if (!g_opLogRootOverride.empty()) {
-            strcpy_s(dir, g_opLogRootOverride.c_str());
+            snprintf(dir, sizeof(dir), "%s", g_opLogRootOverride.c_str());
         } else {
-            strcpy_s(dir, exeU8);
+            snprintf(dir, sizeof(dir), "%s", exeU8);
             char *slash = strrchr(dir, '\\');
             if (!slash) strcpy_s(dir, ".");
             else *slash = 0;

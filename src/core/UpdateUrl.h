@@ -57,9 +57,14 @@ inline bool startsWithAsciiCi(const std::string& text, const char* prefix)
 
 } // namespace detail
 
-// Parse the HTTP(S) URL shape accepted by the updater. `port` is always set:
-// a URL without an explicit port selects the default for its own scheme, so
-// redirects cannot accidentally retain the previous hop's port.
+// Parse the HTTP(S) URL shape accepted by the updater. Only http:// and
+// https:// are accepted (ftp:// and scheme-less strings are rejected). `port`
+// is always set: a URL without an explicit port selects the default for its
+// own scheme, so redirects cannot accidentally retain the previous hop's port.
+// Strict authority parsing (V-43, aligned with AiApiClient::parseAiEndpoint):
+//   - bracketed IPv6 literal `[::1]:8443` -> host "::1", port 8443
+//   - unbracketed multiple colons are rejected
+//   - ports outside 1..65535 or non-numeric are rejected, not silently ignored
 inline bool splitHttpUrl(const std::string& url, std::string& host,
                          std::string& path, bool& tls, int& port)
 {
@@ -71,19 +76,54 @@ inline bool splitHttpUrl(const std::string& url, std::string& host,
         tls = false;
         u = u.substr(7);
     } else {
-        tls = true;
+        return false;
     }
     const size_t authorityEnd = u.find_first_of("/?#");
     const std::string authority = u.substr(0, authorityEnd);
-    const size_t colon = authority.rfind(':');
+    if (authority.empty()) return false;
+
     const int defaultPort = tls ? 443 : 80;
     port = defaultPort;
-    host = authority;
-    if (colon != std::string::npos) {
-        const long parsed = std::atol(authority.c_str() + colon + 1);
-        if (parsed > 0 && parsed <= 65535)
-            port = static_cast<int>(parsed);
-        host = authority.substr(0, colon);
+    host.clear();
+    std::string portText;
+    bool explicitPort = false;
+    if (authority[0] == '[') {
+        const size_t close = authority.find(']');
+        if (close == std::string::npos || close <= 1) return false;
+        host = authority.substr(1, close - 1);
+        if (host.find('[') != std::string::npos ||
+            host.find(']') != std::string::npos)
+            return false;
+        if (close + 1 < authority.size()) {
+            if (authority[close + 1] != ':') return false;
+            portText = authority.substr(close + 2);
+            explicitPort = true;
+        }
+    } else {
+        const size_t colon = authority.rfind(':');
+        if (colon != std::string::npos) {
+            // Multiple unbracketed colons indicate an invalid IPv6 literal.
+            if (authority.find(':') != colon) return false;
+            host = authority.substr(0, colon);
+            portText = authority.substr(colon + 1);
+            explicitPort = true;
+        } else {
+            host = authority;
+        }
+    }
+    if (host.empty()) return false;
+    if (host.find_first_of(" \t\r\n") != std::string::npos) return false;
+
+    if (explicitPort) {
+        if (portText.empty()) return false;
+        unsigned long value = 0;
+        for (char c : portText) {
+            if (c < '0' || c > '9') return false;
+            value = value * 10 + static_cast<unsigned>(c - '0');
+            if (value > 65535) return false;
+        }
+        if (value == 0) return false;
+        port = static_cast<int>(value);
     }
 
     if (authorityEnd == std::string::npos) {
@@ -95,7 +135,7 @@ inline bool splitHttpUrl(const std::string& url, std::string& host,
     }
     const size_t fragment = path.find('#');
     if (fragment != std::string::npos) path.erase(fragment);
-    return !host.empty();
+    return true;
 }
 
 inline std::string normalizePath(const std::string& path)

@@ -67,7 +67,12 @@ endforeach()
 if(_new_files)
     list(SORT _new_files)
     string(REPLACE ";" "\n" _manifest_text "${_new_files}")
-    file(WRITE "${_manifest}" "${_manifest_text}\n")
+    # V-54: write to a temp file then rename so a crash/power loss cannot
+    # leave a truncated manifest (which would later orphan upstream-deleted
+    # files that are no longer listed in it).
+    set(_manifest_tmp "${_manifest}.tmp")
+    file(WRITE "${_manifest_tmp}" "${_manifest_text}\n")
+    file(RENAME "${_manifest_tmp}" "${_manifest}")
 else()
     file(REMOVE "${_manifest}")
 endif()

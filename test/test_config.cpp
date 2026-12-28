@@ -176,18 +176,132 @@ static void test_invalid_repair() {
 // ---------------------------------------------------------------------------
 
 static void test_value_trim() {
-    {
-        // Write a value with leading/trailing spaces directly to the INI
-        // (simulates a hand-edited file: "key= value " style).
-        Config c(g_scratch);
-        c.setAiKey("  abc123  ");   // setter stores verbatim
-        c.saveAll();
-    }
-    // loadAll must trim the value on read.
-    Config c2(g_scratch);
+    // Hand-edited INI: raw surrounding spaces are still trimmed on read.
+    const fs::path dir = g_scratch / "value-trim";
+    fs::create_directories(dir);
+    writeBytes(dir / "settings.ini",
+               "[Settings]\nai_api_key=  abc123  \n");
+    Config c2(dir);
     char buf[FL_PATH_MAX];
     c2.getAiKey(buf, sizeof(buf), "");
     CHECK(strcmp(buf, "abc123") == 0);
+}
+
+// V-32#1: a CR-only settings.ini must parse normally, not be judged corrupt
+// and backed up/reset to defaults.
+static void test_cr_only_settings_ini_loads() {
+    const fs::path dir = g_scratch / "cr-only";
+    fs::create_directories(dir);
+    writeBytes(dir / "settings.ini",
+               "[Settings]\rlang=ja\rtab_width=7\rai_api_key=KEEP\r");
+    Config c(dir);
+    const Config::LoadRecovery recovery = c.takeLoadRecovery();
+    CHECK(!recovery.failed);
+    CHECK(!recovery.backupCreated);
+    CHECK_EQ(c.getTabWidth(), 7);
+    char buf[FL_PATH_MAX];
+    c.getLang(buf, sizeof(buf), "");
+    CHECK(std::string(buf) == "ja");
+    c.getAiKey(buf, sizeof(buf), "");
+    CHECK(std::string(buf) == "KEEP");
+}
+
+// V-32#2: duplicate keys use last-wins consistently at startup AND when the
+// merged file is written back (previously startup kept the first value while
+// save/watcher merge kept the last, silently changing untouched settings).
+static void test_duplicate_keys_last_wins() {
+    const fs::path dir = g_scratch / "dup-keys";
+    fs::create_directories(dir);
+    writeBytes(dir / "settings.ini",
+               "[Settings]\nlang=zh-CN\nlang=ja\ntab_width=5\ntab_width=9\n");
+    Config c(dir);
+    char buf[FL_PATH_MAX];
+    c.getLang(buf, sizeof(buf), "");
+    CHECK(std::string(buf) == "ja");
+    CHECK_EQ(c.getTabWidth(), 9);
+
+    // Saving an unrelated dirty key must not flip lang/tab_width to another
+    // duplicate's value.
+    c.setUiFontSize(18);
+    Config c2(dir);
+    c2.getLang(buf, sizeof(buf), "");
+    CHECK(std::string(buf) == "ja");
+    CHECK_EQ(c2.getTabWidth(), 9);
+}
+
+// V-32#3: keys containing '=' and values containing newlines, boundary
+// whitespace or '%' survive a save/reload round-trip. Legacy values are not
+// re-interpreted (Windows paths and %s templates stay intact).
+static void test_key_value_escaping_roundtrip() {
+    const fs::path dir = g_scratch / "escaping";
+    fs::create_directories(dir);
+    {
+        Config c(dir);
+        c.setShortcut("script.my=tool.lua", "F5");
+        c.writeStr("custom_newline", "line1\nline2\r\nend");
+        c.writeStr("custom_spaces", "  padded  ");
+        c.writeStr("custom_percent", "100% %s C:\\new");
+        c.saveAll();
+    }
+    const std::string raw = readBytes(dir / "settings.ini");
+    CHECK(raw.find("shortcut.script.my%3Dtool.lua=F5") != std::string::npos);
+    CHECK(raw.find("custom_newline=line1%0Aline2%0D%0Aend") != std::string::npos);
+    CHECK(raw.find("custom_spaces=%20%20padded%20%20") != std::string::npos);
+
+    Config c2(dir);
+    CHECK(c2.getShortcut("script.my=tool.lua") == "F5");
+    char buf[FL_PATH_MAX];
+    c2.readStr("custom_newline", buf, sizeof(buf), "");
+    CHECK(std::string(buf) == "line1\nline2\r\nend");
+    c2.readStr("custom_spaces", buf, sizeof(buf), "");
+    CHECK(std::string(buf) == "  padded  ");
+    c2.readStr("custom_percent", buf, sizeof(buf), "");
+    CHECK(std::string(buf) == "100% %s C:\\new");
+
+    // Legacy hand-written values must not be decoded as escapes.
+    writeBytes(dir / "settings.ini",
+               "[Settings]\nsearch_engine_url=https://e.test/?q=%20%s&x=1\n"
+               "last_dir=C:\\new\\tools\n");
+    Config c3(dir);
+    c3.getSearchEngineUrl(buf, sizeof(buf));
+    CHECK(std::string(buf) == "https://e.test/?q=%20%s&x=1");
+    c3.getLastDir(buf, sizeof(buf), "");
+    CHECK(std::string(buf) == "C:\\new\\tools");
+
+    // Alternating boundary whitespace: repeated load/save must not stack %25.
+    {
+        Config c(dir);
+        c.writeStr("custom_mixed", " \t x");
+        c.saveAll();
+    }
+    {
+        Config c(dir);
+        c.readStr("custom_mixed", buf, sizeof(buf), "");
+        CHECK(std::string(buf) == " \t x");
+        c.saveAll();
+    }
+    CHECK(readBytes(dir / "settings.ini").find("custom_mixed=%20%09%20x") != std::string::npos);
+    {
+        Config c(dir);
+        c.readStr("custom_mixed", buf, sizeof(buf), "");
+        CHECK(std::string(buf) == " \t x");
+    }
+}
+
+static void test_oplog_long_root_override() {
+    const std::string longRoot = "C:\\" + std::string(1100, 'a');
+    opLogSetRootForTests(longRoot.c_str());
+    const char *p = opLogPathForTests();
+    CHECK(p != nullptr && *p != '\0');
+    CHECK(p != nullptr && strlen(p) < 1024);
+    opLogSetRootForTests("");
+}
+
+static void test_exe_dir_drive_root() {
+    CHECK(pathutil::exeDirFromPath("C:\\pecia.exe") == "C:\\");
+    CHECK(pathutil::exeDirFromPath("D:\\sub\\pecia.exe") == "D:\\sub");
+    CHECK(pathutil::fromUtf8(pathutil::exeDirFromPath("C:\\pecia.exe")) / "temp" ==
+          pathutil::fromUtf8("C:\\temp"));
 }
 
 // ---------------------------------------------------------------------------
@@ -1039,6 +1153,62 @@ static void test_default_dir_override() {
 }
 
 // ---------------------------------------------------------------------------
+// V-28: atomic save must preserve the target's attributes and keep a symlink
+// at settings.ini intact. Where the host denies symbolic-link creation, the
+// attribute/ReplaceFileW part is still verified and the link case is skipped.
+// ---------------------------------------------------------------------------
+
+static void test_save_preserves_attributes_and_symlink_target() {
+    const fs::path dir = g_scratch / "save-preserves-attrs";
+    fs::create_directories(dir);
+    const fs::path ini = dir / "settings.ini";
+    const std::string initial = "[Settings]\nlang=zh-CN\ntab_width=5\n";
+    writeBytes(ini, initial);
+    const DWORD kPreserve = FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM;
+    CHECK(::SetFileAttributesW(ini.wstring().c_str(), kPreserve) != 0);
+
+    {
+        Config c(dir);
+        c.setTabWidth(11);
+        c.saveAll();
+        CHECK(c.lastSaveError().empty());
+    }
+    CHECK(readBytes(ini).find("tab_width=11\n") != std::string::npos);
+    const DWORD after = ::GetFileAttributesW(ini.wstring().c_str());
+    CHECK(after != INVALID_FILE_ATTRIBUTES);
+    CHECK((after & kPreserve) == kPreserve);
+    for (const auto &entry : fs::directory_iterator(dir)) {
+        CHECK(entry.path().filename().string().find(".tmp.") == std::string::npos);
+    }
+
+    const fs::path linkDir = g_scratch / "save-symlink-target";
+    fs::create_directories(linkDir);
+    const fs::path realIni = linkDir / "real.ini";
+    const fs::path linkIni = linkDir / "settings.ini";
+    writeBytes(realIni, initial);
+    if (::CreateSymbolicLinkW(linkIni.wstring().c_str(),
+                              realIni.wstring().c_str(), 0) != 0) {
+        {
+            Config c(linkDir);
+            c.setTabWidth(12);
+            c.saveAll();
+            CHECK(c.lastSaveError().empty());
+        }
+        const DWORD linkAttrs = ::GetFileAttributesW(linkIni.wstring().c_str());
+        CHECK(linkAttrs != INVALID_FILE_ATTRIBUTES);
+        CHECK((linkAttrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0);
+        CHECK(readBytes(realIni).find("tab_width=12\n") != std::string::npos);
+        for (const auto &entry : fs::directory_iterator(linkDir)) {
+            CHECK(entry.path().filename().string().find(".tmp.") == std::string::npos);
+        }
+    } else {
+        const DWORD err = ::GetLastError();
+        std::fprintf(stderr, "test_config: symlink creation unavailable (error %lu); "
+                            "attribute preservation verified instead\n", err);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // main
 // ---------------------------------------------------------------------------
 
@@ -1054,6 +1224,9 @@ static void run_all() {
     test_recent_files_unicode_dir();
     test_recent_sync();
     test_value_trim();
+    test_cr_only_settings_ini_loads();
+    test_duplicate_keys_last_wins();
+    test_key_value_escaping_roundtrip();
     test_ai_defaults_single_source();
     test_ai_context_turns_clamped();
     test_write_whitelist();
@@ -1076,6 +1249,9 @@ static void run_all() {
     test_settings_real_multiprocess_merge();
     test_oplog_process_identity_and_concurrency();
     test_default_dir_override();
+    test_save_preserves_attributes_and_symlink_target();
+    test_exe_dir_drive_root();
+    test_oplog_long_root_override();
 }
 
 int main(int argc, char **argv) {

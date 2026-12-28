@@ -9,11 +9,14 @@
 # copies unconditionally, and a copy sets mtime to "now", so "patches newer than
 # lib" is not a reliable signal.
 #
-# So check the OUTPUT instead: extract every `extern ... peciaXxx(...)` hook the
-# archived FLTK patch declares, and make sure the string is inside fltk.lib.
-# Patch a new hook in and the check follows automatically.
+# So check the OUTPUT instead: extract every pecia* extern hook declared in the
+# archived .cxx files AND every pecia* member function declared in FL/*.H (the
+# 1.3.5 cache / sparse line-index patch adds no extern hooks), then make sure
+# every name is inside fltk.lib. Patch a new hook in and the check follows.
 #
-# Exit 0 = all hooks present, 1 = something missing (caller must rebuild FLTK).
+# Fail closed (V-50): extracting 0 hooks is an error, never a pass.
+#
+# Exit 0 = hooks found and all present, 1 = no hooks / something missing.
 
 param(
     [Parameter(Mandatory = $true)][string]$Lib,
@@ -27,23 +30,33 @@ if (-not (Test-Path -LiteralPath $Lib)) {
     exit 1
 }
 
-# Collect hook names from every archived .cxx/.H of the FLTK patch.
-$hooks = New-Object System.Collections.Generic.List[string]
-$files = @()
-if (Test-Path -LiteralPath $PatchDir) {
-    $files = Get-ChildItem -LiteralPath $PatchDir -Recurse -File -Include *.cxx, *.H
+if (-not (Test-Path -LiteralPath $PatchDir)) {
+    Write-Output "MISSING_PATCH_DIR $PatchDir"
+    exit 1
 }
+
+# Collect hook names from every archived .cxx/.H of the FLTK patch:
+#   * extern ... peciaXxx(...) in .cxx (also tolerate extern "C")
+#   * peciaXxx(...) declarations in FL/*.H (Fl_Text_Display cache/index methods)
+$hooks = New-Object System.Collections.Generic.List[string]
+$files = @(Get-ChildItem -LiteralPath $PatchDir -Recurse -File -Include *.cxx, *.H)
 foreach ($f in $files) {
     $text = [IO.File]::ReadAllText($f.FullName)
-    foreach ($m in [regex]::Matches($text, 'extern\s+[\w\*\s]+?\b(pecia[A-Za-z0-9_]+)\s*\(')) {
+    foreach ($m in [regex]::Matches($text, 'extern\s+(?:"C"\s+)?[\w\*\s]*?\b(pecia[A-Za-z0-9_]+)\s*\(')) {
         $name = $m.Groups[1].Value
         if (-not $hooks.Contains($name)) { $hooks.Add($name) }
+    }
+    if ($f.Extension -eq '.H') {
+        foreach ($m in [regex]::Matches($text, '\b(pecia[A-Za-z0-9_]+)\s*\(')) {
+            $name = $m.Groups[1].Value
+            if (-not $hooks.Contains($name)) { $hooks.Add($name) }
+        }
     }
 }
 
 if ($hooks.Count -eq 0) {
-    Write-Output "NO_HOOKS_IN_PATCH"
-    exit 0
+    Write-Output "NO_HOOKS_IN_PATCH - fail closed (patch scan or archive broken)"
+    exit 1
 }
 
 # One read of the archive, then a plain substring search per hook.

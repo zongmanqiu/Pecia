@@ -40,6 +40,8 @@ void test_sanitize_dir_name() {
     CHECK(image_attach::sanitizeDirName("a/b\\c:d*e?f\"g<h>i|j") == "a_b_c_d_e_f_g_h_i_j");
     // URL 里有特殊含义的字符
     CHECK(image_attach::sanitizeDirName("a#b%c&d") == "a_b_c_d");
+    // old #27: ~ ! ^ , are deliberately NOT sanitized (keeps legacy a!b/ dirs).
+    CHECK(image_attach::sanitizeDirName("a~b!c^d,e") == "a~b!c^d,e");
     // 首尾的点和空格会被 Windows 吃掉（或变成隐藏目录），剥掉
     CHECK(image_attach::sanitizeDirName("  a.b  ") == "a.b");
     CHECK(image_attach::sanitizeDirName("..hidden") == "hidden");

@@ -26,6 +26,8 @@
 
 #include <FL/Fl_Menu_Bar.H>
 
+#include "core/OpLog.h"
+
 #include <functional>
 #include <utility>
 
@@ -170,31 +172,37 @@ private:
     // the open item.
     static void s_trackHoverCb(void *data) {
         HoverMenuBar *self = static_cast<HoverMenuBar *>(data);
-        if (!self->m_menuOpen) return;
-        // Window-relative cursor position: itemAt()/itemIndexAt() expect
-        // coordinates in the parent window's space (they add x()/y()
-        // internally), so only the window origin is subtracted here.
-        int wx = 0, wy = 0;
-        for (Fl_Window *w = self->window(); w; w = w->window()) {
-            wx += w->x();
-            wy += w->y();
+        if (!self || !self->m_menuOpen) return;
+        // Red line 6: timer callback - never let an exception escape.
+        try {
+            // Window-relative cursor position: itemAt()/itemIndexAt() expect
+            // coordinates in the parent window's space (they add x()/y()
+            // internally), so only the window origin is subtracted here.
+            int wx = 0, wy = 0;
+            for (Fl_Window *w = self->window(); w; w = w->window()) {
+                wx += w->x();
+                wy += w->y();
+            }
+            int rx = Fl::event_x_root();
+            int ry = Fl::event_y_root();
+            int idx = self->itemIndexAt(rx - wx, ry - wy);
+            int hl;
+            if (idx >= 0) {
+                hl = idx;
+            } else if (ry >= wy + self->y() && ry < wy + self->y() + self->h()) {
+                hl = -1;                  // on the bar but between items
+            } else {
+                hl = self->m_highlight;   // over the popup -> keep open item
+            }
+            if (hl != self->m_highlight) {
+                self->m_highlight = hl;
+                self->redraw();
+            }
+        } catch (...) {
+            opLog("HoverMenuBar::s_trackHoverCb: swallowed exception");
         }
-        int rx = Fl::event_x_root();
-        int ry = Fl::event_y_root();
-        int idx = self->itemIndexAt(rx - wx, ry - wy);
-        int hl;
-        if (idx >= 0) {
-            hl = idx;
-        } else if (ry >= wy + self->y() && ry < wy + self->y() + self->h()) {
-            hl = -1;                  // on the bar but between items
-        } else {
-            hl = self->m_highlight;   // over the popup -> keep open item
-        }
-        if (hl != self->m_highlight) {
-            self->m_highlight = hl;
-            self->redraw();
-        }
-        Fl::repeat_timeout(0.03, s_trackHoverCb, self);
+        if (self->m_menuOpen)
+            Fl::repeat_timeout(0.03, s_trackHoverCb, self);
     }
 
     int  m_highlight = -1;   // item index highlighted while a menu is open

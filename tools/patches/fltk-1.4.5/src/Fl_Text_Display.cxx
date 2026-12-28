@@ -90,13 +90,15 @@ static const int PECIA_BLANK_ROWS_PAST_END = 3;
  i.e. mTopLineNum = mNBufferLines + 2 + K - mNVisibleLines.
 
  ★ mNBufferLines is NOT stable within one display_needs_recalc() pass. In
-   continuous-wrap mode every scroll re-runs count_lines() over the buffer and
-   the trailing blank lines are only counted once the view reaches them, so the
+   continuous-wrap mode every real text edit (V-55: mPeciaWrapTextDirty) and
+   every effective width change re-runs count_lines() over the buffer, and the
+   trailing blank lines are only counted once the view reaches them, so the
    counter grows as you scroll towards the end (measured on qw.md: 552 -> 554
-   -> 556). Recomputing the limit in two different places therefore yields two
-   different numbers, and the maximum the scrollbar advertises ends up larger
-   than the top line the viewport can actually be scrolled to -- which is
-   exactly the "thumb stops short of the end of its track" symptom.
+   -> 556). Pure scrolling never recomputes it. Recomputing the limit in two
+   different places therefore yields two different numbers, and the maximum
+   the scrollbar advertises ends up larger than the top line the viewport can
+   actually be scrolled to -- which is exactly the "thumb stops short of the
+   end of its track" symptom.
 
    So all three sites use ONE formula: scroll_() (the function that actually
    clamps the top line) records the value it applied in this instance's
@@ -230,6 +232,7 @@ Fl_Text_Display::Fl_Text_Display(int X, int Y, int W, int H, const char* l)
   mPeciaRawLineCount = 0;
   mPeciaRawLineCountValid = false;
   mPeciaWrappedLayoutWidth = -1;
+  mPeciaWrapTextDirty = false;
   mPeciaLineIndexValid = false;
   mPeciaLineIndexBuildCount = 0;
   mPeciaLineIndexUpdateCount = 0;
@@ -641,7 +644,10 @@ bool Fl_Text_Display::peciaAsciiMonoWidth(const char *lineText, int lineLen,
   for (int i = 0; i < lineLen; ++i) {
     const unsigned char c = static_cast<unsigned char>(lineText[i]);
     if (c == '\t') { hasTab = true; continue; }
-    if (c == '\r' || c == '\n') continue;
+    // V-62: native string_width counts CR as one cell on some monospace
+    // fonts (Cascadia Mono/Code), so CRLF lines must use the native path.
+    if (c == '\r') return false;
+    if (c == '\n') continue;
     if (c < 0x20 || c > 0x7E) return false;   // non-ASCII/control -> native path
   }
   int cellWidth = 0;
@@ -739,31 +745,43 @@ void Fl_Text_Display::peciaInvalidateWrapLineIndex() const {
   mPeciaWrapLineIndex.clear();
 }
 
-void Fl_Text_Display::peciaBuildWrapLineIndex() const {
-  mPeciaWrapLineIndex.clear();
-  mPeciaWrapLineIndexValid = false;
-  if (!mContinuousWrap || !mBuffer) return;
+void Fl_Text_Display::peciaBuildWrapLineIndex(int targetLine) const {
+  if (!mContinuousWrap || !mBuffer) {
+    mPeciaWrapLineIndex.clear();
+    mPeciaWrapLineIndexValid = false;
+    return;
+  }
   const int wrapStep = 64;
-  mPeciaWrapLineIndex.push_back({ 1, 0 });
+  if (!mPeciaWrapLineIndexValid) {
+    // Invalidated by an edit: start fresh, but only build as far as needed.
+    mPeciaWrapLineIndex.clear();
+    mPeciaWrapLineIndex.push_back({ 1, 0 });
+    mPeciaWrapLineIndexValid = true;
+    ++mPeciaWrapIndexBuildCount;
+  }
   const int totalRows = mNBufferLines + 1;
   const int bufLen = mBuffer->length();
+  int limitRow = totalRows;
+  if (targetLine > 0) {
+    const int want = targetLine + 2 * wrapStep;
+    limitRow = want < totalRows ? want : totalRows;
+  }
   Fl_Text_Display *self = const_cast<Fl_Text_Display*>(this);
-  int row = 1;
-  int offset = 0;
-  while (row + wrapStep <= totalRows) {
+  int row = mPeciaWrapLineIndex.back().line;
+  int offset = mPeciaWrapLineIndex.back().offset;
+  while (row + wrapStep <= limitRow) {
     const int next = self->skip_lines(offset, wrapStep, true);
     if (next <= offset || next > bufLen) break;
     row += wrapStep;
     offset = next;
     mPeciaWrapLineIndex.push_back({ row, offset });
   }
-  mPeciaWrapLineIndexValid = true;
-  ++mPeciaWrapIndexBuildCount;
 }
 
 bool Fl_Text_Display::peciaWrapLineStartFromIndex(int line, int &offset) const {
   if (!mBuffer || !mContinuousWrap || line < 1) return false;
-  if (!mPeciaWrapLineIndexValid) peciaBuildWrapLineIndex();
+  if (!mPeciaWrapLineIndexValid || line > mPeciaWrapLineIndex.back().line)
+    peciaBuildWrapLineIndex(line);
   if (!mPeciaWrapLineIndexValid || mPeciaWrapLineIndex.empty()) return false;
   size_t lo = 0, hi = mPeciaWrapLineIndex.size();
   while (lo + 1 < hi) {
@@ -856,8 +874,12 @@ void Fl_Text_Display::peciaUpdateLineIndex(int pos, int nInserted, int nDeleted,
       // extends this line; a deletion there makes the next byte its start.
       newLine = cp.line;
       newOffset = cp.offset;
-    } else if (cp.offset < deleteEnd) {
-      continue;   // checkpoint start was deleted
+    } else if (cp.offset < deleteEnd || (nDeleted > 0 && cp.offset == deleteEnd)) {
+      // V-58: a checkpoint sitting exactly at deleteEnd was the first byte of
+      // the line AFTER a deleted newline. Once that newline is gone it is no
+      // longer a line start, so drop it and let the gap-filling loop below
+      // rebuild an accurate checkpoint.
+      continue;   // checkpoint start was deleted or merged into prior line
     } else {
       newLine = cp.line + lineDelta;
       newOffset = cp.offset + charDelta;
@@ -1029,14 +1051,20 @@ void Fl_Text_Display::recalc_display() {
        text width actually changed since the last successful layout. The old
        local oldTAWidth started at -1 on every recalc, so vertical scrolling
        rescanned from mFirstChar to EOF on every drag event. */
-    if (mContinuousWrap && !mWrapMarginPix && text_area.w != mPeciaWrappedLayoutWidth) {
+    if (mContinuousWrap && !mWrapMarginPix &&
+        (text_area.w != mPeciaWrappedLayoutWidth || mPeciaWrapTextDirty)) {
       ++mPeciaWrapLayoutRecomputeCount;
       int oldFirstChar = mFirstChar;
       mFirstChar = line_start(mFirstChar);
       mTopLineNum = count_lines(0, mFirstChar, true)+1;
-      mNBufferLines = mTopLineNum-1 + count_lines(mFirstChar, buffer()->length(), true);
+      /* PATCH (Pecia): full-buffer counts must be exact (see count_lines());
+         estimate_lines() undercounts mixed CJK/CRLF/Tab wrap rows above 16 KB
+         and leaves the document end unreachable (V-55 二次缺陷). This branch
+         only runs on a text edit or effective width change. */
+      mNBufferLines = count_lines(0, buffer()->length(), true);
       absolute_top_line_number(oldFirstChar);
       mPeciaWrappedLayoutWidth = text_area.w;
+      mPeciaWrapTextDirty = false;
 #ifdef DEBUG2
       printf("    mNBufferLines=%d\n", mNBufferLines);
 #endif // DEBUG2
@@ -1975,7 +2003,11 @@ int Fl_Text_Display::count_lines(int startPos, int endPos,
    text display sometimes jumps 2 or 3 lines instead of 1, but the overall
    buffer stays intact as well as the scroll position.
    */
-  if (buffer()->length() > 16384) {
+  /* PATCH (Pecia): a whole-buffer query drives the scrollbar limit and must
+     use exact wrapped_line_counter(); estimate_lines() drifts on mixed
+     CJK/CRLF/Tab text above 16 KB. Partial-range queries keep the fast path. */
+  if (buffer()->length() > 16384 &&
+      !(startPos == 0 && endPos == buffer()->length())) {
     // Optimized line counting
     int nLines = 0;
     int firstVisibleChar = buffer()->rewind_lines(mFirstChar, 3);
@@ -2280,8 +2312,13 @@ void Fl_Text_Display::buffer_modified_cb( int pos, int nInserted, int nDeleted,
   /* buffer modification cancels vertical cursor motion column */
   if ( nInserted != 0 || nDeleted != 0 )
     textD->mCursorPreferredXPos = -1;
-  if (nInserted != 0 || nDeleted != 0)
+  if (nInserted != 0 || nDeleted != 0) {
     textD->peciaInvalidateTextCaches();
+    // V-55: mark wrapped line count dirty; the next recalc_display() (driven
+    // by display_needs_recalc() below) recomputes mNBufferLines with the
+    // upstream count_lines() pass, clearing CJK incremental drift.
+    textD->mPeciaWrapTextDirty = true;
+  }
 
   /* Count the number of lines inserted and deleted, and in the case
    of continuous wrap mode, how much has changed */
@@ -3388,9 +3425,11 @@ void Fl_Text_Display::offset_line_starts( int newTopLineNum ) {
    lineStarts array) */
   lastLineNum = oldTopLineNum + nVisLines - 1;
   int peciaIndexedOffset = 0;
-  if (peciaLineStartFromIndex(newTopLineNum, peciaIndexedOffset)) {
-    // PATCH (Pecia): checkpoint lookup + bounded scan (P1). Avoids the
-    // byte-proportional skip_lines/rewind_lines chain below on large jumps.
+  // PATCH (Pecia): checkpoint lookup + bounded scan (P1). V-59: only use it
+  // for jumps beyond one viewport of lineStarts; small 1-line scrolls must
+  // keep the native O(1) lineStarts[] shift path instead of rescanning bytes.
+  if ((lineDelta <= -nVisLines || lineDelta >= nVisLines) &&
+      peciaLineStartFromIndex(newTopLineNum, peciaIndexedOffset)) {
     mFirstChar = peciaIndexedOffset;
   } else if ( newTopLineNum < oldTopLineNum && newTopLineNum < -lineDelta ) {
     mFirstChar = skip_lines( 0, newTopLineNum - 1, true );

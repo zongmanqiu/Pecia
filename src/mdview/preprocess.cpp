@@ -956,18 +956,29 @@ static void strip_remote_style_references(std::string& html)
 
 void sanitizeBrowserHtml(std::string& html)
 {
-    stripHtmlBlock(html, "script");
-    stripHtmlBlock(html, "iframe");
-    stripHtmlBlock(html, "object");
-    stripHtmlBlock(html, "embed");
-    stripHtmlBlock(html, "frame");
-    remove_html_void_tag(html, "base");
-    remove_html_void_tag(html, "link");
-    remove_meta_refresh(html);
-    strip_remote_style_references(html);
-    strip_remote_inline_styles(html);
-    stripEventHandlers(html);
-    neutralizeScriptUrls(html);
+    // 旧 #1: 单次按固定顺序净化存在「删除拼接复活」向量 —— 先剥 <script>
+    // 后删 CSS @import/远程 url() 时，删掉的片段可能把原本被拆开的
+    // <scr + ipt> 重新拼成 <script>，而后面不再复查 script；反过来按其它
+    // 顺序也可能有别的组合向量（属性改写同样会改变标签文本）。因此迭代
+    // 净化到字符串不再变化（固定点）才退出，正常文档一轮即稳定，上限 8 轮
+    // 兜底防止任何意外振荡。
+    for (int round = 0; round < 8; ++round)
+    {
+        const std::string before = html;
+        stripHtmlBlock(html, "script");
+        stripHtmlBlock(html, "iframe");
+        stripHtmlBlock(html, "object");
+        stripHtmlBlock(html, "embed");
+        stripHtmlBlock(html, "frame");
+        remove_html_void_tag(html, "base");
+        remove_html_void_tag(html, "link");
+        remove_meta_refresh(html);
+        strip_remote_style_references(html);
+        strip_remote_inline_styles(html);
+        stripEventHandlers(html);
+        neutralizeScriptUrls(html);
+        if (html == before) break;
+    }
 }
 
 static const std::unordered_map<std::string, std::string>& emoji_map()
@@ -1044,28 +1055,36 @@ static bool is_at_line_start(const std::string& text, size_t pos)
     return true;
 }
 
-// Fenced code-block ranges ("```" ... "```", including the fences). Content
-// inside these must be treated as literal: emoji shorthand and $$ formulas
-// should NOT be substituted there (it would corrupt code samples).
+// Fenced code-block ranges ("```" ... "```" or "~~~" ... "~~~", including the
+// fences). Content inside these must be treated as literal: emoji shorthand and
+// $$ formulas should NOT be substituted there (it would corrupt code samples).
 // Only fences at line start count (CommonMark: up to 3 spaces indent).
 static std::vector<std::pair<size_t, size_t>> find_fenced_ranges(const std::string& text)
 {
     std::vector<std::pair<size_t, size_t>> ranges;
     size_t i = 0;
     while (i < text.size()) {
-        size_t open = text.find("```", i);
-        if (open == std::string::npos) break;
-        if (!is_at_line_start(text, open)) { i = open + 3; continue; }
-        // closing fence must also be at line start
-        size_t close = std::string::npos;
-        size_t j = open + 3;
-        while ((j = text.find("```", j)) != std::string::npos) {
-            if (is_at_line_start(text, j)) { close = j; break; }
-            j += 3;
+        const char ch = text[i];
+        if (ch != '`' && ch != '~') { ++i; continue; }
+        size_t openEnd = i;
+        while (openEnd < text.size() && text[openEnd] == ch) ++openEnd;
+        const size_t openLen = openEnd - i;
+        if (openLen < 3 || !is_at_line_start(text, i)) { i = openEnd; continue; }
+        // closing fence: same char, at least as long, at line start
+        size_t close = std::string::npos, closeEnd = std::string::npos;
+        size_t j = openEnd;
+        while (j < text.size()) {
+            if (text[j] != ch) { ++j; continue; }
+            size_t runEnd = j;
+            while (runEnd < text.size() && text[runEnd] == ch) ++runEnd;
+            if (runEnd - j >= openLen && is_at_line_start(text, j)) {
+                close = j; closeEnd = runEnd; break;
+            }
+            j = runEnd;
         }
         if (close == std::string::npos) break;   // unterminated fence: ignore rest
-        ranges.push_back({open, close + 3});     // inclusive of closing fence
-        i = close + 3;
+        ranges.push_back({i, closeEnd});         // inclusive of closing fence
+        i = closeEnd;
     }
     return ranges;
 }
@@ -1089,6 +1108,20 @@ static bool in_any_fence(const std::vector<std::pair<size_t, size_t>>& r,
         else                         return true;
     }
     return false;
+}
+
+// Start of the first fenced range after pos (npos if none). Used to keep a
+// $$ formula from closing on a fence line or spanning across a code block.
+static size_t next_fence_start(const std::vector<std::pair<size_t, size_t>>& r,
+                               size_t pos)
+{
+    size_t lo = 0, hi = r.size();
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (r[mid].second <= pos) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo < r.size() ? r[lo].first : std::string::npos;
 }
 
 static std::string replace_emoji(const std::string& text,
@@ -1117,6 +1150,378 @@ static std::string replace_emoji(const std::string& text,
     }
     return result;
 }
+// ---------------------------------------------------------------------------
+// Shared Markdown preprocessing / heading collection (V-12 / V-13)
+// ---------------------------------------------------------------------------
+
+static const unsigned kPeciaMdFlags =
+    MD_FLAG_TABLES | MD_FLAG_PERMISSIVEAUTOLINKS | MD_FLAG_TASKLISTS |
+    MD_FLAG_STRIKETHROUGH | MD_FLAG_SUPERSCRIPTS | MD_FLAG_SUBSCRIPTS |
+    MD_FLAG_HIGHLIGHT | MD_FLAG_FOOTNOTES | MD_FLAG_ADMONITIONS;
+
+// 把 [begin,end) 替换为空格（保留 CR/LF），用于在不改变行号与字节偏移的
+// 前提下屏蔽占位文本（extractOutlineHeadings 的行号依赖原文偏移）。
+static void blank_range_preserving_lines(std::string& text, size_t begin, size_t end)
+{
+    if (begin > text.size()) return;
+    if (end > text.size()) end = text.size();
+    for (size_t i = begin; i < end; ++i)
+        if (text[i] != '\n' && text[i] != '\r') text[i] = ' ';
+}
+
+// V-13: 屏蔽正文里的 [TOC] / <!-- TOC --> 占位文本，但只处理非代码区间：
+// 围栏代码块（```...```）与行内代码（`...`）里的字面量是示例内容，必须
+// 原样保留。用空格屏蔽而不是删除，保持行号与字节偏移不变。
+static void blank_toc_markers(std::string& md)
+{
+    const std::vector<std::pair<size_t, size_t>> fences = find_fenced_ranges(md);
+    size_t i = 0;
+    size_t fenceIdx = 0;
+    while (i < md.size())
+    {
+        while (fenceIdx < fences.size() && fences[fenceIdx].second <= i) ++fenceIdx;
+        if (fenceIdx < fences.size() &&
+            i >= fences[fenceIdx].first && i < fences[fenceIdx].second)
+        {
+            i = fences[fenceIdx].second;
+            continue;
+        }
+        if (md[i] == '`')
+        {
+            size_t run = 0;
+            while (i + run < md.size() && md[i + run] == '`') ++run;
+            size_t closeAt = std::string::npos;
+            size_t j = i + run;
+            while (j < md.size())
+            {
+                const size_t bt = md.find('`', j);
+                if (bt == std::string::npos) break;
+                size_t r2 = 0;
+                while (bt + r2 < md.size() && md[bt + r2] == '`') ++r2;
+                if (r2 == run) { closeAt = bt; break; }
+                j = bt + r2;
+            }
+            if (closeAt != std::string::npos)
+            {
+                i = closeAt + run;
+                continue;
+            }
+            i += run;
+            continue;
+        }
+        if (md.compare(i, 12, "<!-- TOC -->") == 0)
+        {
+            blank_range_preserving_lines(md, i, i + 12);
+            i += 12;
+            continue;
+        }
+        if (md.compare(i, 5, "[TOC]") == 0)
+        {
+            blank_range_preserving_lines(md, i, i + 5);
+            i += 5;
+            continue;
+        }
+        ++i;
+    }
+}
+
+// 单一标题来源：md_to_html 注入 toc-N 与 extractOutlineHeadings 都走这里，
+// 两边编号/文本判定完全同源（原生 HTML <hN> 不是 MD_BLOCK_H，两边都不计入；
+// 纯图片标题的 alt 文本由 md4c 以文本回调送出，两边都按同一文本判定）。
+struct CollectedHeading {
+    int level = 0;
+    std::string text;
+    int line = 0;
+};
+
+struct MarkdownCollectCtx {
+    std::vector<CollectedHeading>* headings = nullptr;
+    std::vector<std::string>* rawHtmlBlocks = nullptr;
+    bool inHeading = false;
+    unsigned level = 0;
+    std::string headingText;
+    const char* src = nullptr;
+    size_t scanned = 0;
+    int curLine = 1;
+    bool haveLine = false;
+    int headingLine = 0;
+    bool inHtmlBlock = false;
+    std::string htmlBlock;
+};
+
+static int mc_enter_block(MD_BLOCKTYPE type, void* detail, void* userdata)
+{
+    auto* c = static_cast<MarkdownCollectCtx*>(userdata);
+    if (type == MD_BLOCK_H && detail)
+    {
+        c->inHeading = true;
+        c->level = static_cast<const MD_BLOCK_H_DETAIL*>(detail)->level;
+        c->headingText.clear();
+        c->haveLine = false;
+        c->headingLine = 0;
+    }
+    else if (type == MD_BLOCK_HTML)
+    {
+        c->inHtmlBlock = true;
+        c->htmlBlock.clear();
+    }
+    return 0;
+}
+
+static int mc_leave_block(MD_BLOCKTYPE type, void*, void* userdata)
+{
+    auto* c = static_cast<MarkdownCollectCtx*>(userdata);
+    if (type == MD_BLOCK_H && c->inHeading)
+    {
+        c->inHeading = false;
+        const size_t first = c->headingText.find_first_not_of(" \t\r\n");
+        if (first != std::string::npos)
+        {
+            const size_t last = c->headingText.find_last_not_of(" \t\r\n");
+            CollectedHeading h;
+            h.level = (int)c->level;
+            h.text = c->headingText.substr(first, last - first + 1);
+            h.line = c->headingLine;
+            if (c->headings) c->headings->push_back(std::move(h));
+        }
+    }
+    else if (type == MD_BLOCK_HTML && c->inHtmlBlock)
+    {
+        c->inHtmlBlock = false;
+        if (c->rawHtmlBlocks && !c->htmlBlock.empty())
+            c->rawHtmlBlocks->push_back(c->htmlBlock);
+        c->htmlBlock.clear();
+    }
+    return 0;
+}
+
+static int mc_text(MD_TEXTTYPE type, const MD_CHAR* text, MD_SIZE size, void* userdata)
+{
+    auto* c = static_cast<MarkdownCollectCtx*>(userdata);
+    if (c->inHtmlBlock)
+    {
+        // 原样 HTML 块内容：md4c-html 也是 verbatim 输出，收集后可在生成的
+        // body_html 中定位并跳过这些区间里的 <hN>（V-12）。
+        if (type == MD_TEXT_HTML || type == MD_TEXT_NORMAL || type == MD_TEXT_NULLCHAR)
+            c->htmlBlock.append(text, size);
+        return 0;
+    }
+    if (!c->inHeading) return 0;
+    // 首个文本回调指针定位标题所在行：text 指向原文内部，指针差即偏移。
+    if (!c->haveLine && c->src && text >= c->src)
+    {
+        const size_t off = static_cast<size_t>(text - c->src);
+        if (off >= c->scanned)
+        {
+            for (size_t i = c->scanned; i < off; ++i)
+                if (c->src[i] == '\n') ++c->curLine;
+            c->scanned = off;
+        }
+        c->haveLine = true;
+        c->headingLine = c->curLine;
+    }
+    switch (type)
+    {
+    case MD_TEXT_NORMAL:
+    case MD_TEXT_CODE:
+    case MD_TEXT_LATEXMATH:
+    case MD_TEXT_NULLCHAR:
+        c->headingText.append(text, size);
+        break;
+    case MD_TEXT_ENTITY:
+    {
+        const std::string ent(text, size);
+        if      (ent == "&amp;")  c->headingText.push_back('&');
+        else if (ent == "&lt;")   c->headingText.push_back('<');
+        else if (ent == "&gt;")   c->headingText.push_back('>');
+        else if (ent == "&quot;") c->headingText.push_back('"');
+        else if (ent == "&#39;")  c->headingText.push_back('\'');
+        else if (ent == "&nbsp;") c->headingText.push_back(' ');
+        else                      c->headingText += ent;
+        break;
+    }
+    case MD_TEXT_BR:
+    case MD_TEXT_SOFTBR:
+        c->headingText.push_back(' ');
+        break;
+    default:
+        break;
+    }
+    return 0;
+}
+
+static int mc_noop_span(MD_SPANTYPE, void*, void*) { return 0; }
+static void mc_noop_log(const char*, void*) {}
+
+static void collect_markdown_headings(const std::string& md,
+                                      std::vector<CollectedHeading>& out,
+                                      std::vector<std::string>* rawHtmlBlocks)
+{
+    out.clear();
+    MarkdownCollectCtx ctx;
+    ctx.headings = &out;
+    ctx.rawHtmlBlocks = rawHtmlBlocks;
+    ctx.src = md.data();
+    MD_PARSER parser{};
+    parser.abi_version = 0;
+    parser.flags = kPeciaMdFlags;
+    parser.enter_block = mc_enter_block;
+    parser.leave_block = mc_leave_block;
+    // span 回调必须非 NULL（md4c.c 直接调用，无空指针保护）。
+    parser.enter_span = mc_noop_span;
+    parser.leave_span = mc_noop_span;
+    parser.text = mc_text;
+    parser.debug_log = mc_noop_log;
+    parser.syntax = nullptr;
+    md_parse(md.data(), (MD_SIZE)md.size(), &parser, &ctx);
+}
+
+// 在生成的 body_html 中给 Markdown 标题（且仅给 Markdown 标题）注入 toc-N。
+// `headings` 来自同一个 md 的 md4c 收集器；`rawHtmlBlocks` 是 md4c 原样输出
+// 的 HTML 块内容，先在 body_html 中定位这些区间并跳过，避免给原生 HTML
+// <hN> 编号/改写 id（两路径编号一致）。属性解析跳过引号内 '>'，按属性名
+// 边界匹配 id（不把 data-id 当 id）。
+static void inject_heading_ids(std::string& body_html,
+                               const std::vector<CollectedHeading>& headings,
+                               const std::vector<std::string>& rawHtmlBlocks)
+{
+    if (!headings.empty())
+    {
+        std::vector<std::pair<size_t, size_t>> rawRanges;
+        size_t searchFrom = 0;
+        for (const std::string& raw : rawHtmlBlocks)
+        {
+            if (raw.empty()) continue;
+            const size_t at = body_html.find(raw, searchFrom);
+            if (at == std::string::npos) continue;
+            rawRanges.push_back({at, at + raw.size()});
+            searchFrom = at + raw.size();
+        }
+
+        std::string out;
+        out.reserve(body_html.size() + headings.size() * 24);
+        size_t copied = 0;
+        size_t sp = 0;
+        size_t rawIdx = 0;
+        size_t headingIdx = 0;
+        while (sp < body_html.size() && headingIdx < headings.size())
+        {
+            const size_t p = body_html.find('<', sp);
+            if (p == std::string::npos) break;
+            while (rawIdx < rawRanges.size() && rawRanges[rawIdx].second <= p) ++rawIdx;
+            if (rawIdx < rawRanges.size() && p >= rawRanges[rawIdx].first)
+            {
+                sp = rawRanges[rawIdx].second;
+                continue;
+            }
+            // md4c-html 的块级标题总是从输出行首开始；行内原生 HTML
+            // （如段落里的 <h2> 片段）不在此列，避免被误当成 Markdown 标题。
+            if (p > 0 && body_html[p - 1] != '\n') { sp = p + 1; continue; }
+            if (p + 3 >= body_html.size()) break;
+            const char hc = body_html[p + 1];
+            if (hc != 'h' && hc != 'H') { sp = p + 1; continue; }
+            const char lc = body_html[p + 2];
+            if (lc < '1' || lc > '6') { sp = p + 1; continue; }
+            const char sep = body_html[p + 3];
+            if (!(sep == '>' || sep == '/' || html_attr_sep((unsigned char)sep)))
+            {
+                sp = p + 1;
+                continue;
+            }
+            const int level = lc - '0';
+            const size_t te = tag_end(body_html, p);
+            if (te == std::string::npos) break;
+            if (level != headings[headingIdx].level)
+            {
+                sp = te + 1;
+                continue;
+            }
+
+            // 只认属性名恰好为 id（大小写不敏感）的属性；引号内 '>' 不切坏。
+            size_t idValStart = std::string::npos;
+            size_t idValEnd = std::string::npos;
+            bool idSeen = false;
+            bool malformed = false;
+            size_t q = p + 3;
+            while (q < te)
+            {
+                while (q < te && (html_attr_sep((unsigned char)body_html[q]) ||
+                                  body_html[q] == '/')) ++q;
+                if (q >= te) break;
+                const size_t ns = q;
+                while (q < te && (isalnum((unsigned char)body_html[q]) ||
+                                  body_html[q] == '_' || body_html[q] == '-' ||
+                                  body_html[q] == ':')) ++q;
+                if (q == ns) { ++q; continue; }
+                const size_t ne = q;
+                size_t eq = q;
+                while (eq < te && html_attr_sep((unsigned char)body_html[eq])) ++eq;
+                if (eq >= te || body_html[eq] != '=') continue;
+                size_t v = eq + 1;
+                while (v < te && html_attr_sep((unsigned char)body_html[v])) ++v;
+                if (v >= te) break;
+                size_t vs, ve;
+                if (body_html[v] == '"' || body_html[v] == '\'')
+                {
+                    const char quote = body_html[v];
+                    vs = v + 1;
+                    const size_t close = body_html.find(quote, vs);
+                    if (close == std::string::npos || close >= te)
+                    {
+                        if (ne - ns == 2 &&
+                            (body_html[ns] == 'i' || body_html[ns] == 'I') &&
+                            (body_html[ns + 1] == 'd' || body_html[ns + 1] == 'D'))
+                        {
+                            idSeen = true;
+                            malformed = true;
+                        }
+                        break;
+                    }
+                    ve = close;
+                    q = ve + 1;
+                }
+                else
+                {
+                    vs = v;
+                    ve = vs;
+                    while (ve < te && !html_attr_sep((unsigned char)body_html[ve]) &&
+                           body_html[ve] != '>') ++ve;
+                    q = ve;
+                }
+                if (ne - ns == 2 &&
+                    (body_html[ns] == 'i' || body_html[ns] == 'I') &&
+                    (body_html[ns + 1] == 'd' || body_html[ns + 1] == 'D'))
+                {
+                    idSeen = true;
+                    idValStart = vs;
+                    idValEnd = ve;
+                    break;
+                }
+            }
+
+            const std::string id_val = "toc-" + std::to_string(headingIdx);
+            if (idValStart != std::string::npos && idValEnd != std::string::npos)
+            {
+                out.append(body_html, copied, idValStart - copied);
+                out += id_val;
+                copied = idValEnd;
+            }
+            else if (!idSeen && !malformed)
+            {
+                out.append(body_html, copied, te - copied);
+                out += " id=\"";
+                out += id_val;
+                out += '"';
+                copied = te;
+            }
+            ++headingIdx;
+            sp = te + 1;
+        }
+        out.append(body_html, copied, body_html.size() - copied);
+        body_html.swap(out);
+    }
+}
+
 static std::atomic<unsigned long long> g_fileSeq{0};
 
 /* 把 RGBA 位图写入 PNG 文件（stb_image_write，stride 须为 w*4）。
@@ -1188,14 +1593,31 @@ static void run_parallel(size_t n, Fn&& fn)
     std::atomic<size_t> next{0};
     std::vector<std::thread> pool;
     pool.reserve(nt);
-    for (size_t t = 0; t < nt; t++) {
-        pool.emplace_back([&]() {
-            for (;;) {
-                size_t idx = next.fetch_add(1);
-                if (idx >= n) break;
-                fn(idx);
-            }
-        });
+    try {
+        for (size_t t = 0; t < nt; t++) {
+            pool.emplace_back([&]() {
+                try {
+                    for (;;) {
+                        size_t idx = next.fetch_add(1);
+                        if (idx >= n) break;
+                        fn(idx);
+                    }
+                } catch (...) {
+                    // V-45: an exception escaping a std::thread calls
+                    // std::terminate; swallow it and let the caller's
+                    // results show the failed item instead.
+                }
+            });
+        }
+    } catch (...) {
+        // V-45: thread creation failed (system_error/bad_alloc). Stop handing
+        // out work and join the started workers before returning; otherwise
+        // ~vector<std::thread> would terminate on a joinable thread.
+        next.store(n);
+        for (auto& th : pool) {
+            if (th.joinable()) th.join();
+        }
+        return;
     }
     for (auto& th : pool) th.join();
 }
@@ -1379,16 +1801,14 @@ std::string md_to_html(const std::string& markdown, const std::string& build_dir
     std::string md = replace_emoji(markdown, fences0);
     pp.mark("emoji");
 
-    // 0b. 移除 [TOC] / <!-- TOC --> 占位文本。这必须在 md4c 解析之前
+    // 0b. 屏蔽 [TOC] / <!-- TOC --> 占位文本。这必须在 md4c 解析之前
     // 完成：原实现把它放在生成 HTML 之后，对 md 的修改已经不会进入
     // body_html，页面上仍出现 [TOC] 文字（无效修复，已修正）。
+    // V-13: 只处理非代码区间（围栏代码块/行内代码里的 [TOC] 是示例内容，
+    // 必须保留），且用空格屏蔽保持行号/字节偏移稳定。
     // 目录本身由预览工具条的目录按钮（可折叠侧栏）提供，标题列表经
     // md_to_html 的 headings 出参返回给 UI 层。
-    {
-        size_t p;
-        while ((p = md.find("[TOC]")) != std::string::npos) md.replace(p, 5, "");
-        while ((p = md.find("<!-- TOC -->")) != std::string::npos) md.replace(p, 12, "");
-    }
+    blank_toc_markers(md);
 
     // emoji 替换会改变代码块之外文本的字节长度，使 fences0 在 md 上失准；
     // 对处理后的 md 重新定位 fenced 范围，供下面的 $$ 提取使用。
@@ -1402,8 +1822,11 @@ std::string md_to_html(const std::string& markdown, const std::string& build_dir
     size_t pos = 0;
     while ((pos = md.find("$$", pos)) != std::string::npos) {
         if (in_any_fence(fences, pos)) { pos += 2; continue; }
+        // A closing $$ inside a code fence (e.g. "/end $$") must not close an
+        // outer unmatched $$, nor may a formula span across a fence.
+        const size_t fenceStart = next_fence_start(fences, pos);
         size_t end = md.find("$$", pos + 2);
-        if (end == std::string::npos) break;
+        if (end == std::string::npos || end >= fenceStart) break;
         std::string formula = md.substr(pos + 2, end - pos - 2);
         while (!formula.empty() && (formula.front() == '\n' || formula.front() == ' '))
             formula.erase(formula.begin());
@@ -1431,12 +1854,17 @@ std::string md_to_html(const std::string& markdown, const std::string& build_dir
         }
         formulas.push_back({formula, !isInline});
         std::string placeholder = "\xFF\xFE_FORMULA_" + std::to_string(formulas.size()) + "_\xFF\xFE";
-        md.replace(pos, end - pos + 2, placeholder);
+        // V-13: 块级公式占位符前后强制空行，保持独立段落边界（否则紧跟
+        // 下一行的 --- / === 会被 md4c 吞成 setext 标题，把占位符字节塞进
+        // TOC 并毁掉分隔线）。行内公式保持内联。
+        std::string replacement = isInline ? placeholder
+                                           : ("\n\n" + placeholder + "\n\n");
+        md.replace(pos, end - pos + 2, replacement);
         // The document bytes after the placeholder moved; the fenced ranges
         // must be re-derived from the CURRENT md before the next fence test
         // (a stale list lets a code-block $$ pass as ordinary text).
         fences = find_fenced_ranges(md);
-        pos += placeholder.size();
+        pos += replacement.size();
     }
 
     // 1b. 提取 ```math / ```katex / ```latex 代码块公式
@@ -1466,8 +1894,10 @@ std::string md_to_html(const std::string& markdown, const std::string& build_dir
             if (formula.empty()) { md.erase(start, end + 3 - start); continue; }
             formulas.push_back({formula, true});   // 代码块公式恒为块级
             std::string ph = "\xFF\xFE_FORMULA_" + std::to_string(formulas.size()) + "_\xFF\xFE";
-            md.replace(start, end + 3 - start, ph);
-            pos = start + ph.size();
+            // V-13: 块级占位符前后留空行，避免与相邻行合成 setext 标题。
+            std::string replacement = "\n\n" + ph + "\n\n";
+            md.replace(start, end + 3 - start, replacement);
+            pos = start + replacement.size();
         }
     }
 
@@ -1491,19 +1921,25 @@ std::string md_to_html(const std::string& markdown, const std::string& build_dir
         std::string content = md.substr(cs, end - cs);
         mermaid_blocks.push_back(content);
         std::string ph = "\xFF\xFE_MERMAID_" + std::to_string(mermaid_blocks.size()) + "_\xFF\xFE";
-        md.replace(start, end + 3 - start, ph);
-        pos = start + ph.size();
+        // V-13: 块级 mermaid 占位符独立成段（前后空行），不再与 --- 吞成标题。
+        std::string replacement = "\n\n" + ph + "\n\n";
+        md.replace(start, end + 3 - start, replacement);
+        pos = start + replacement.size();
     }
 
     // 2. md4c 解析
     pp.mark("formula+mermaid extract");
+    // V-12: 标题列表与编号统一以 md4c 块回调为唯一来源（与
+    // extractOutlineHeadings 共用 collect_markdown_headings）；rawHtmlBlocks
+    // 用于在 body_html 中识别/跳过原样输出的 HTML 块（其 <hN> 不计入编号）。
+    std::vector<CollectedHeading> collectedHeadings;
+    std::vector<std::string> rawHtmlBlocks;
+    collect_markdown_headings(md, collectedHeadings, &rawHtmlBlocks);
     std::string body_html;
     int ret = md_html(
         md.data(), (MD_SIZE)md.size(),
         &collect_html, &body_html,
-        MD_FLAG_TABLES | MD_FLAG_PERMISSIVEAUTOLINKS | MD_FLAG_TASKLISTS | MD_FLAG_STRIKETHROUGH
-        | MD_FLAG_SUPERSCRIPTS | MD_FLAG_SUBSCRIPTS
-        | MD_FLAG_HIGHLIGHT | MD_FLAG_FOOTNOTES | MD_FLAG_ADMONITIONS,
+        kPeciaMdFlags,
         0
     );
     if (ret == -1)
@@ -1533,134 +1969,23 @@ std::string md_to_html(const std::string& markdown, const std::string& build_dir
         }
     }
 
-    // 4. 从 HTML 提取标题并注入 id 属性（用于锚点跳转）
+    // 4. 注入标题 id 属性（用于锚点跳转，编号与大纲同源）
     pp.mark("md4c html");
-    // 直接从 md4c 生成的 HTML 提取标题，避免因代码块中的 # 行或 setext 风格标题（===/---）导致索引错位。
+    // V-12: 不再靠扫描 HTML 文本猜标题（旧实现把原生 HTML <h2> 也算进编号、
+    // 用 find('>') 切坏带引号属性的标签、find("id=\"") 误改写 data-id）。
+    // 这里按同一份 md 的 md4c 块回调结果（collectedHeadings）顺序注入，
+    // 跳过原样 HTML 块里的 <hN>；属性解析按引号/属性边界处理。
+    inject_heading_ids(body_html, collectedHeadings, rawHtmlBlocks);
+    if (headings_out)
     {
-        struct HInfo {
-            size_t tag_start;   // '<hN' 的位置
-            size_t tag_end;     // '>' 的位置
-            int    level;
-            std::string text;
-        };
-        std::vector<HInfo> headings;
-
-        size_t sp = 0;
-        while (sp < body_html.size()) {
-            size_t p = body_html.find("<h", sp);
-            if (p == std::string::npos) break;
-
-            if (p + 3 >= body_html.size()) break;
-            char lc = body_html[p + 2];
-            if (lc < '1' || lc > '6') { sp = p + 2; continue; }
-            int level = lc - '0';
-
-            // '<hN' 后面必须是 '>' 或 ' '（属性），不能是其他字母（如 <header>）
-            char sep = body_html[p + 3];
-            if (sep != '>' && sep != ' ') { sp = p + 2; continue; }
-
-            size_t te = body_html.find('>', p);
-            if (te == std::string::npos) break;
-
-            std::string close_tag = "</h" + std::to_string(level) + ">";
-            size_t cp = body_html.find(close_tag, te + 1);
-            if (cp == std::string::npos) { sp = te + 1; continue; }
-
-            // 提取标题文本（去除嵌套标签如 <a>、<code> 等）
-            std::string inner = body_html.substr(te + 1, cp - te - 1);
-            std::string text;
-            bool in_tag = false;
-            for (char c : inner) {
-                if (c == '<') in_tag = true;
-                else if (c == '>') in_tag = false;
-                else if (!in_tag) text.push_back(c);
-            }
-            // 解码基本 HTML 实体
-            {
-                size_t ep = 0;
-                while ((ep = text.find('&', ep)) != std::string::npos) {
-                    size_t es = text.find(';', ep);
-                    if (es == std::string::npos) break;
-                    std::string ent = text.substr(ep, es - ep + 1);
-                    if (ent == "&amp;")      text.replace(ep, ent.size(), "&");
-                    else if (ent == "&lt;")  text.replace(ep, ent.size(), "<");
-                    else if (ent == "&gt;")  text.replace(ep, ent.size(), ">");
-                    else if (ent == "&quot;")text.replace(ep, ent.size(), "\"");
-                    else if (ent == "&#39;") text.replace(ep, ent.size(), "'");
-                    else if (ent == "&nbsp;")text.replace(ep, ent.size(), " ");
-                    else { ep = es + 1; continue; }
-                    ep++;
-                }
-            }
-            // 去除首尾空白
-            size_t first = text.find_first_not_of(" \t\n\r");
-            if (first == std::string::npos) {
-                // 空标题，跳过
-                sp = cp + close_tag.size();
-                continue;
-            }
-            size_t last = text.find_last_not_of(" \t\n\r");
-            text = text.substr(first, last - first + 1);
-
-            headings.push_back({p, te, level, text});
-            sp = cp + close_tag.size();
-        }
-
-        // 前向单遍重建：reserve 一次，按文档顺序把「原文片段 + 注入的 id」依次 append。
-        //
-        // 旧实现逆序对整篇 body_html 做 N 次 insert/replace，每次都搬动插入点之后的
-        // 全部字节 —— 5.7 万标题 / 10.3 MB HTML 实测 11834 ms（O(N×长度)）。这里改成
-        // O(总长度) 的单遍扫描，同一文件实测 117 ms（约 100×）。输出与旧实现逐字节一致，
-        // 包括两个分支：
-        //   - 已有 id="…"：替换引号内的值；id_end 缺失时旧实现什么都不做，这里同样不改；
-        //   - 无 id：在 '>' 前插入 ` id="toc-N"`。
-        // 标题按文档顺序扫描得到、彼此不重叠，故可前向累加；id 编号 i 也仍是文档序，
-        // headings_out 直接前向 push 即为文档顺序，不再需要 reverse。
+        for (size_t i = 0; i < collectedHeadings.size(); ++i)
         {
-            std::string out;
-            out.reserve(body_html.size() + headings.size() * 24);
-            size_t copied = 0;   // body_html 中已写入 out 的字节数
-            for (size_t i = 0; i < headings.size(); ++i) {
-                const HInfo &h = headings[i];
-                const std::string id_val = "toc-" + std::to_string(i);
-
-                // 与旧实现一致：从 tag 文本（不含 '>'）里找 id="…
-                const std::string tag = body_html.substr(h.tag_start,
-                                                         h.tag_end - h.tag_start);
-                const size_t id_pos = tag.find("id=\"");
-                if (id_pos != std::string::npos) {
-                    const size_t id_end = tag.find('"', id_pos + 4);
-                    if (id_end != std::string::npos) {
-                        // 替换 [tag_start+id_pos+4, tag_start+id_end) 为 id_val
-                        const size_t a = h.tag_start + id_pos + 4;
-                        const size_t b = h.tag_start + id_end;
-                        out.append(body_html, copied, a - copied);
-                        out += id_val;
-                        copied = b;
-                    }
-                    // id_end == npos：旧实现不改这一处，这里同样跳过
-                } else {
-                    // 在 '>' 前插入 ` id="toc-N"`
-                    out.append(body_html, copied, h.tag_end - copied);
-                    out += " id=\"";
-                    out += id_val;
-                    out += '"';
-                    copied = h.tag_end;
-                }
-
-                if (headings_out) {
-                    PreviewHeading ph;
-                    ph.level = h.level;
-                    ph.text = h.text;
-                    ph.id = id_val;
-                    headings_out->push_back(std::move(ph));
-                }
-            }
-            out.append(body_html, copied, body_html.size() - copied);
-            body_html.swap(out);
+            PreviewHeading ph;
+            ph.level = collectedHeadings[i].level;
+            ph.text = collectedHeadings[i].text;
+            ph.id = "toc-" + std::to_string(i);
+            headings_out->push_back(std::move(ph));
         }
-
-        // 标题锚点 id 已注入（toc-N），供锚点滚动/目录跳转使用
     }
 
     // 3. 渲染公式为 PNG
@@ -2127,134 +2452,29 @@ std::string md_to_html(const std::string& markdown, const std::string& build_dir
 // 拼整页 HTML——面板只是想显示个目录，尤其预览关闭时根本没理由拉起整条
 // 渲染链。这里只调 md_parse 收集 MD_BLOCK_H，成本是一次纯 C 解析。
 //
-// id 规则必须与 md_to_html 的 <hN> 注入逐字一致（按文档顺序 toc-N、跳过
-// 空标题），否则预览开启时大纲点击会跳错锚点。
+// V-12: 与 md_to_html 共用同一个标题收集器 collect_markdown_headings，并且
+// 使用同一套 [TOC] 屏蔽规则（blank_toc_markers），所以锚点编号 toc-N 在
+// 两条路径上逐条一致：空标题/纯图片标题/原生 HTML <hN>/# [TOC] 都不再分叉。
+// 屏蔽用空格保持字节偏移，行号仍是原文行号（1-based）。
 // ---------------------------------------------------------------------------
-namespace {
-
-struct OutlineCtx {
-    std::vector<PreviewHeading>* out = nullptr;
-    bool  inHeading = false;
-    unsigned level = 0;
-    std::string text;
-    // 行号要用"累计扫描"而不是"每行从头数 \n"：后者每个标题都回扫一遍，
-    // 整体退化成 O(N*M)。md4c 的 text 回调给出的是指向原文的指针且按文档
-    // 顺序前移，所以只需从上次扫到的位置继续往前数换行即可，全程 O(N)。
-    const char* src = nullptr;   // 原文起始（用于算指针偏移）
-    size_t scanned = 0;          // 已扫描到的字节下标
-    int    curLine = 1;          // 行号游标（1-based）
-    bool   haveLine = false;     // 当前标题的首个文本是否已定位
-    int    headingLine = 0;
-};
-
-int oe_enter_block(MD_BLOCKTYPE type, void* detail, void* userdata) {
-    auto* c = static_cast<OutlineCtx*>(userdata);
-    if (type == MD_BLOCK_H && detail) {
-        c->inHeading = true;
-        c->level = static_cast<const MD_BLOCK_H_DETAIL*>(detail)->level;
-        c->text.clear();
-        c->haveLine = false;    // 等第一个文本回调来定位行号
-        c->headingLine = 0;
-    }
-    return 0;
-}
-
-int oe_leave_block(MD_BLOCKTYPE type, void*, void* userdata) {
-    auto* c = static_cast<OutlineCtx*>(userdata);
-    if (type != MD_BLOCK_H || !c->inHeading) return 0;
-    c->inHeading = false;
-    // 与 md_to_html 的标题文本清理一致：去首尾空白；空标题跳过（不计 id）
-    const size_t first = c->text.find_first_not_of(" \t\r\n");
-    if (first == std::string::npos) return 0;
-    const size_t last = c->text.find_last_not_of(" \t\r\n");
-    PreviewHeading h;
-    h.level = (int)c->level;
-    h.text = c->text.substr(first, last - first + 1);
-    h.id = "toc-" + std::to_string(c->out->size());
-    h.line = c->headingLine;   // 0 = 未能定位（理论上不会发生；见 src/haveLine）
-    c->out->push_back(std::move(h));
-    return 0;
-}
-
-int oe_text(MD_TEXTTYPE type, const MD_CHAR* text, MD_SIZE size, void* userdata) {
-    auto* c = static_cast<OutlineCtx*>(userdata);
-    if (!c->inHeading) return 0;
-    // 用首个文本回调的指针定位该标题所在行：text 指向原文内部（md4c 不会
-    // 帮我们复制），所以 offset = text - src，再把行号游标推到这个位置。
-    if (!c->haveLine && c->src && text >= c->src) {
-        const size_t off = static_cast<size_t>(text - c->src);
-        if (off >= c->scanned) {          // 只往前推进（正常情况必然成立）
-            for (size_t i = c->scanned; i < off; ++i)
-                if (c->src[i] == '\n') ++c->curLine;
-            c->scanned = off;
-        }
-        c->haveLine = true;
-        c->headingLine = c->curLine;
-    }
-    switch (type) {
-    case MD_TEXT_NORMAL:
-    case MD_TEXT_CODE:        // 行内 `code`：与预览侧"剥标签留文本"一致
-    case MD_TEXT_LATEXMATH:
-    case MD_TEXT_NULLCHAR:
-        c->text.append(text, size);
-        break;
-    case MD_TEXT_ENTITY: {
-        // 与 md_to_html 同一组实体；其余按字面保留（md4c 不认识列表外实体）
-        const std::string ent(text, size);
-        if      (ent == "&amp;")  c->text.push_back('&');
-        else if (ent == "&lt;")   c->text.push_back('<');
-        else if (ent == "&gt;")   c->text.push_back('>');
-        else if (ent == "&quot;") c->text.push_back('"');
-        else if (ent == "&#39;")  c->text.push_back('\'');
-        else if (ent == "&nbsp;") c->text.push_back(' ');
-        else                      c->text += ent;
-        break;
-    }
-    // 硬折行/软折行都折叠成空格：面板行高固定，标签里出现 '\n' 会被 fl_draw
-    // 当成多行文本画出行外（预览侧同一情况也是坏的，这里不复制坏行为）。
-    case MD_TEXT_BR:
-    case MD_TEXT_SOFTBR: c->text.push_back(' '); break;
-    default: break;
-    }
-    return 0;
-}
-
-// ★ enter_span / leave_span 必须是真回调、不能是 NULL：md4c.c 的
-//   MD_ENTER_SPAN / MD_LEAVE_SPAN 宏是 `ret = ctx->parser.enter_span(...)`
-//   直接调用，没有任何 NULL 保护。只填 block/text 回调的话，文档里第一个
-//   行内标记（`代码`、**粗体**、[链接](…)）就会间接调用空函数指针，
-//   崩成 0xC0000005 at 0（2026-10-20 实测：侧栏开着打开任何 md 必崩，
-//   栈帧全落在 VCRUNTIME140 的异常传播路径上，很难第一眼看出根因）。
-//   md4c.h 只承诺 syntax 可以是 NULL；debug_log 也有 MD_LOG 的 NULL 保护，
-//   但这两个一起给空实现，省得后人再踩。
-int oe_noop_span(MD_SPANTYPE, void*, void*) { return 0; }
-void oe_noop_log(const char*, void*) {}
-
-} // namespace
-
 void extractOutlineHeadings(const std::string& markdown,
                             std::vector<PreviewHeading>& headings)
 {
     headings.clear();
-    OutlineCtx ctx;
-    ctx.out = &headings;
-    ctx.src = markdown.data();   // 行号定位的基准（见 oe_text）
-    MD_PARSER parser{};
-    parser.abi_version = 0;
-    // 与 md_to_html 完全相同的扩展开关：标题识别不受这些开关影响，但保持
-    // 一致可以在加新扩展时少一处"两边行为不同"的隐患。
-    parser.flags = MD_FLAG_TABLES | MD_FLAG_PERMISSIVEAUTOLINKS | MD_FLAG_TASKLISTS | MD_FLAG_STRIKETHROUGH
-                 | MD_FLAG_SUPERSCRIPTS | MD_FLAG_SUBSCRIPTS
-                 | MD_FLAG_HIGHLIGHT | MD_FLAG_FOOTNOTES | MD_FLAG_ADMONITIONS;
-    parser.enter_block = oe_enter_block;
-    parser.leave_block = oe_leave_block;
-    // span 回调见 oe_noop_span 上方的★注释：必须非 NULL
-    parser.enter_span = oe_noop_span;
-    parser.leave_span = oe_noop_span;
-    parser.text = oe_text;
-    parser.debug_log = oe_noop_log;
-    parser.syntax = nullptr;   // md4c.h：Reserved. Set to NULL.
-    md_parse(markdown.data(), (MD_SIZE)markdown.size(), &parser, &ctx);
+    std::string md = markdown;
+    blank_toc_markers(md);
+    std::vector<CollectedHeading> collected;
+    collect_markdown_headings(md, collected, nullptr);
+    headings.reserve(collected.size());
+    for (size_t i = 0; i < collected.size(); ++i)
+    {
+        PreviewHeading h;
+        h.level = collected[i].level;
+        h.text = collected[i].text;
+        h.id = "toc-" + std::to_string(i);
+        h.line = collected[i].line;   // 行号计算基于同长度副本，等于原文行号
+        headings.push_back(std::move(h));
+    }
 }
 
 // 去掉首尾空白/CRLF 后剩下的内容

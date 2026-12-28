@@ -9,6 +9,7 @@
 #include <gumbo.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <cstring>
 
@@ -38,6 +39,9 @@ struct Span {
     // 否则切出来的只是裸文本行，没有代码块背景与等宽字体。
     std::string open;
     std::string close;
+    // 切开的 <pre> 首片：open 对应的源码起点 [openBegin, begin)，
+    // 供覆盖度自检识别这段已被外壳覆盖、并非被跳过的可见源码。
+    size_t openBegin = std::string::npos;
     // 预算判定用的字节数：包装也算成本（每片都重复一份开始标签）。
     size_t cost() const { return (end - begin) + open.size() + close.size(); }
 };
@@ -66,26 +70,183 @@ size_t element_end_offset(const std::string& html, const GumboNode* n)
     return 0;
 }
 
+bool ascii_space(unsigned char c)
+{
+    return c <= ' ' || c == 0x7f;
+}
+
+bool starts_with_ci(const std::string& s, size_t at, const char* lit)
+{
+    for (size_t k = 0; lit[k]; ++k)
+    {
+        if (at + k >= s.size()) return false;
+        const unsigned char a = (unsigned char)s[at + k];
+        const unsigned char b = (unsigned char)lit[k];
+        if (std::tolower(a) != std::tolower(b)) return false;
+    }
+    return true;
+}
+
+bool equals_ci(const std::string& s, size_t begin, size_t end, const char* lit)
+{
+    const size_t len = strlen(lit);
+    if (end - begin != len) return false;
+    for (size_t k = 0; k < len; ++k)
+        if (std::tolower((unsigned char)s[begin + k]) != std::tolower((unsigned char)lit[k]))
+            return false;
+    return true;
+}
+
+// 开始标签的 '>'：跳过属性引号内的 '>'（title="a>b"）。limit 是搜索上界
+// （不含）；返回 '>' 的下标，找不到/引号未闭合返回 npos。
+size_t tag_end_quoted(const std::string& html, size_t lt, size_t limit)
+{
+    if (limit > html.size()) limit = html.size();
+    char quote = 0;
+    for (size_t i = lt + 1; i < limit; ++i)
+    {
+        const char c = html[i];
+        if (quote) { if (c == quote) quote = 0; }
+        else if (c == '"' || c == '\'') quote = c;
+        else if (c == '>') return i;
+    }
+    return std::string::npos;
+}
+
+// 在 [from, limit) 内找 <name ...> 的开始标签（大小写不敏感，标签名后必须
+// 是空白/'/'/'>'，不能把 <codex>/<data-code> 当成 <code>）。
+size_t find_open_tag_ci(const std::string& html, const char* name,
+                        size_t from, size_t limit)
+{
+    if (limit > html.size()) limit = html.size();
+    const size_t nameLen = strlen(name);
+    size_t i = from;
+    while (i < limit)
+    {
+        const size_t lt = html.find('<', i);
+        if (lt == std::string::npos || lt >= limit) return std::string::npos;
+        const size_t after = lt + 1 + nameLen;
+        if (lt + 1 < limit && html[lt + 1] != '/' && html[lt + 1] != '!' &&
+            lt + 1 + nameLen <= limit && starts_with_ci(html, lt + 1, name))
+        {
+            const unsigned char boundary =
+                after < html.size() ? (unsigned char)html[after] : (unsigned char)'>';
+            if (boundary == '>' || boundary == '/' || ascii_space(boundary))
+                return lt;
+        }
+        i = lt + 1;
+    }
+    return std::string::npos;
+}
+
+// 在 [from, limit) 内找 </name ...> 的闭合标签（大小写不敏感、标签名定界）。
+size_t find_close_tag_ci(const std::string& html, const char* name,
+                         size_t from, size_t limit)
+{
+    if (limit > html.size()) limit = html.size();
+    const size_t nameLen = strlen(name);
+    size_t i = from;
+    while (i < limit)
+    {
+        const size_t lt = html.find("</", i);
+        if (lt == std::string::npos || lt >= limit) return std::string::npos;
+        const size_t after = lt + 2 + nameLen;
+        if (lt + 2 + nameLen <= limit && starts_with_ci(html, lt + 2, name))
+        {
+            const unsigned char boundary =
+                after < html.size() ? (unsigned char)html[after] : (unsigned char)'>';
+            if (boundary == '>' || boundary == '/' || ascii_space(boundary))
+                return lt;
+        }
+        i = lt + 2;
+    }
+    return std::string::npos;
+}
+
 // 给开始标签追加内联 style。已带 style 属性就并到原值末尾（内联样式优先级
 // 高于样式表里的 `pre { ... }`，这正是覆盖 padding/border 所需要的）。
+// V-10: 按属性名边界且大小写不敏感定位真正的 style 属性，不再用子串
+// find("style=\"")（会误配 data-style="..." 并把压缩样式写进 data-style）。
 std::string with_style(const std::string& tag, const std::string& extra)
 {
     if (tag.empty() || extra.empty()) return tag;
     std::string out = tag;
-    size_t gt = out.rfind('>');
+    const size_t gt = out.rfind('>');
     if (gt == std::string::npos) return out;
-    for (const char* mark : {"style=\"", "style='"})
+
+    size_t p = 1;
+    while (p < gt && (isalnum((unsigned char)out[p]) || out[p] == '-' ||
+                      out[p] == '_' || out[p] == ':')) ++p;
+    while (p < gt)
     {
-        size_t at = out.find(mark);
-        if (at == std::string::npos || at >= gt) continue;
-        const size_t valueAt = at + 7;
-        size_t q = out.find(out[valueAt - 1], valueAt);
-        if (q == std::string::npos || q >= gt) break;
-        out.insert(q, ";" + extra);
-        return out;
+        while (p < gt && (ascii_space((unsigned char)out[p]) || out[p] == '/')) ++p;
+        if (p >= gt) break;
+        const size_t nameStart = p;
+        while (p < gt && (isalnum((unsigned char)out[p]) || out[p] == '-' ||
+                          out[p] == '_' || out[p] == ':')) ++p;
+        if (p == nameStart) { ++p; continue; }
+        const bool isStyle = equals_ci(out, nameStart, p, "style");
+
+        size_t q = p;
+        while (q < gt && ascii_space((unsigned char)out[q])) ++q;
+        if (q >= gt || out[q] != '=') { continue; }   // boolean attr
+        ++q;
+        while (q < gt && ascii_space((unsigned char)out[q])) ++q;
+        if (q >= gt) break;
+
+        if (out[q] == '"' || out[q] == '\'')
+        {
+            const char quote = out[q];
+            const size_t close = out.find(quote, q + 1);
+            if (isStyle)
+            {
+                if (close == std::string::npos || close >= gt) break;
+                out.insert(close, ";" + extra);
+                return out;
+            }
+            if (close == std::string::npos || close >= gt) break;
+            p = close + 1;
+        }
+        else
+        {
+            size_t ve = q;
+            while (ve < gt && !ascii_space((unsigned char)out[ve]) && out[ve] != '/') ++ve;
+            if (isStyle)
+            {
+                out.insert(ve, ";" + extra);
+                return out;
+            }
+            p = ve;
+        }
     }
     out.insert(gt, " style=\"" + extra + "\"");
     return out;
+}
+
+// V-11: 顶层 span 之间的源码空隙只允许是空白或 HTML 注释。任何可见字符
+// （尤其是 <body> 直属裸文本）不在 span 内就说明切分会丢内容，必须退回全量。
+bool only_whitespace_or_comments(const std::string& html, size_t begin, size_t end)
+{
+    if (begin > end || end > html.size()) return false;
+    size_t i = begin;
+    while (i < end)
+    {
+        const unsigned char c = (unsigned char)html[i];
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\f')
+        {
+            ++i;
+            continue;
+        }
+        if (i + 4 <= end && html.compare(i, 4, "<!--") == 0)
+        {
+            const size_t close = html.find("-->", i + 4);
+            if (close == std::string::npos || close + 3 > end) return false;
+            i = close + 3;
+            continue;
+        }
+        return false;
+    }
+    return true;
 }
 
 // 把一个超预算的 <pre> 按行切成若干片，每片自带 <pre><code> 外壳。
@@ -101,29 +262,23 @@ bool split_pre_element(const std::string& html, size_t preBegin, size_t preEnd,
                        size_t budget, std::vector<Span>& out)
 {
     // 开始标签 [preBegin, preTagEnd)
-    size_t preTagEnd = preBegin;
-    {
-        char quote = 0;
-        while (preTagEnd < preEnd)
-        {
-            char c = html[preTagEnd];
-            if (quote) { if (c == quote) quote = 0; }
-            else if (c == '"' || c == '\'') quote = c;
-            else if (c == '>') { ++preTagEnd; break; }
-            ++preTagEnd;
-        }
-    }
-    if (preTagEnd >= preEnd) return false;
+    const size_t preTagGt = tag_end_quoted(html, preBegin, preEnd);
+    if (preTagGt == std::string::npos) return false;
+    const size_t preTagEnd = preTagGt + 1;
     const std::string preOpen = html.substr(preBegin, preTagEnd - preBegin);
 
     // 内容必须在 <code> 里：切完补回 <code> 才能保持字体与背景规则不变。
-    size_t codeAt = html.find("<code", preTagEnd);
-    if (codeAt == std::string::npos || codeAt >= preEnd) return false;
-    size_t codeTagEnd = html.find('>', codeAt);
-    if (codeTagEnd == std::string::npos || codeTagEnd >= preEnd) return false;
-    ++codeTagEnd;
-    size_t codeClose = html.rfind("</code>", preEnd);
+    // V-10: 找标签按标签名边界（不误配 <codex>/<data-code>），找结束 '>' 跳过
+    // 属性引号内的 '>'（<code title="a -> b"> 不能被截在 "a >" 处）。
+    size_t codeAt = find_open_tag_ci(html, "code", preTagEnd, preEnd);
+    if (codeAt == std::string::npos) return false;
+    const size_t codeGt = tag_end_quoted(html, codeAt, preEnd);
+    if (codeGt == std::string::npos) return false;
+    const size_t codeTagEnd = codeGt + 1;
+    size_t codeClose = find_close_tag_ci(html, "code", codeTagEnd, preEnd);
     if (codeClose == std::string::npos || codeClose <= codeTagEnd) return false;
+    // 首片的外壳只重建 <pre> 与 <code> 开始标签；两者之间的可见源码不能丢。
+    if (!only_whitespace_or_comments(html, preTagEnd, codeAt)) return false;
     const std::string codeOpen = html.substr(codeAt, codeTagEnd - codeAt);
 
     // 按行切分（每行含行尾 '\n'，最后一行可能没有）
@@ -179,6 +334,10 @@ bool split_pre_element(const std::string& html, size_t preBegin, size_t preEnd,
         s.end = lines[parts[k].second - 1].second;
         s.open = with_style(preOpen, extra) + codeOpen;
         s.close = "</code></pre>";
+        // 末片直接保留原文 [codeClose, preEnd) 的 </code></pre>：既不漏覆盖这段
+        // 源码，也让切开的 <pre> 末尾闭标签与原文逐字节一致。
+        if (k + 1 == n) { s.end = preEnd; s.close.clear(); }
+        if (k == 0) s.openBegin = preBegin;
         out.push_back(std::move(s));
     }
     return true;
@@ -236,7 +395,7 @@ bool BlockLayout::split(const std::string& html)
     // 否则分块后字号/行高/边距会莫名漂移。
     size_t bodyAt = html.find("<body");
     if (bodyAt == std::string::npos) return false;
-    size_t bodyEnd = html.find('>', bodyAt);
+    size_t bodyEnd = tag_end_quoted(html, bodyAt, html.size());
     if (bodyEnd == std::string::npos) return false;
     m_prefix = html.substr(0, bodyEnd + 1);
     m_suffix = "\n</body></html>\n";
@@ -252,17 +411,87 @@ bool BlockLayout::split(const std::string& html)
     }
 
     std::vector<Span> spans;
+    bool unsupported = false;
     const GumboVector& kids = body->v.element.children;
     for (unsigned i = 0; i < kids.length; ++i)
     {
         const GumboNode* n = static_cast<const GumboNode*>(kids.data[i]);
-        if (!n || n->type != GUMBO_NODE_ELEMENT) continue;   // 空白/裸文本/注释跳过
+        if (!n) continue;
+        // 注释/纯空白节点本来就不渲染，跳过不会丢可见内容。
+        if (n->type == GUMBO_NODE_WHITESPACE || n->type == GUMBO_NODE_COMMENT)
+            continue;
+
+        // V-11: <body> 直属文本节点（原始 HTML 块里的裸文字、表格 foster
+        // parenting 提上来的正文）以前被 `type != ELEMENT` 整类跳过，大文档
+        // 分块后正文凭空消失。这里把非空白文本按源码区间作为独立 span 纳入
+        // 分块（写入块 HTML 时原样拼接，渲染结果与全量路径一致）；拿不到
+        // 可靠源码区间时返回 false 退回全量路径，绝不静默丢字。
+        if (n->type == GUMBO_NODE_TEXT)
+        {
+            const GumboStringPiece& orig = n->v.text.original_text;
+            const unsigned start = n->v.text.start_pos.offset;
+            const size_t len = (size_t)orig.length;
+            if (len == 0 || orig.data == nullptr)
+            {
+                const char* txt = n->v.text.text;
+                bool blank = true;
+                if (txt)
+                    for (const char* q = txt; *q; ++q)
+                        if (!ascii_space((unsigned char)*q)) { blank = false; break; }
+                if (!blank) { unsupported = true; break; }
+                continue;
+            }
+            if ((size_t)start > html.size() || len > html.size() - (size_t)start)
+            {
+                unsupported = true;
+                break;
+            }
+            bool blank = true;
+            for (size_t k = 0; k < len; ++k)
+            {
+                if (!ascii_space((unsigned char)html[(size_t)start + k]))
+                {
+                    blank = false;
+                    break;
+                }
+            }
+            if (blank) continue;
+            // 源码切片必须与 gumbo 记录的原文字节一致，否则位置不可信。
+            if (html.compare((size_t)start, len, orig.data, len) != 0)
+            {
+                unsupported = true;
+                break;
+            }
+            Span ts;
+            ts.begin = (size_t)start;
+            ts.end = (size_t)start + len;
+            spans.push_back(std::move(ts));
+            continue;
+        }
+
+        if (n->type != GUMBO_NODE_ELEMENT && n->type != GUMBO_NODE_TEMPLATE)
+        {
+            // CDATA 等其它节点类型：非空就退回全量，避免任何内容静默消失。
+            if (n->type == GUMBO_NODE_CDATA)
+            {
+                const size_t len = (size_t)n->v.text.original_text.length;
+                if (len > 0) { unsupported = true; break; }
+            }
+            continue;
+        }
+
         unsigned start = n->v.element.start_pos.offset;
         size_t end = element_end_offset(html, n);
+        const bool hasSourceTag = n->v.element.original_tag.length > 0;
         // 不能用 start==0 过滤 parser-inserted 节点：源码里真实位于偏移 0
         // 的顶层元素也会被一起丢掉。element_end_offset 已对
-        // (start==0 && end==0) 的插入节点返回 0，下面这条同样能过滤它们。
-        if (end <= (size_t)start || end > html.size()) continue;
+        // (start==0 && end==0) 的插入节点返回 0；但带源码开始标签的元素
+        // 若算不出有效结束位置，继续跳过就会丢内容，必须退回全量路径。
+        if (end <= (size_t)start || end > html.size())
+        {
+            if (hasSourceTag) { unsupported = true; break; }
+            continue;
+        }
         // 超预算的 <pre>（几千行的代码块）在顶层断刀切不开，必须按行内部切。
         // 否则整篇「一个代码块」的文档永远只有 2 个 span，连分块门槛都过不去。
         if (n->v.element.tag == GUMBO_TAG_PRE &&
@@ -275,19 +504,45 @@ bool BlockLayout::split(const std::string& html)
         spans.push_back(std::move(s));
     }
     gumbo_destroy_output(&kGumboDefaultOptions, out);
+    if (unsupported) return false;
 
     if (spans.size() < 4) return false;
 
-    // 覆盖度自检：顶层元素必须盖住绝大部分源码区间。覆盖度过低说明 gumbo 的
-    // 位置信息不可信（或被内联 HTML 搞乱了结构），此时分块会丢内容 —— 宁可
-    // 退回全量路径，也不能静默少渲染一段。
+    // 覆盖度自检（V-11 收紧）：span 必须按文档序、互不重叠，且相邻 span
+    // 之间只允许出现空白与 HTML 注释（切开的 <pre> 首片自带外壳覆盖的
+    // [openBegin, begin) 视为已覆盖）。旧版只比较「覆盖字节总和 ≥ 80%」，
+    // 于是被跳过的裸文本占 9% 时仍判通过并把正文丢掉；现在任意一段未纳入
+    // span 的可见源码都会退回全量路径，不再静默少渲染。
     {
-        size_t covered = 0;
-        for (const Span& s : spans) covered += s.end - s.begin;
-        size_t lo = spans.front().begin;
-        size_t hi = spans.back().end;
-        if (hi <= lo) return false;
-        if (100.0 * (double)covered / (double)(hi - lo) < 80.0) return false;
+        // 从 <body> 起始而非 spans.front().begin 起算：首片若是切开的 <pre>，
+        // 它的 openBegin 指向 <pre> 开始标签，必然小于自身正文起点 begin。
+        size_t cursor = m_prefix.size();
+        for (const Span& s : spans)
+        {
+            if (s.end <= s.begin || s.begin < cursor || s.end > html.size())
+            {
+                clear();
+                return false;
+            }
+            size_t gapEnd = s.begin;
+            if (s.openBegin != std::string::npos)
+            {
+                // 切开的 <pre> 首片自带 <pre><code> 外壳，它已覆盖
+                // [openBegin, begin)，只需检查 openBegin 之前的空隙。
+                if (s.openBegin < cursor || s.openBegin >= s.begin)
+                {
+                    clear();
+                    return false;
+                }
+                gapEnd = s.openBegin;
+            }
+            if (!only_whitespace_or_comments(html, cursor, gapEnd))
+            {
+                clear();
+                return false;
+            }
+            cursor = s.end;
+        }
     }
 
     // 贪心打包：只在顶层元素之间断块。

@@ -5,8 +5,8 @@
 
 ---
 
-**⬇️ 다운로드 1.3.5: [Gitee](https://gitee.com/qiuzongman/pecia/releases/download/1.3.5/Pecia_x64_1.3.5.zip)**
- | **[GitHub](https://github.com/zongmanqiu/Pecia/releases/download/1.3.5/Pecia_x64_1.3.5.zip)**
+**⬇️ 다운로드 1.3.6: [Gitee](https://gitee.com/qiuzongman/pecia/releases/download/1.3.6/Pecia_x64_1.3.6.zip)**
+ | **[GitHub](https://github.com/zongmanqiu/Pecia/releases/download/1.3.6/Pecia_x64_1.3.6.zip)**
 
 > 저장소: [Gitee](https://gitee.com/qiuzongman/pecia) | [GitHub](https://github.com/zongmanqiu/Pecia)
 

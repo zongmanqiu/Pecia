@@ -323,7 +323,16 @@ bool DraftStore::ownerAlive(std::uint64_t pid, std::uint64_t createdTime) const
                                  static_cast<DWORD>(pid));
     if (!process) return GetLastError() == ERROR_ACCESS_DENIED;
     if (createdTime == 0) {
+        // V-34: GetProcessTimes failed when the draft was written (or the
+        // header has no creation time). Still check whether the process has
+        // exited instead of treating any openable handle as alive.
+        FILETIME created{}, exited{}, kernel{}, user{};
+        const BOOL gotTimes = GetProcessTimes(process, &created, &exited, &kernel, &user);
+        DWORD exitCode = STILL_ACTIVE;
+        const BOOL gotExit = GetExitCodeProcess(process, &exitCode);
         CloseHandle(process);
+        if (gotTimes && (exited.dwLowDateTime || exited.dwHighDateTime)) return false;
+        if (gotExit && exitCode != STILL_ACTIVE) return false;
         return true;
     }
     FILETIME created{}, exited{}, kernel{}, user{};

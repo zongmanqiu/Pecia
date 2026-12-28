@@ -16,8 +16,13 @@
 // Keep headroom here, and rely on the capacity check in test_docs to catch
 // any future overflow at build time instead of at runtime.
 #define I18N_MAX_ENTRIES 512
-// Maximum length of a single value string
-#define I18N_MAX_LEN 256
+// Upper bound (bytes, UTF-8) for a single key or value. Entries are stored in
+// dynamically sized std::string objects (no silent truncation); this constant
+// is a sanity cap only: I18n::load() reads whole lines of any length and
+// REJECTS an entry whose key or (unescaped) value reaches this size instead
+// of slicing the translation mid-UTF-8. test_docs asserts that every shipped
+// language pack stays below it.
+#define I18N_MAX_LEN 4096
 
 // I18n
 //   Loads key=value pairs from lang/<code>.ini. Lines starting with '#'
@@ -80,8 +85,8 @@ public:
 
 private:
     struct Entry {
-        char key[I18N_MAX_LEN];
-        char value[I18N_MAX_LEN];
+        std::string key;
+        std::string value;
     };
 
     static Entry  s_entries[I18N_MAX_ENTRIES];

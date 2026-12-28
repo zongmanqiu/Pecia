@@ -205,6 +205,7 @@ void MainWindow::updateScriptBarLabels() {
 // layoutTabs() recomputes the editor's top edge so hiding the toolbar
 // reclaims its SCRIPTBAR_H pixels for the editor.
 void MainWindow::cbToggleScriptBar(Fl_Widget * /*w*/, void *data) {
+    try {
     MainWindow *self = static_cast<MainWindow *>(data);
     if (!self) return;
     bool on = !self->m_cfg->getShowToolbar();
@@ -212,5 +213,8 @@ void MainWindow::cbToggleScriptBar(Fl_Widget * /*w*/, void *data) {
     self->m_cfg->setShowToolbar(on);
     if (self->m_scriptBarItem) { if (on) self->m_scriptBarItem->set(); else self->m_scriptBarItem->clear(); }
     self->layoutTabs();
+    } catch (...) {
+        opLog("MainWindow::cbToggleScriptBar: swallowed exception");
+    }
 }
 

@@ -196,19 +196,26 @@ FLTK 从旧源码重编、源码随后恢复，而 `5_build_pecia.bat` 看到"�
 无变化时脚本**一个文件都不打印**，空跑一眼可辨。
 
 > 紧随其后，`5_build_pecia.bat` 还会跑 `check_fltk_patch.ps1`：从 `tools/patches/fltk-1.4.5/`
-> 抽出补丁声明的每个 `pecia*` 外部钩子，逐个确认 `fltk.lib` 里真有这个符号。
-> 因为 FLTK 补丁用 `/alternatename` 给了空实现兜底，**库缺钩子时链接照过、程序照跑、
-> 功能静默消失**。缺符号时脚本强制重建（删库 + 删 obj），重建后再验一次；
-> 仍然缺就直接构建失败——坏库不允许进入下一步。
+> 抽出补丁声明的 `pecia*` 外部钩子（`.cxx`，兼容 `extern "C"`）以及 `FL/*.H`
+> 里声明的 `Fl_Text_Display` 缓存/行索引成员符号（1.3.5 新补丁没有新增 extern
+> 钩子），逐个确认 `fltk.lib` 里真有该符号。**0 个钩子命中时按 fail-closed 返回 1**
+> （旧版错误地 `exit 0` 放行），缺符号时脚本强制重建（删库 + 删 obj），重建后再验一次；
+> 仍然缺就直接构建失败——坏库不允许进入下一步。因为 FLTK 补丁用 `/alternatename`
+> 给了空实现兜底，**库缺钩子时链接照过、程序照跑、功能静默消失**。
 
 ### 步骤 ④：编译 Rust FFI（`4_build_rust.bat`）
 这是最容易被忽略的一步——**Rust 也要编译**：
-1. `[1/3]` 对 `mmdr-ffi` 与 `ratex-ffi` 各跑一次 `cargo fetch`，
+1. `[0/3]` 先同步 `3_patch.bat`（`PECIA_SKIP_PATCH=1` 时跳过，如由 `full.bat`
+   或 `5_build_pecia.bat` 调用），保证 `.thirdparty/` 与 `tools/patches/` 字节一致；
+   再核验两个 FFI 的 `Cargo.toml` 存在；
+2. `[1/3]` 对 `mmdr-ffi` 与 `ratex-ffi` 各跑一次 `cargo fetch`，
    把 `Cargo.lock` 里锁定的上游 crate 源码拉到本地 cargo 缓存（便于离线重复构建）；
-2. `[2/3]` `cargo build --release` 编 `mmdr-ffi` → `.thirdparty/.../target/release/mermaid_ffi.lib`；
-3. `[3/3]` 同法编 `ratex-ffi` → `ratex_ffi.lib`。
-   结尾统计 `BUILT: N, SKIPPED: M`（lib 已存在且不比源码旧则跳过，设
-   `PECIA_FORCE_REBUILD=1` 强制重编）。
+3. `[2/3]` `cargo build --release --locked` 编 `mmdr-ffi` → `.thirdparty/.../target/release/mermaid_ffi.lib`；
+4. `[3/3]` 同法编 `ratex-ffi` → `ratex_ffi.lib`。
+   是否重编完全交给 Cargo 原生指纹判断（`--locked` 禁止悄悄改写 Cargo.lock），
+   不再用 `tools/patches` 时间戳与 `.lib` 做区域格式字符串比较——那条旧逻辑会对
+   `.thirdparty` 未打补丁的旧源码空跑并假报成功（V-48/V-49）。设
+   `PECIA_FORCE_REBUILD=1` 时先删目标 `.lib` 再调用 Cargo 强制重编。
 
 > 若 `cargo fetch` 因网络失败但本机已有 cargo 缓存，脚本只给 `[WARNING]`
 > 并继续（离线重复构建仍可成功）；只要缺了真正编译需要的 crate 才会在
@@ -221,9 +228,14 @@ FLTK 从旧源码重编、源码随后恢复，而 `5_build_pecia.bat` 看到"�
    （缺失/残缺则指出具体文件并提示先跑 `2_download.bat`）
 3. `[4/7]` 按需重编 Rust FFI：由 `full.bat` 调用时因 `PECIA_SKIP_RUST=1` 跳过，
    否则 `call 4_build_rust.bat`
-4. `[5/7]` FLTK：lib 不存在、或补丁源比已编 `.lib` 新时自动重编
+4. `[5/7]` FLTK：lib 不存在、或补丁源比已编 `.lib` 新时自动重编；
+   新旧比较用 PowerShell 取 `LastWriteTimeUtc.Ticks` 做**数值比较**
+   （不是区域设置相关的 `%~t` 字符串比较，V-49），PowerShell 失败时按陈旧处理
 5. `[6/7]` `cmake -G "NMake Makefiles"` 配置 + `cmake --build`（**复用缓存做增量**；
-   仅当 `temp/cmake_build` 的缓存来自其他生成器时才清空重建）
+   仅当 `temp/cmake_build` 的缓存来自其他生成器时才清空重建）。
+   完整编译日志写 `temp/pecia_build.log`，随后跑 `check_link_duplicates.ps1`：
+   `LNK4006`（`/FORCE:MULTIPLE` 下的重复符号）只允许出现在 `mermaid_ffi.lib` 与
+   `ratex_ffi.lib` 之间；任何第一方 `.obj` 或其它库参与即让构建失败，不再靠人眼翻噪音。
    > **头文件依赖**：Makefile 生成器下 CMakeLists 设 `CMAKE_DEPENDS_USE_COMPILER=FALSE`，
    > 由 CMake 自带的 include 扫描器跟踪头文件（不依赖 `cl /showIncludes`，因此不受
    > 中文前缀 / UTF-8 编码不一致影响）。改一个 `.h` 只会重编真正包含它的 `.cpp`，
@@ -261,7 +273,8 @@ FLTK 从旧源码重编、源码随后恢复，而 `5_build_pecia.bat` 看到"�
 | `PECIA_MCP_GATE=1` | MCP stdio 握手测试真正启动 Pecia；完整 GUI 门禁与 `full.bat` 自动设置 |
 
 ### 可选：只重编 Rust FFI（`4_build_rust.bat`）
-若只改了 FFI 壳代码，可直接跑它，跳过 FLTK/Pecia 重编。
+若只改了 FFI 壳代码，可直接跑它：它会先自动同步 `tools/patches/` 再交给
+Cargo 判定增量重编，跳过 FLTK/Pecia 重编，不会因 `.thirdparty` 陈旧而空跑假成功。
 
 ### 内部脚本（一般不用直接跑）
 - `msvc_env.bat`：被所有脚本 `call` 的环境探测（不单独跑）。
@@ -338,7 +351,7 @@ build/
    所以中断不会留下"看似完整"的半截目录。
 8. **漏编 Rust FFI 会导致链接期才报错**：只跑 ⑤ 而 ④ 从没跑过（或 `mermaid_ffi.lib`
    / `ratex_ffi.lib` 不存在）时，C++ 链接阶段才会报找不到符号。若怀疑漏编，
-   直接跑一次 `4_build_rust.bat`；它会自己判断该不该重编。
+   直接跑一次 `4_build_rust.bat`；它会先同步补丁再交给 Cargo 自己判断该不该重编。
 9. **`/W4` 不要放进全局 `add_compile_options`**（2026-09-12 定案）：全局选项会传染给
    pcre2 / litehtml / gumbo，等于按我们的标准去验收第三方，全量日志多出 160+ 条警告。
    现在全局只留 `/utf-8 /permissive- /Zc:preprocessor /MD`，`Pecia` 目标显式声明 `/W4`

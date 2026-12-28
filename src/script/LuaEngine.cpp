@@ -13,6 +13,7 @@ extern "C" {
 #include "lualib.h"
 }
 
+#include <climits>
 #include <cstring>
 #include <cstdio>
 #include <ctime>
@@ -37,6 +38,19 @@ extern "C" {
 extern LuaUiHooks g_uiHooks;
 
 namespace {
+// Narrow a Lua integer without wrapping: clamping to int bounds preserves the
+// documented meaning of out-of-range init/max arguments instead of aliasing a
+// huge value back into the subject (e.g. 2147483650 -> 2).
+int clampToInt(lua_Integer v) {
+    if (v > (lua_Integer)INT_MAX) return INT_MAX;
+    if (v < (lua_Integer)INT_MIN) return INT_MIN;
+    return (int)v;
+}
+
+int luaIntOpt(lua_State *L, int arg, lua_Integer def) {
+    return clampToInt(luaL_optinteger(L, arg, def));
+}
+
 // UTF-8 -> UTF-16：win:open 的目标可能是中文文件路径，须走宽字符 API
 static std::wstring widen(const char *utf8) {
     if (!utf8 || !*utf8) return std::wstring();
@@ -84,7 +98,10 @@ std::atomic<long long> g_instructionBudget{0};
 // Lua has no preemptive cancellation, so one single non-regex C call that
 // itself never returns cannot be interrupted - regex (the realistic risk) is
 // separately bounded by the per-pattern match limit in rex_compile().
-std::chrono::steady_clock::time_point g_runDeadline{};
+// Initialised to the far future: code that checks the deadline outside an
+// active run (nothing should, but the guard must fail open) sees "no limit".
+std::chrono::steady_clock::time_point g_runDeadline{
+    (std::chrono::steady_clock::time_point::max)()};
 
 void s_instructionHook(lua_State *L, lua_Debug *) {
     // LUA_MASKCOUNT invokes the hook every N instructions; the count we pass
@@ -335,6 +352,7 @@ int l_replace_selection(lua_State *L) {
     } else {
         int pos = *s->cursor;
         if (pos < 0) pos = 0;
+        if (pos > s->buf->length()) pos = s->buf->length();
         s->buf->insert(pos, text, (int)len);
         s->buf->select(pos, pos + (int)len);
         *s->cursor = pos + (int)len;
@@ -364,7 +382,7 @@ int l_get_cursor(lua_State *L) {
 int l_set_cursor(lua_State *L) {
     LuaScratch *s = getScratch(L);
     if (!s || !s->buf) return 0;
-    int pos = (int)luaL_checkinteger(L, 2);
+    int pos = clampToInt(luaL_checkinteger(L, 2));
     if (pos < 0) pos = 0;
     if (pos > s->buf->length()) pos = s->buf->length();
     *s->cursor = pos;
@@ -389,8 +407,12 @@ static bool rawgeti_probe(lua_State *L, int idx, lua_Integer k)
 
 // Lua value -> OpValue. Tables: array part -> List, hash part -> Map.
 // Anything else (function/userdata/thread) is rejected as a conversion error.
-static bool luaToOpValue(lua_State *L, int idx, OpValue &out)
+static bool luaToOpValue(lua_State *L, int idx, OpValue &out, int depth = 0)
 {
+    // V-03: cyclic or deeply nested Lua tables would recurse until the native
+    // stack overflows (0xC00000FD), which lua_pcall cannot catch. Match the
+    // MCP JSON depth limit and fail the conversion cleanly instead.
+    if (depth > 32) return false;
     // idx may be -1 (a value pushed by our own recursion). Any push below
     // (lua_pushnil / lua_geti) would then shift that relative index, so lock
     // it to an absolute slot once at the entry - lua_next must walk the table.
@@ -398,7 +420,18 @@ static bool luaToOpValue(lua_State *L, int idx, OpValue &out)
     switch (lua_type(L, idx)) {
     case LUA_TNIL:      out = OpValue(); return true;
     case LUA_TBOOLEAN:  out = OpValue::makeBool(lua_toboolean(L, idx) != 0); return true;
-    case LUA_TNUMBER:   out = OpValue::makeInt((long long)lua_tointeger(L, idx)); return true;
+    case LUA_TNUMBER: {
+        // V-37: lua_tointeger() discards the "is this an integer?" answer
+        // and silently turns 1.5 / NaN / 1e20 into 0 - a caller-supplied
+        // offset would then move to position 0 and "succeed". lua_tointegerx
+        // accepts integer-valued floats (2.0 -> 2) and rejects everything
+        // else (fractional, NaN, out of int64 range).
+        int isnum = 0;
+        lua_Integer v = lua_tointegerx(L, idx, &isnum);
+        if (!isnum) return false;
+        out = OpValue::makeInt((long long)v);
+        return true;
+    }
     case LUA_TSTRING: {
         size_t n = 0;
         const char *t = lua_tolstring(L, idx, &n);
@@ -406,6 +439,10 @@ static bool luaToOpValue(lua_State *L, int idx, OpValue &out)
         return true;
     }
     case LUA_TTABLE: {
+        // V-03: each recursive level pushes key/value slots. Without growing
+        // the Lua stack this overruns the C stack slots (heap corruption)
+        // long before the depth limit is reached.
+        if (!lua_checkstack(L, 4)) return false;
         // classify: contiguous [1..n] array vs named map.
         // NOT luaL_len: it raises "table index is nil" on EMPTY tables
         // (and does not error on mixed ones), so count the array part by
@@ -430,7 +467,7 @@ static bool luaToOpValue(lua_State *L, int idx, OpValue &out)
             for (lua_Integer i = 1; i <= rawn; ++i) {
                 lua_geti(L, idx, (lua_Integer)i);
                 OpValue item;
-                bool okc = luaToOpValue(L, -1, item);
+                bool okc = luaToOpValue(L, -1, item, depth + 1);
                 lua_pop(L, 1);
                 if (!okc) return false;
                 out.push(std::move(item));
@@ -442,7 +479,7 @@ static bool luaToOpValue(lua_State *L, int idx, OpValue &out)
         while (lua_next(L, idx) != 0) {
             if (lua_type(L, -2) != LUA_TSTRING) { lua_pop(L, 2); return false; }
             OpValue item;
-            bool okc = luaToOpValue(L, -1, item);
+            bool okc = luaToOpValue(L, -1, item, depth + 1);
             if (!okc) { lua_pop(L, 2); return false; }
             out.set(lua_tostring(L, -2), std::move(item));
             lua_pop(L, 1);
@@ -488,20 +525,40 @@ static int l_pecia_op(lua_State *L)
     if (nargs >= 1 && lua_istable(L, 1)) {
         // table-call form: pecia.doc_get_text({ start = 0 })
         OpValue m;
-        if (!luaToOpValue(L, 1, m) || m.kind() != OpValue::Kind::Map)
-            return luaL_error(L, "pecia: argument table has non-string keys");
+        // V-03: report argument errors as (nil, reason) per the lua_api.txt
+        // contract. luaL_error would longjmp past the C++ locals above
+        // (std::map/std::string), corrupting the heap on a cyclic table.
+        if (!luaToOpValue(L, 1, m) || m.kind() != OpValue::Kind::Map) {
+            lua_pushnil(L);
+            lua_pushstring(L, "pecia: argument table has non-string keys or is nested too deep");
+            return 2;
+        }
         for (const auto &kv : m.map()) args[kv.first] = kv.second;
-        if (nargs > 1) return luaL_error(L, "pecia: one table argument expected");
+        if (nargs > 1) {
+            lua_pushnil(L);
+            lua_pushstring(L, "pecia: one table argument expected");
+            return 2;
+        }
     } else {
         // positional form, args in declared registry order
         const OpDef *def = HostRegistry::instance().find(name);
-        if (!def) return luaL_error(L, "pecia: op '%s' is not registered", name);
+        if (!def) {
+            lua_pushnil(L);
+            lua_pushstring(L, "pecia: op is not registered");
+            return 2;
+        }
         for (size_t i = 0; i < def->args.size(); ++i) {
             int idx = (int)i + 1;
             if (idx > nargs) break;
+            if (lua_isnil(L, idx)) continue;
             OpValue v;
-            if (!luaToOpValue(L, idx, v))
-                return luaL_error(L, "pecia: argument %d has unsupported type", (int)idx);
+            if (!luaToOpValue(L, idx, v)) {
+                const std::string msg = std::string("pecia: argument ") +
+                    std::to_string(idx) + " has unsupported type";
+                lua_pushnil(L);
+                lua_pushstring(L, msg.c_str());
+                return 2;
+            }
             args[def->args[i].name] = std::move(v);
         }
     }
@@ -696,7 +753,7 @@ int l_win_select(lua_State *L) {
     int a = 1 + win_self_shift(L);
     const char *prompt = luaL_optstring(L, a, "Select:");
     luaL_checktype(L, a + 1, LUA_TTABLE);
-    int pre = (int)luaL_optinteger(L, a + 2, 1);
+    int pre = luaIntOpt(L, a + 2, 1);
     LuaScratch *s = getScratch(L);
     if (s && s->opts.headless) {
         std::string *sink = getOutput(L);
@@ -771,27 +828,62 @@ int l_win_clipboard_get(lua_State *L) {
 }
 
 // win:clipboard_set(text) - write the clipboard (UTF-8).
+// An empty string CLEARS the clipboard (open + EmptyClipboard + close); it
+// used to skip the whole block because MultiByteToWideChar returns 0 for an
+// empty input. Returns nothing on success, or nil, reason when the clipboard
+// could not be opened/allocated/filled.
 int l_win_clipboard_set(lua_State *L) {
     int a = 1 + win_self_shift(L);
     size_t len = 0;
     const char *text = luaL_checklstring(L, a, &len);
-    int wlen = MultiByteToWideChar(CP_UTF8, 0, text, (int)len, nullptr, 0);
-    if (wlen > 0 && OpenClipboard(nullptr)) {
-        EmptyClipboard();
-        HGLOBAL h = GlobalAlloc(GMEM_MOVEABLE, (wlen + 1) * sizeof(wchar_t));
-        if (h) {
-            wchar_t *w = static_cast<wchar_t *>(GlobalLock(h));
-            if (w) {
-                MultiByteToWideChar(CP_UTF8, 0, text, (int)len, w, wlen);
-                w[wlen] = 0;
-                GlobalUnlock(h);
-                SetClipboardData(CF_UNICODETEXT, h);
-            } else {
-                GlobalFree(h);
-            }
+    int wlen = 0;
+    if (len > 0) {
+        wlen = MultiByteToWideChar(CP_UTF8, 0, text, (int)len, nullptr, 0);
+        if (wlen <= 0) {
+            lua_pushnil(L);
+            lua_pushliteral(L, "win.clipboard_set: invalid UTF-8 text");
+            return 2;
         }
-        CloseClipboard();
     }
+    if (!OpenClipboard(nullptr)) {
+        lua_pushnil(L);
+        lua_pushliteral(L, "win.clipboard_set: clipboard is busy");
+        return 2;
+    }
+    EmptyClipboard();
+    if (len == 0) {
+        // Empty string = clear the clipboard. No CF_UNICODETEXT is placed.
+        CloseClipboard();
+        return 0;
+    }
+    HGLOBAL h = GlobalAlloc(GMEM_MOVEABLE, ((size_t)wlen + 1) * sizeof(wchar_t));
+    if (!h) {
+        CloseClipboard();
+        lua_pushnil(L);
+        lua_pushliteral(L, "win.clipboard_set: out of memory");
+        return 2;
+    }
+    wchar_t *w = static_cast<wchar_t *>(GlobalLock(h));
+    if (!w) {
+        GlobalFree(h);
+        CloseClipboard();
+        lua_pushnil(L);
+        lua_pushliteral(L, "win.clipboard_set: GlobalLock failed");
+        return 2;
+    }
+    MultiByteToWideChar(CP_UTF8, 0, text, (int)len, w, wlen);
+    w[wlen] = 0;
+    GlobalUnlock(h);
+    if (!SetClipboardData(CF_UNICODETEXT, h)) {
+        // On failure the clipboard does NOT take ownership: freeing here
+        // avoids leaking the HGLOBAL.
+        GlobalFree(h);
+        CloseClipboard();
+        lua_pushnil(L);
+        lua_pushliteral(L, "win.clipboard_set: SetClipboardData failed");
+        return 2;
+    }
+    CloseClipboard();
     return 0;
 }
 
@@ -813,12 +905,16 @@ int l_insert(lua_State *L) {
     if (!s || !s->buf) return 0;
     size_t len = 0;
     const char *text = luaL_checklstring(L, 1, &len);
-    int offset = (int)luaL_optinteger(L, 2, 0);
+    int offset = luaIntOpt(L, 2, 0);
     int pos = *s->cursor;
     if (pos < 0) pos = 0;
     if (pos > s->buf->length()) pos = s->buf->length();
     s->buf->insert(pos, text, (int)len);
-    s->buf->select(pos, pos + (int)len);
+    // Do not leave the inserted text selected: the UI writes the scratch
+    // selection back to the real editor, so the user's next keystroke would
+    // replace the whole template (43 built-in scripts use insert()).
+    // l_set_cursor unselects for the same reason.
+    s->buf->unselect();
     int newPos = pos + (int)len + offset;
     if (newPos < 0) newPos = 0;
     if (newPos > s->buf->length()) newPos = s->buf->length();
@@ -872,7 +968,10 @@ void LuaEngine::registerHostOpsLua()
 // pcre2_match below goes through rexMatchCtx(): one process-wide context with
 // the limit at 1M steps, roughly 100-200 ms per match on the dev machine,
 // far above what any legitimate text-processing pattern needs. Exceeding it
-// surfaces as a PCRE2 "match limit exceeded" runtime error.
+// returns PCRE2_ERROR_MATCHLIMIT: rex.find / rex.match keep the documented
+// contract (nil result, not an error - pinned by test_lua_engine.cpp), while
+// the scanning iterators (gsub/gmatch/split) raise a Lua error so a partial
+// replacement can never be mistaken for a complete one.
 static pcre2_match_context_8 *rexMatchCtx() {
     static pcre2_match_context_8 *ctx = []() {
         pcre2_match_context_8 *c = pcre2_match_context_create(nullptr);
@@ -881,6 +980,111 @@ static pcre2_match_context_8 *rexMatchCtx() {
     }();
     return ctx;
 }
+
+namespace {
+
+// Message shared with s_instructionHook so callers/tests that look for
+// "timeout" keep matching whichever guard fired.
+const char *const kRexTimeoutMsg =
+    "script timeout: execution exceeded the wall-clock limit";
+
+// RAII holders for the PCRE2 allocations in the rex helpers. The helpers
+// return errors as strings (never luaL_error while holding these), so the
+// guards also cover every early-return path.
+struct RexMatchData {
+    pcre2_match_data_8 *md = nullptr;
+    ~RexMatchData() { if (md) pcre2_match_data_free(md); }
+};
+
+// The regex iterators run entirely in C: a pure C loop executes no Lua VM
+// instructions, so the LUA_MASKCOUNT hook never fires and the wall-clock
+// deadline would otherwise be checked only after the loop returns. Check it
+// here (steady_clock::now() costs tens of nanoseconds next to a pcre2_match).
+bool rex_timed_out() {
+    return std::chrono::steady_clock::now() >= g_runDeadline;
+}
+
+// Strict UTF-8 validation (rejects overlongs, surrogates, >U+10FFFF and
+// truncated sequences). The rex loops validate the subject ONCE up front and
+// then pass PCRE2_NO_UTF_CHECK to every pcre2_match: with the check on, each
+// match re-scanned the whole remaining subject, turning a global replace into
+// O(n^2), and an offset landing inside a multi-byte character made PCRE2
+// report BADUTF8 which the loops used to swallow as "no match".
+bool rex_utf8_valid(const char *s, size_t len) {
+    size_t i = 0;
+    while (i < len) {
+        const unsigned char c = (unsigned char)s[i];
+        if (c < 0x80) { ++i; continue; }
+        int n = 0;
+        unsigned int cp = 0;
+        if ((c & 0xE0) == 0xC0) { n = 2; cp = (unsigned int)(c & 0x1F); }
+        else if ((c & 0xF0) == 0xE0) { n = 3; cp = (unsigned int)(c & 0x0F); }
+        else if ((c & 0xF8) == 0xF0) { n = 4; cp = (unsigned int)(c & 0x07); }
+        else return false;
+        if (i + (size_t)n > len) return false;
+        for (int k = 1; k < n; ++k) {
+            const unsigned char cc = (unsigned char)s[i + (size_t)k];
+            if ((cc & 0xC0) != 0x80) return false;
+            cp = (cp << 6) | (unsigned int)(cc & 0x3F);
+        }
+        if ((n == 2 && cp < 0x80u) || (n == 3 && cp < 0x800u) ||
+            (n == 4 && cp < 0x10000u)) return false;
+        if (cp > 0x10FFFFu || (cp >= 0xD800u && cp <= 0xDFFFu)) return false;
+        i += (size_t)n;
+    }
+    return true;
+}
+
+// Length in bytes of the UTF-8 code point starting at s[pos] (validated
+// subject, pos on a code point boundary). Clamped to the subject end.
+int rex_utf8_char_len(const char *s, size_t slen, size_t pos) {
+    if (pos >= slen) return 0;
+    const unsigned char c = (unsigned char)s[pos];
+    int len = 1;
+    if (c >= 0xF0) len = 4;
+    else if (c >= 0xE0) len = 3;
+    else if (c >= 0xC0) len = 2;
+    if (pos + (size_t)len > slen) return (int)(slen - pos);
+    return len;
+}
+
+// Move a byte offset inside a multi-byte code point back to that code
+// point's lead byte. `init` is documented as a byte position; callers passing
+// e.g. 2 for "中文abc" used to slice into the middle of '中' and PCRE2
+// rejected the whole subject as invalid UTF-8.
+int rex_start_offset(const char *subject, int slen, int init) {
+    int start = (init > 0) ? init - 1 : 0;
+    if (start > slen) start = slen;
+    if (start > 0 && start < slen &&
+        ((unsigned char)subject[start] & 0xC0) == 0x80) {
+        while (start > 0 && ((unsigned char)subject[start] & 0xC0) == 0x80)
+            --start;
+    }
+    return start;
+}
+
+bool rex_is_limit_error(int rc) {
+    return rc == PCRE2_ERROR_MATCHLIMIT || rc == PCRE2_ERROR_DEPTHLIMIT;
+}
+
+std::string rex_error_text(int rc) {
+    if (rex_is_limit_error(rc)) return "regex error: match limit exceeded";
+    PCRE2_UCHAR8 buf[256];
+    const int n = pcre2_get_error_message(rc, buf, sizeof(buf));
+    if (n < 0) return "regex error: PCRE2 error " + std::to_string(rc);
+    return std::string("regex error: ") + reinterpret_cast<const char *>(buf);
+}
+
+// Validate the subject and, on failure, leave the Lua error message on the
+// stack (caller returns lua_error). Called BEFORE any RAII object exists.
+bool rex_subject_valid(lua_State *L, const char *subject, size_t slen) {
+    if (rex_utf8_valid(subject, slen)) return true;
+    lua_pushliteral(L, "regex error: subject is not valid UTF-8");
+    return false;
+}
+
+} // namespace
+
 
 static pcre2_code_8 *rex_compile(lua_State *L, const char *pattern) {
     int errcode = 0;
@@ -955,26 +1159,42 @@ static int l_rex_new(lua_State *L) {
 }
 
 // Internal: find on a compiled regex. Returns from, to, cap1, cap2, ... or nil, nil.
+// Returns -1 with *err set on a real runtime error (invalid offset etc.).
 static int rex_do_find(lua_State *L, pcre2_code_8 *re,
-                       const char *subject, int subject_len, int init) {
-    pcre2_match_data_8 *md = pcre2_match_data_create_from_pattern(re, nullptr);
+                       const char *subject, int subject_len, int init,
+                       std::string *err) {
+    RexMatchData mdGuard;
+    mdGuard.md = pcre2_match_data_create_from_pattern(re, nullptr);
+    if (!mdGuard.md) {
+        *err = "regex error: out of memory";
+        return -1;
+    }
+    pcre2_match_data_8 *md = mdGuard.md;
     PCRE2_SIZE *ov = pcre2_get_ovector_pointer(md);
-    // init is 1-indexed Lua position; convert to 0-indexed byte offset
-    int start = (init > 0) ? init - 1 : 0;
-    if (start > subject_len) start = subject_len;
-    int rc = pcre2_match(re, (PCRE2_SPTR8)subject + start, subject_len - start,
-                         0, 0, md, rexMatchCtx());
-    if (rc < 0) {
-        pcre2_match_data_free(md);
+    // init is 1-indexed Lua position; convert to 0-indexed byte offset and
+    // snap a mid-character position back to its code point boundary.
+    int start = rex_start_offset(subject, subject_len, init);
+    // Pass the whole subject with startoffset: slicing it made PCRE2 treat the
+    // slice start as the string start, breaking \b, ^ and lookbehinds.
+    int rc = pcre2_match(re, (PCRE2_SPTR8)subject, (PCRE2_SIZE)subject_len,
+                         (PCRE2_SIZE)start, PCRE2_NO_UTF_CHECK, md, rexMatchCtx());
+    // Contract (test_lua_engine.cpp): a match-limit abort, like no match at
+    // all, returns nil rather than raising.
+    if (rc == PCRE2_ERROR_NOMATCH || rex_is_limit_error(rc)) {
         lua_pushnil(L);
         lua_pushnil(L);
         return 2;
     }
+    if (rc <= 0) {
+        *err = rc == 0 ? std::string("regex error: match data too small")
+                       : rex_error_text(rc);
+        return -1;
+    }
     // from (1-indexed), to (1-indexed, EXCLUSIVE end: sub(from, to-1) is the
-    // match, matching the lua_api.txt examples). The value was previously
-    // ov[1] un-+1'd, i.e. inclusive, contradicting both the comment and the docs.
-    lua_pushinteger(L, start + (lua_Integer)ov[0] + 1);
-    lua_pushinteger(L, start + (lua_Integer)ov[1] + 1);
+    // match, matching the lua_api.txt examples). ovector offsets are absolute
+    // in the whole subject, so no start addition is needed.
+    lua_pushinteger(L, (lua_Integer)ov[0] + 1);
+    lua_pushinteger(L, (lua_Integer)ov[1] + 1);
     int ncap = rc;
     for (int i = 1; i < ncap; ++i) {
         PCRE2_SIZE s = ov[2 * i];
@@ -982,10 +1202,9 @@ static int rex_do_find(lua_State *L, pcre2_code_8 *re,
         if (s == PCRE2_UNSET || e == PCRE2_UNSET) {
             lua_pushnil(L);
         } else {
-            lua_pushlstring(L, subject + start + s, e - s);
+            lua_pushlstring(L, subject + s, e - s);
         }
     }
-    pcre2_match_data_free(md);
     return 2 + ncap - 1;
 }
 
@@ -997,33 +1216,48 @@ static int rex_do_find(lua_State *L, pcre2_code_8 *re,
 // ---------------------------------------------------------------------------
 
 // rex.gmatch / re:gmatch - every match as {match, cap1, ...}.
+// Returns -1 with *err set on timeout / runtime error.
 static int rex_gmatch_body(lua_State *L, pcre2_code_8 *re,
-                           const char *subject, size_t slen) {
-    pcre2_match_data_8 *md = pcre2_match_data_create_from_pattern(re, nullptr);
+                           const char *subject, size_t slen, std::string *err) {
+    RexMatchData mdGuard;
+    mdGuard.md = pcre2_match_data_create_from_pattern(re, nullptr);
+    if (!mdGuard.md) {
+        *err = "regex error: out of memory";
+        return -1;
+    }
+    pcre2_match_data_8 *md = mdGuard.md;
     PCRE2_SIZE *ov = pcre2_get_ovector_pointer(md);
     lua_newtable(L);
     int idx = 0;
     int offset = 0;
     while (offset <= (int)slen) {
-        int rc = pcre2_match(re, (PCRE2_SPTR8)subject + offset, slen - offset,
-                             0, 0, md, rexMatchCtx());
-        if (rc < 0) break;
+        if (rex_timed_out()) { *err = kRexTimeoutMsg; return -1; }
+        int rc = pcre2_match(re, (PCRE2_SPTR8)subject, (PCRE2_SIZE)slen,
+                             (PCRE2_SIZE)offset, PCRE2_NO_UTF_CHECK, md, rexMatchCtx());
+        if (rex_timed_out()) { *err = kRexTimeoutMsg; return -1; }
+        if (rc == PCRE2_ERROR_NOMATCH) break;
+        if (rc <= 0) {
+            *err = rc == 0 ? std::string("regex error: match data too small")
+                           : rex_error_text(rc);
+            return -1;
+        }
         int mstart = (int)ov[0];
         int mend = (int)ov[1];
         if (mstart == mend) {
-            // Zero-width match: not reported, but the scan MUST move on.
-            // Otherwise the same position matches again and the loop never
-            // ends - on an empty subject it spun for ever (the guard used to
-            // read `mend < slen`, which is false for an empty subject).
-            int mpos = offset + mstart;
+            // Zero-width match: not reported, but the scan MUST move on by
+            // one whole UTF-8 code point (not one byte: stepping into the
+            // middle of a Chinese character made the next match fail with
+            // BADUTF8, which used to be swallowed as "scan finished").
+            int mpos = mstart;
             if (mpos >= (int)slen) break;      // zero-width match at the end
-            offset = mpos + 1;
+            int clen = rex_utf8_char_len(subject, slen, (size_t)mpos);
+            offset = mpos + (clen > 0 ? clen : 1);
             continue;
         }
         ++idx;
         lua_newtable(L);
         // element 1 = whole match
-        lua_pushlstring(L, subject + offset + mstart, mend - mstart);
+        lua_pushlstring(L, subject + mstart, mend - mstart);
         lua_rawseti(L, -2, 1);
         // elements 2..N = capture groups
         for (int i = 1; i < rc; ++i) {
@@ -1032,51 +1266,75 @@ static int rex_gmatch_body(lua_State *L, pcre2_code_8 *re,
             if (s == PCRE2_UNSET || e == PCRE2_UNSET)
                 lua_pushnil(L);
             else
-                lua_pushlstring(L, subject + offset + s, e - s);
+                lua_pushlstring(L, subject + s, e - s);
             lua_rawseti(L, -2, i + 1);
         }
         lua_rawseti(L, -2, idx);
-        offset += mend;
+        offset = mend;
     }
-    pcre2_match_data_free(md);
     return 1;
 }
 
 // rex.gsub / re:gsub - global replace.
 // replIdx: stack index of a Lua replacement function (0 = string template).
 // replStr: the string template ($0/$&/$1-$99/$$), used when replIdx == 0.
+// Returns -1 with *err set on timeout / runtime error / callback error.
 static int rex_gsub_body(lua_State *L, pcre2_code_8 *re,
                          const char *subject, size_t slen,
-                         int replIdx, const char *replStr, int maxCount) {
-    pcre2_match_data_8 *md = pcre2_match_data_create_from_pattern(re, nullptr);
+                         int replIdx, const char *replStr, int maxCount,
+                         std::string *err) {
+    RexMatchData mdGuard;
+    mdGuard.md = pcre2_match_data_create_from_pattern(re, nullptr);
+    if (!mdGuard.md) {
+        *err = "regex error: out of memory";
+        return -1;
+    }
+    pcre2_match_data_8 *md = mdGuard.md;
     PCRE2_SIZE *ov = pcre2_get_ovector_pointer(md);
     std::string result;
     int count = 0;
     int offset = 0;
     while (offset <= (int)slen) {
         if (maxCount > 0 && count >= maxCount) break;
-        int rc = pcre2_match(re, (PCRE2_SPTR8)subject + offset, slen - offset,
-                             0, 0, md, rexMatchCtx());
-        if (rc < 0) break;
+        if (rex_timed_out()) { *err = kRexTimeoutMsg; return -1; }
+        int rc = pcre2_match(re, (PCRE2_SPTR8)subject, (PCRE2_SIZE)slen,
+                             (PCRE2_SIZE)offset, PCRE2_NO_UTF_CHECK, md, rexMatchCtx());
+        if (rex_timed_out()) { *err = kRexTimeoutMsg; return -1; }
+        if (rc == PCRE2_ERROR_NOMATCH) break;
+        if (rc <= 0) {
+            *err = rc == 0 ? std::string("regex error: match data too small")
+                           : rex_error_text(rc);
+            return -1;
+        }
         int mstart = (int)ov[0];
         int mend = (int)ov[1];
-        result.append(subject + offset, mstart);
+        result.append(subject + offset, mstart - offset);
         if (replIdx) {
             lua_pushvalue(L, replIdx);
-            lua_pushlstring(L, subject + offset + mstart, mend - mstart);
+            lua_pushlstring(L, subject + mstart, mend - mstart);
             for (int i = 1; i < rc; ++i) {
                 PCRE2_SIZE s = ov[2 * i];
                 PCRE2_SIZE e = ov[2 * i + 1];
                 if (s == PCRE2_UNSET || e == PCRE2_UNSET)
                     lua_pushnil(L);
                 else
-                    lua_pushlstring(L, subject + offset + s, e - s);
+                    lua_pushlstring(L, subject + s, e - s);
             }
-            lua_call(L, rc, 1);
+            // Old #20: lua_call let a callback error longjmp straight out of
+            // this C++ frame, leaking the match data and the result buffer.
+            // lua_pcall returns the error normally so the RAII guards free
+            // everything, then the caller raises after all PCRE2 state is gone.
+            int pcr = lua_pcall(L, rc, 1, 0);
+            if (pcr != LUA_OK) {
+                const char *m = lua_tostring(L, -1);
+                *err = m ? m : "regex replacement callback failed";
+                lua_pop(L, 1);
+                return -1;
+            }
             if (!lua_toboolean(L, -1)) {
                 // nil / false: keep the original match, exactly as Lua's
                 // string.gsub does and as lua_api.txt documents ("不替换").
-                result.append(subject + offset + mstart, mend - mstart);
+                result.append(subject + mstart, mend - mstart);
             } else if (lua_isstring(L, -1)) {
                 size_t rlen = 0;
                 const char *rstr = lua_tolstring(L, -1, &rlen);
@@ -1087,20 +1345,24 @@ static int rex_gsub_body(lua_State *L, pcre2_code_8 *re,
             // a conversion error from deep inside this C++ helper.
             lua_pop(L, 1);
         } else {
-            result += rex_expand_repl(replStr, md, subject + offset, slen - offset);
+            result += rex_expand_repl(replStr, md, subject, slen);
         }
         ++count;
         if (mstart == mend) {
             // Zero-width match ('x*', '(?=...)', ...): the match consumed
-            // nothing, so the byte AT the match position belongs to the
+            // nothing, so the code point AT the match position belongs to the
             // result and the scan has to move past it - the same position
             // would otherwise match again and the loop would never end.
-            // The byte under the empty match is emitted AFTER the
-            // replacement, exactly like Lua's string.gsub does.
-            int mpos = offset + mstart;
+            // Copy ONE WHOLE UTF-8 CHARACTER (not one byte): stepping onto a
+            // continuation byte made PCRE2 return BADUTF8, which used to be
+            // treated as "no more matches" and silently dropped the rest of
+            // the subject ('中文中文abc' with 'x*' replaced only once).
+            int mpos = mstart;
             if (mpos < (int)slen) {
-                result.append(subject + mpos, 1);
-                offset = mpos + 1;
+                int clen = rex_utf8_char_len(subject, slen, (size_t)mpos);
+                if (clen < 1) clen = 1;
+                result.append(subject + mpos, (size_t)clen);
+                offset = mpos + clen;
             } else {
                 // Empty match at the very end of the subject: nothing is
                 // left to copy and nothing is left to scan.
@@ -1108,7 +1370,7 @@ static int rex_gsub_body(lua_State *L, pcre2_code_8 *re,
                 break;
             }
         } else {
-            offset += mend;
+            offset = mend;
         }
     }
     // Tail: the bytes after the last match. The length is known, so this
@@ -1116,16 +1378,22 @@ static int rex_gsub_body(lua_State *L, pcre2_code_8 *re,
     // end of the subject, and reading past it pulled heap bytes - the
     // chunk header of the next allocation - into the result).
     if (offset < (int)slen) result.append(subject + offset, slen - offset);
-    pcre2_match_data_free(md);
     lua_pushlstring(L, result.data(), result.size());
     lua_pushinteger(L, count);
     return 2;
 }
 
 // rex.split / re:split - split the subject on every match.
+// Returns -1 with *err set on timeout / runtime error.
 static int rex_split_body(lua_State *L, pcre2_code_8 *re,
-                           const char *subject, size_t slen) {
-    pcre2_match_data_8 *md = pcre2_match_data_create_from_pattern(re, nullptr);
+                           const char *subject, size_t slen, std::string *err) {
+    RexMatchData mdGuard;
+    mdGuard.md = pcre2_match_data_create_from_pattern(re, nullptr);
+    if (!mdGuard.md) {
+        *err = "regex error: out of memory";
+        return -1;
+    }
+    pcre2_match_data_8 *md = mdGuard.md;
     PCRE2_SIZE *ov = pcre2_get_ovector_pointer(md);
     lua_newtable(L);
     int idx = 0;
@@ -1133,42 +1401,48 @@ static int rex_split_body(lua_State *L, pcre2_code_8 *re,
         // Empty subject: nothing to split. (A zero-width pattern would also
         // match for ever here - the old guard `mend < slen` is false for an
         // empty subject, so the scan never advanced.)
-        pcre2_match_data_free(md);
         return 1;
     }
     int offset = 0;   // scan position
     int piece = 0;    // start of the piece being collected
     while (offset <= (int)slen) {
-        int rc = pcre2_match(re, (PCRE2_SPTR8)subject + offset, slen - offset,
-                             0, 0, md, rexMatchCtx());
-        if (rc < 0) {
+        if (rex_timed_out()) { *err = kRexTimeoutMsg; return -1; }
+        int rc = pcre2_match(re, (PCRE2_SPTR8)subject, (PCRE2_SIZE)slen,
+                             (PCRE2_SIZE)offset, PCRE2_NO_UTF_CHECK, md, rexMatchCtx());
+        if (rex_timed_out()) { *err = kRexTimeoutMsg; return -1; }
+        if (rc == PCRE2_ERROR_NOMATCH) {
             // No more matches: push the rest
             lua_pushlstring(L, subject + piece, slen - piece);
             lua_rawseti(L, -2, ++idx);
             break;
         }
+        if (rc <= 0) {
+            *err = rc == 0 ? std::string("regex error: match data too small")
+                           : rex_error_text(rc);
+            return -1;
+        }
         int mstart = (int)ov[0];
         int mend = (int)ov[1];
         if (mend > mstart) {
             // A real separator: the piece ends where the separator starts.
-            lua_pushlstring(L, subject + piece, (offset + mstart) - piece);
+            lua_pushlstring(L, subject + piece, mstart - piece);
             lua_rawseti(L, -2, ++idx);
-            piece = offset + mend;
+            piece = mend;
             offset = piece;
         } else {
-            // Zero-width match: it separates nothing (the byte under the
-            // match stays in the current piece), but the scan MUST move on
-            // or the loop never ends.
-            int mpos = offset + mstart;
+            // Zero-width match: it separates nothing (the code point under
+            // the match stays in the current piece), but the scan MUST move
+            // on by one whole UTF-8 code point or the loop never ends.
+            int mpos = mstart;
             if (mpos >= (int)slen) {
                 lua_pushlstring(L, subject + piece, slen - piece);
                 lua_rawseti(L, -2, ++idx);
                 break;
             }
-            offset = mpos + 1;
+            int clen = rex_utf8_char_len(subject, slen, (size_t)mpos);
+            offset = mpos + (clen > 0 ? clen : 1);
         }
     }
-    pcre2_match_data_free(md);
     return 1;
 }
 
@@ -1177,11 +1451,19 @@ static int l_rex_find(lua_State *L) {
     size_t slen = 0;
     const char *subject = luaL_checklstring(L, 1, &slen);
     const char *pattern = luaL_checkstring(L, 2);
-    int init = (int)luaL_optinteger(L, 3, 1);
+    int init = luaIntOpt(L, 3, 1);
+    if (!rex_subject_valid(L, subject, slen)) return lua_error(L);
     pcre2_code_8 *re = rex_compile(L, pattern);
     if (!re) return lua_error(L);
-    int nret = rex_do_find(L, re, subject, (int)slen, init);
+    // Scope the std::string so it is destroyed before lua_error longjmps.
+    int nret;
+    {
+        std::string err;
+        nret = rex_do_find(L, re, subject, (int)slen, init, &err);
+        if (nret < 0) lua_pushlstring(L, err.data(), err.size());
+    }
     pcre2_code_free(re);
+    if (nret < 0) return lua_error(L);
     return nret;
 }
 
@@ -1190,22 +1472,39 @@ static int l_rex_match(lua_State *L) {
     size_t slen = 0;
     const char *subject = luaL_checklstring(L, 1, &slen);
     const char *pattern = luaL_checkstring(L, 2);
-    int init = (int)luaL_optinteger(L, 3, 1);
+    int init = luaIntOpt(L, 3, 1);
+    if (!rex_subject_valid(L, subject, slen)) return lua_error(L);
     pcre2_code_8 *re = rex_compile(L, pattern);
     if (!re) return lua_error(L);
-    pcre2_match_data_8 *md = pcre2_match_data_create_from_pattern(re, nullptr);
-    PCRE2_SIZE *ov = pcre2_get_ovector_pointer(md);
-    int start = (init > 0) ? init - 1 : 0;
-    if (start > (int)slen) start = (int)slen;
-    int rc = pcre2_match(re, (PCRE2_SPTR8)subject + start, slen - start,
-                         0, 0, md, rexMatchCtx());
-    if (rc < 0) {
-        lua_pushnil(L);
-    } else {
-        lua_pushlstring(L, subject + start + ov[0],
-                        ov[1] - ov[0]);
+    RexMatchData mdGuard;
+    mdGuard.md = pcre2_match_data_create_from_pattern(re, nullptr);
+    if (!mdGuard.md) {
+        pcre2_code_free(re);
+        lua_pushliteral(L, "regex error: out of memory");
+        return lua_error(L);
     }
-    pcre2_match_data_free(md);
+    PCRE2_SIZE *ov = pcre2_get_ovector_pointer(mdGuard.md);
+    int start = rex_start_offset(subject, (int)slen, init);
+    int rc = pcre2_match(re, (PCRE2_SPTR8)subject, (PCRE2_SIZE)slen,
+                         (PCRE2_SIZE)start, PCRE2_NO_UTF_CHECK, mdGuard.md, rexMatchCtx());
+    if (rc == PCRE2_ERROR_NOMATCH || rex_is_limit_error(rc)) {
+        lua_pushnil(L);
+    } else if (rc <= 0) {
+        // Report BADUTF8/BADOFFSET etc. instead of silently treating them as
+        // "no match"; free everything before lua_error (no longjmp across
+        // live C++/PCRE2 resources).
+        pcre2_code_free(re);
+        {
+            std::string msg = rc == 0 ? std::string("regex error: match data too small")
+                                      : rex_error_text(rc);
+            lua_pushlstring(L, msg.data(), msg.size());
+        }
+        pcre2_match_data_free(mdGuard.md);
+        mdGuard.md = nullptr;
+        return lua_error(L);
+    } else {
+        lua_pushlstring(L, subject + ov[0], ov[1] - ov[0]);
+    }
     pcre2_code_free(re);
     return 1;
 }
@@ -1216,10 +1515,17 @@ static int l_rex_gmatch(lua_State *L) {
     size_t slen = 0;
     const char *subject = luaL_checklstring(L, 1, &slen);
     const char *pattern = luaL_checkstring(L, 2);
+    if (!rex_subject_valid(L, subject, slen)) return lua_error(L);
     pcre2_code_8 *re = rex_compile(L, pattern);
     if (!re) return lua_error(L);
-    int n = rex_gmatch_body(L, re, subject, slen);
+    int n;
+    {
+        std::string err;
+        n = rex_gmatch_body(L, re, subject, slen, &err);
+        if (n < 0) lua_pushlstring(L, err.data(), err.size());
+    }
     pcre2_code_free(re);
+    if (n < 0) return lua_error(L);
     return n;
 }
 
@@ -1230,7 +1536,8 @@ static int l_rex_gsub(lua_State *L) {
     const char *pattern = luaL_checkstring(L, 2);
     int has_repl_fn = lua_isfunction(L, 3);
     const char *repl_str = has_repl_fn ? nullptr : luaL_checkstring(L, 3);
-    int max_count = (int)luaL_optinteger(L, 4, 0); // 0 = unlimited
+    int max_count = luaIntOpt(L, 4, 0); // 0 = unlimited
+    if (!rex_subject_valid(L, subject, slen)) return lua_error(L);
     pcre2_code_8 *re = rex_compile(L, pattern);
     if (!re) return lua_error(L);
 
@@ -1242,9 +1549,15 @@ static int l_rex_gsub(lua_State *L) {
     // unconditionally called parameter 3 as a Lua function, so a STRING repl
     // with an explicit max raised a runtime error. A single loop avoids the
     // split path entirely and keeps count semantics identical for both kinds.
-    int n = rex_gsub_body(L, re, subject, slen,
-                           has_repl_fn ? 3 : 0, repl_str, max_count);
+    int n;
+    {
+        std::string err;
+        n = rex_gsub_body(L, re, subject, slen,
+                           has_repl_fn ? 3 : 0, repl_str, max_count, &err);
+        if (n < 0) lua_pushlstring(L, err.data(), err.size());
+    }
     pcre2_code_free(re);
+    if (n < 0) return lua_error(L);
     return n;
 }
 
@@ -1253,10 +1566,17 @@ static int l_rex_split(lua_State *L) {
     size_t slen = 0;
     const char *subject = luaL_checklstring(L, 1, &slen);
     const char *pattern = luaL_checkstring(L, 2);
+    if (!rex_subject_valid(L, subject, slen)) return lua_error(L);
     pcre2_code_8 *re = rex_compile(L, pattern);
     if (!re) return lua_error(L);
-    int n = rex_split_body(L, re, subject, slen);
+    int n;
+    {
+        std::string err;
+        n = rex_split_body(L, re, subject, slen, &err);
+        if (n < 0) lua_pushlstring(L, err.data(), err.size());
+    }
     pcre2_code_free(re);
+    if (n < 0) return lua_error(L);
     return n;
 }
 
@@ -1267,8 +1587,16 @@ static int l_rex_re_find(lua_State *L) {
     pcre2_code_8 *re = *(pcre2_code_8 **)luaL_checkudata(L, 1, "rex_regex");
     size_t slen = 0;
     const char *subject = luaL_checklstring(L, 2, &slen);
-    int init = (int)luaL_optinteger(L, 3, 1);
-    return rex_do_find(L, re, subject, (int)slen, init);
+    int init = luaIntOpt(L, 3, 1);
+    if (!rex_subject_valid(L, subject, slen)) return lua_error(L);
+    int nret;
+    {
+        std::string err;
+        nret = rex_do_find(L, re, subject, (int)slen, init, &err);
+        if (nret < 0) lua_pushlstring(L, err.data(), err.size());
+    }
+    if (nret < 0) return lua_error(L);
+    return nret;
 }
 
 // re:match(subject, init?) -> string | nil
@@ -1276,18 +1604,29 @@ static int l_rex_re_match(lua_State *L) {
     pcre2_code_8 *re = *(pcre2_code_8 **)luaL_checkudata(L, 1, "rex_regex");
     size_t slen = 0;
     const char *subject = luaL_checklstring(L, 2, &slen);
-    int init = (int)luaL_optinteger(L, 3, 1);
+    int init = luaIntOpt(L, 3, 1);
+    if (!rex_subject_valid(L, subject, slen)) return lua_error(L);
     pcre2_match_data_8 *md = pcre2_match_data_create_from_pattern(re, nullptr);
+    if (!md) {
+        lua_pushliteral(L, "regex error: out of memory");
+        return lua_error(L);
+    }
     PCRE2_SIZE *ov = pcre2_get_ovector_pointer(md);
-    int start = (init > 0) ? init - 1 : 0;
-    if (start > (int)slen) start = (int)slen;
-    int rc = pcre2_match(re, (PCRE2_SPTR8)subject + start, slen - start,
-                         0, 0, md, rexMatchCtx());
-    if (rc < 0) {
+    int start = rex_start_offset(subject, (int)slen, init);
+    int rc = pcre2_match(re, (PCRE2_SPTR8)subject, (PCRE2_SIZE)slen,
+                         (PCRE2_SIZE)start, PCRE2_NO_UTF_CHECK, md, rexMatchCtx());
+    if (rc == PCRE2_ERROR_NOMATCH || rex_is_limit_error(rc)) {
         lua_pushnil(L);
+    } else if (rc <= 0) {
+        pcre2_match_data_free(md);
+        {
+            std::string msg = rc == 0 ? std::string("regex error: match data too small")
+                                      : rex_error_text(rc);
+            lua_pushlstring(L, msg.data(), msg.size());
+        }
+        return lua_error(L);
     } else {
-        lua_pushlstring(L, subject + start + ov[0],
-                        ov[1] - ov[0]);
+        lua_pushlstring(L, subject + ov[0], ov[1] - ov[0]);
     }
     pcre2_match_data_free(md);
     return 1;
@@ -1298,7 +1637,15 @@ static int l_rex_re_gmatch(lua_State *L) {
     pcre2_code_8 *re = *(pcre2_code_8 **)luaL_checkudata(L, 1, "rex_regex");
     size_t slen = 0;
     const char *subject = luaL_checklstring(L, 2, &slen);
-    return rex_gmatch_body(L, re, subject, slen);
+    if (!rex_subject_valid(L, subject, slen)) return lua_error(L);
+    int n;
+    {
+        std::string err;
+        n = rex_gmatch_body(L, re, subject, slen, &err);
+        if (n < 0) lua_pushlstring(L, err.data(), err.size());
+    }
+    if (n < 0) return lua_error(L);
+    return n;
 }
 
 // re:gsub(subject, repl, max?) -> result, count
@@ -1308,9 +1655,17 @@ static int l_rex_re_gsub(lua_State *L) {
     const char *subject = luaL_checklstring(L, 2, &slen);
     int has_repl_fn = lua_isfunction(L, 3);
     const char *repl_str = has_repl_fn ? nullptr : luaL_checkstring(L, 3);
-    int max_count = (int)luaL_optinteger(L, 4, 0);
-    return rex_gsub_body(L, re, subject, slen,
-                          has_repl_fn ? 3 : 0, repl_str, max_count);
+    int max_count = luaIntOpt(L, 4, 0);
+    if (!rex_subject_valid(L, subject, slen)) return lua_error(L);
+    int n;
+    {
+        std::string err;
+        n = rex_gsub_body(L, re, subject, slen,
+                          has_repl_fn ? 3 : 0, repl_str, max_count, &err);
+        if (n < 0) lua_pushlstring(L, err.data(), err.size());
+    }
+    if (n < 0) return lua_error(L);
+    return n;
 }
 
 // re:split(subject) -> {piece1, piece2, ...}
@@ -1318,7 +1673,15 @@ static int l_rex_re_split(lua_State *L) {
     pcre2_code_8 *re = *(pcre2_code_8 **)luaL_checkudata(L, 1, "rex_regex");
     size_t slen = 0;
     const char *subject = luaL_checklstring(L, 2, &slen);
-    return rex_split_body(L, re, subject, slen);
+    if (!rex_subject_valid(L, subject, slen)) return lua_error(L);
+    int n;
+    {
+        std::string err;
+        n = rex_split_body(L, re, subject, slen, &err);
+        if (n < 0) lua_pushlstring(L, err.data(), err.size());
+    }
+    if (n < 0) return lua_error(L);
+    return n;
 }
 
 LuaEngine::LuaEngine() {
@@ -1602,6 +1965,11 @@ bool LuaEngine::run(const std::string &script,
                       + std::chrono::milliseconds(budget.wallMs);
         lua_sethook(L, &s_instructionHook, LUA_MASKCOUNT, 2048);
         int pc = lua_pcall(L, 0, 1, 0);
+        // Checked BEFORE the deadline is cleared. The VM hook only runs on
+        // the next batch of VM instructions, so a short script whose few
+        // instructions perform heavy C work (string.rep of tens of MB, a
+        // large allocation) can return LUA_OK long after the deadline.
+        const bool wallExpired = std::chrono::steady_clock::now() >= g_runDeadline;
         lua_sethook(L, nullptr, 0, 0);   // remove the hook regardless of outcome
         // The budget and the deadline belong to THIS run only: clear them,
         // so a later run cannot inherit an already exceeded deadline.
@@ -1613,6 +1981,13 @@ bool LuaEngine::run(const std::string &script,
                 const char *s = lua_tostring(L, -1);
                 *errMsg = s ? s : "runtime error";
             }
+            lua_pop(L, 1);
+            ok = false;
+        } else if (wallExpired) {
+            // Past the wall-clock budget but no VM instruction ran after the
+            // deadline to let the hook raise: report a timeout, not a pass.
+            if (errMsg)
+                *errMsg = "script timeout: execution exceeded the wall-clock limit";
             lua_pop(L, 1);
             ok = false;
         } else {
@@ -1667,7 +2042,12 @@ bool LuaEngine::run(const std::string &script,
 
     // On failure the scratch state is meaningless and the live buffer must
     // not be touched: return immediately (output already appended above).
+    // Old #2: a failed/timed-out run that ALREADY committed a direct host
+    // write (pecia.doc.apply_edit / doc.replace_all) did change the document,
+    // so report applied=true instead of claiming nothing happened. No
+    // rollback is attempted - the caller is told to read the document back.
     if (!ok) {
+        if (result && ctx.hostWroteDocument) result->applied = true;
         free(origText);
         return false;
     }
@@ -1689,6 +2069,7 @@ bool LuaEngine::run(const std::string &script,
         }
     }
     if (!ok) {
+        if (result && ctx.hostWroteDocument) result->applied = true;
         free(origText);
         return false;
     }
@@ -1716,6 +2097,8 @@ bool LuaEngine::run(const std::string &script,
         // or structurally unsafe buffer.
         ok = false;
         if (errMsg) *errMsg = "NUL is not supported in editor text";
+        // A direct host write earlier in the run is still in the document.
+        if (result && ctx.hostWroteDocument) result->applied = true;
         free(origText);
         free(finalText);
         return false;
@@ -1730,6 +2113,8 @@ bool LuaEngine::run(const std::string &script,
             ok = false;
             if (errMsg)
                 *errMsg = "cannot combine direct host document writes with scratch-buffer edits";
+            // The direct host write already landed; report it honestly.
+            if (result) result->applied = true;
             free(origText);
             free(finalText);
             return false;

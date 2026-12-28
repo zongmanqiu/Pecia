@@ -4,9 +4,11 @@
 // and continuous-wrap line counts are not recomputed on pure vertical scroll.
 #include "test_assert.h"
 
+#include <FL/Fl.H>
 #include <FL/Fl_Text_Buffer.H>
 #include <FL/Fl_Text_Display.H>
 
+#include <climits>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -26,6 +28,12 @@ public:
     int rows() const { return mNVisibleLines; }
     int topLine() const { return mTopLineNum; }
     int wrappedLineCount() const { return mNBufferLines; }
+    int preciseWrappedCount() const {
+        int retPos = 0, retLines = 0, retLineStart = 0, retLineEnd = 0;
+        wrapped_line_counter(buffer(), 0, buffer()->length(), INT_MAX, true, 0,
+                             &retPos, &retLines, &retLineStart, &retLineEnd);
+        return retLines;
+    }
     unsigned long long computes() const { return mPeciaWidthComputeCount; }
     unsigned long long hits() const { return mPeciaWidthCacheHitCount; }
     unsigned long long asciiFast() const { return mPeciaAsciiFastCount; }
@@ -42,6 +50,9 @@ public:
     unsigned long long wrapIndexBuilds() const { return mPeciaWrapIndexBuildCount; }
     unsigned long long wrapIndexLookups() const { return mPeciaWrapIndexLookupCount; }
     int lineCountForTest() const { return mNBufferLines + 1; }
+    int firstChar() const { return mFirstChar; }
+    int lineStart(int row) const { return mLineStarts[row]; }
+    bool seesEnd(int pos) const { int x = 0, y = 0; return position_to_xy(pos, &x, &y) == 1; }
     void resetStats() {
         mPeciaWidthComputeCount = 0;
         mPeciaWidthCacheHitCount = 0;
@@ -242,12 +253,17 @@ static void test_wrap_counts_are_cached_across_vertical_scroll()
     CHECK_EQ(d.rawRecomputes(), raw0);
     CHECK_EQ(d.wrapRecomputes(), wrap0);
 
-    // A text edit invalidates the physical-line cache once; wrapped layout is
-    // updated incrementally by buffer_modified_cb and still needs no recount.
+    // V-55: a text edit marks the wrapped line count dirty so the next
+    // recalc_display() recomputes mNBufferLines once with count_lines(),
+    // clearing CJK incremental drift. Pure scrolling after it still does none.
     buf.insert(0, "x");
     d.recalc_display();
     CHECK_EQ(d.rawRecomputes(), raw0 + 1);
-    CHECK_EQ(d.wrapRecomputes(), wrap0);
+    CHECK_EQ(d.wrapRecomputes(), wrap0 + 1);
+    const unsigned long long wrap1 = d.wrapRecomputes();
+    d.scroll(d.topLine() + 5, 0);
+    d.recalc_display();
+    CHECK_EQ(d.wrapRecomputes(), wrap1);
 
     // A real width change must still rewrap exactly once (or once per width pass).
     d.resize(0, 0, 420, 360);
@@ -379,26 +395,190 @@ static void test_wrap_display_row_index_matches_layout_and_invalidates()
     checkWrapRowsAgainstLayout(d);
     CHECK_EQ(d.wrapIndexBuilds(), 1ULL);   // pure lookups reuse checkpoints
 
-    // Text edit invalidates the wrapped-row index; next lookup rebuilds it.
+    // V-60: an edit invalidates the wrapped-row index; the next lookup rebuilds
+    // it on demand (bounded by target line) and rows match the wrap layout.
+    // Do not assert a fixed build count: that used to lock in full rebuilds.
+    unsigned long long builds = d.wrapIndexBuilds();
     buf.insert(0, "edited\nline ");
     d.recalc_display();
     d.indexedLineStart(1);
-    CHECK_EQ(d.wrapIndexBuilds(), 2ULL);
+    CHECK(d.wrapIndexBuilds() > builds);
     checkWrapRowsAgainstLayout(d);
 
     // Width change invalidates too and rebuilt rows match FLTK's wrap layout.
+    builds = d.wrapIndexBuilds();
     d.resize(0, 0, 420, 360);
     d.recalc_display();
     d.indexedLineStart(1);
-    CHECK_EQ(d.wrapIndexBuilds(), 3ULL);
+    CHECK(d.wrapIndexBuilds() > builds);
     checkWrapRowsAgainstLayout(d);
 
     // Font/style-table changes also invalidate through the layout caches.
+    builds = d.wrapIndexBuilds();
     d.textsize(16);
     d.recalc_display();
     d.indexedLineStart(1);
-    CHECK_EQ(d.wrapIndexBuilds(), 4ULL);
+    CHECK(d.wrapIndexBuilds() > builds);
     checkWrapRowsAgainstLayout(d);
+}
+
+// V-55: editing a CJK wrapped document must not let mNBufferLines drift
+// away from count_lines() across keystrokes, and scrolling to the bottom
+// must reach the document end. Pure scrolling still does zero recomputes.
+static void test_cjk_wrap_edit_keeps_line_count_drift_free()
+{
+    Fl_Text_Buffer buf;
+    TestDisplay d;
+    d.textfont(FL_COURIER);
+    d.textsize(14);
+    std::string text;
+    for (int i = 0; i < 160; ++i)
+        text += "中文测试，标点与英文 mixed words 一起折行显示，保证宽度足够触发多行 " + std::to_string(i) + "\n";
+    buf.text(text.c_str());
+    d.buffer(&buf);
+    d.wrap_mode(Fl_Text_Display::WRAP_AT_BOUNDS, 0);
+    d.recalc_display();
+
+    const unsigned long long recomputesBefore = d.wrapRecomputes();
+    for (int s = 0; s < 20; ++s) {
+        d.scroll(s * 3, 0);
+        d.recalc_display();
+    }
+    CHECK_EQ(d.wrapRecomputes(), recomputesBefore);   // pure scroll: 0 recomputes
+
+    for (int step = 0; step < 120; ++step) {
+        const int pos = (step * 97) % buf.length();
+        if (step % 3 == 0 && pos + 6 <= buf.length())
+            buf.remove(pos, pos + 6);
+        else
+            buf.insert(pos, "中文测试，");
+        d.recalc_display();
+        if (step % 10 == 9) {
+            const int expected = d.count_lines(0, buf.length(), true);
+            const int diff = d.wrappedLineCount() - expected;
+            CHECK(diff <= 3 && diff >= -3);
+        }
+    }
+    d.scroll(999999, 0);
+    d.recalc_display();
+    CHECK(d.seesEnd(buf.length()));
+}
+
+// V-55 二次缺陷: >16 KB 的折行缓冲在脏标记后不得用 estimate_lines() 估算
+// mNBufferLines; CJK/CRLF/Tab 混排编辑后估算行数少于真实折行数, 滚到底时
+// 文档末尾不可见。纯滚动仍不得触发重算。
+static void test_large_cjk_wrap_edit_reaches_end()
+{
+    Fl_Text_Buffer buf;
+    TestDisplay d;
+    d.textfont(FL_COURIER);
+    d.textsize(14);
+    d.resize(0, 0, 200, 360);
+    std::string text;
+    for (int i = 0; i < 600; ++i) {
+        std::string line = "\t中文测试，标点与英文\t mixed";
+        while (line.size() < 32) line += "\xE4\xB8\xAD";
+        line += "\r\n";
+        text += line;
+    }
+    buf.text(text.c_str());
+    d.buffer(&buf);
+    d.wrap_mode(Fl_Text_Display::WRAP_AT_BOUNDS, 0);
+    d.recalc_display();
+    CHECK(buf.length() > 16384);
+
+    const unsigned long long wrap0 = d.wrapRecomputes();
+    d.scroll(d.topLine() + 5, 0);
+    d.recalc_display();
+    CHECK_EQ(d.wrapRecomputes(), wrap0);   // pure scroll: 0 recomputes
+
+    for (int s = 0; s < 30; ++s) {
+        int pos = (s * 613) % buf.length();
+        while (pos > 0 && (buf.byte_at(pos) & 0xC0) == 0x80) --pos;
+        buf.insert(pos, s % 3 ? "中文" : "X");
+        d.recalc_display();
+    }
+    CHECK_EQ(d.wrappedLineCount(), d.preciseWrappedCount());
+    d.scroll(999999, 0);
+    d.recalc_display();
+    CHECK(d.seesEnd(buf.length()));
+}
+
+// V-58: deleting the newline right before a physical-line checkpoint must
+// drop that checkpoint instead of keeping a mid-line offset forever.
+static void test_checkpoint_merge_newline_boundary()
+{
+    Fl_Text_Buffer buf;
+    TestDisplay d;
+    d.textfont(FL_COURIER);
+    d.textsize(14);
+    std::string text;
+    for (int i = 0; i < 600; ++i)
+        text += "LINE_" + std::to_string(i) + "_xxxxxxxxxxx\n";
+    buf.text(text.c_str());
+    d.buffer(&buf);
+    d.wrap_mode(Fl_Text_Display::WRAP_NONE, 0);
+    d.recalc_display();
+
+    const int cpOff = d.indexedLineStart(257);
+    if (cpOff > 0 && cpOff <= buf.length()) {
+        buf.remove(cpOff - 1, cpOff);   // merge line 257 into 256
+        d.recalc_display();
+        d.scroll(256, 0);
+        d.recalc_display();
+        CHECK_EQ(d.topLine(), 256);
+        const int start = d.firstChar();
+        CHECK(start == 0 || buf.byte_at(start - 1) == '\n');
+        CHECK_EQ(d.lineStart(0), start);
+    }
+}
+
+// V-59: small 1-line scrolls must reuse mLineStarts[] instead of consulting
+// the checkpoint index on every event.
+static void test_small_scroll_skips_checkpoint_index()
+{
+    Fl_Text_Buffer buf;
+    TestDisplay d;
+    d.textfont(FL_COURIER);
+    d.textsize(14);
+    buf.text(manyLines(240, 0).c_str());
+    d.buffer(&buf);
+    d.wrap_mode(Fl_Text_Display::WRAP_NONE, 0);
+    d.recalc_display();
+    d.scroll(100, 0);
+    d.recalc_display();
+
+    const unsigned long long before = d.indexLookups();
+    for (int s = 0; s < 10; ++s) {
+        d.scroll(d.topLine() + 1, 0);
+        d.recalc_display();
+    }
+    CHECK_EQ(d.indexLookups(), before);
+}
+
+// V-62: fonts whose native string_width gives CR one cell (Cascadia Mono)
+// must not use the ASCII fast path that skips CR, or CRLF width is 1 cell short.
+static void test_crlf_matches_native_when_cr_has_width()
+{
+    const int numFonts = static_cast<int>(Fl::set_fonts(nullptr));
+    int cascadia = 0;
+    for (int i = 0; i < numFonts; ++i) {
+        const char *name = Fl::get_font_name(i);
+        if (name && std::strcmp(name, "Cascadia Mono") == 0) { cascadia = i; break; }
+    }
+    if (!cascadia) return;   // font not installed on this machine
+    Fl_Text_Buffer buf;
+    TestDisplay d;
+    d.textfont(cascadia);
+    d.textsize(14);
+    std::string text;
+    for (int i = 0; i < 100; ++i) text += "abcdefghij\r\n";
+    buf.text(text.c_str());
+    d.buffer(&buf);
+    d.wrap_mode(Fl_Text_Display::WRAP_NONE, 0);
+    d.recalc_display();
+    for (int r = 0; r < d.rows(); ++r)
+        CHECK_EQ(d.cachedWidth(r), d.rawRowWidth(r));
 }
 
 int main()
@@ -410,6 +590,11 @@ int main()
     test_wrap_counts_are_cached_across_vertical_scroll();
     test_sparse_line_index_matches_buffer_across_edits();
     test_wrap_display_row_index_matches_layout_and_invalidates();
+    test_cjk_wrap_edit_keeps_line_count_drift_free();
+    test_large_cjk_wrap_edit_reaches_end();
+    test_checkpoint_merge_newline_boundary();
+    test_small_scroll_skips_checkpoint_index();
+    test_crlf_matches_native_when_cr_has_width();
 
     const int fails = test::failCount();
     std::fprintf(stderr, "%d checks, %d failures\n", test::checkCount(), fails);

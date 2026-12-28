@@ -12,7 +12,12 @@
 //   --!param where=before|after: ...   -> choices {before, after}, default before
 struct LuaParam {
     std::string name;         // Lua identifier (also the `params` key)
-    std::string defValue;     // "" when no default
+    std::string defValue;     // "" when no default, or the default's value
+    // V-39: `--!param x=:` declares an explicit empty default. An empty
+    // defValue alone cannot tell that apart from "--!param x:" (no default),
+    // which made script.run reject the explicit-empty-default form as
+    // "param missing" while the UI dialog accepted it.
+    bool hasDefault = false;
     std::string description;  // resolved for the requested language ("" = falls back to name)
     std::vector<std::string> choices;      // non-empty = dropdown (| separated)
     std::vector<std::string> choiceLabels; // display text per choice (empty = use value)

@@ -20,6 +20,16 @@ namespace pecia {
 //   字体的宽度。face 与 size 才是真正决定 fl_width 结果的输入。
 class TextWidthCache {
 public:
+    // V-44: 容量上限（条目数与估算字节）。分块大文档跨块累积几百万唯一词会
+    // 吃掉几百 MB；超限时整体清空重建（宽度缓存清了只重测字宽，不影响正确性）。
+    static constexpr size_t kDefaultMaxEntries = 200000;
+    static constexpr size_t kDefaultMaxBytes = 32u * 1024u * 1024u;
+
+    TextWidthCache() = default;
+    TextWidthCache(size_t maxEntries, size_t maxBytes)
+        : m_maxEntries(maxEntries > 0 ? maxEntries : 1),
+          m_maxBytes(maxBytes > 0 ? maxBytes : 1) {}
+
     struct Key {
         std::string text;
         int face = 0;
@@ -55,15 +65,33 @@ public:
 
     void store(const std::string& text, int face, int size, float width)
     {
-        m_map[Key{ text, face, size }] = width;
+        Key key{ text, face, size };
+        auto it = m_map.find(key);
+        if (it != m_map.end()) {
+            it->second = width;
+            return;
+        }
+        // 粗略估算每条开销：文本副本 + key/value/节点/桶开销。
+        const size_t entryBytes = text.size() + 64u;
+        if (m_map.size() + 1 > m_maxEntries || m_bytes + entryBytes > m_maxBytes) {
+            m_map.clear();
+            m_bytes = 0;
+        }
+        if (entryBytes > m_maxBytes || m_maxEntries == 0) return;
+        m_map.emplace(std::move(key), width);
+        m_bytes += entryBytes;
     }
 
-    void clear() { m_map.clear(); }
+    void clear() { m_map.clear(); m_bytes = 0; }
     size_t size() const { return m_map.size(); }
     bool empty() const { return m_map.empty(); }
+    size_t approx_bytes() const { return m_bytes; }
 
 private:
     std::unordered_map<Key, float, Hash> m_map;
+    size_t m_maxEntries = kDefaultMaxEntries;
+    size_t m_maxBytes = kDefaultMaxBytes;
+    size_t m_bytes = 0;
 };
 
 }  // namespace pecia

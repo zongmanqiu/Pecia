@@ -22,6 +22,16 @@
 #include <FL/Fl_Preferences.H>
 #include <FL/Fl_Text_Editor.H>
 
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+
+namespace ImeInPlace {
+bool compositionShouldUpdate(bool resultOk, const std::wstring &compW);
+int compositionCursorUnits(const std::wstring &compW, LONG cp);
+}
+
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -233,6 +243,16 @@ void test_destroy_cancels_inflight_ai_request(
     }
 }
 
+static void test_ime_composition_decisions() {
+    CHECK(!ImeInPlace::compositionShouldUpdate(false, L""));
+    CHECK(!ImeInPlace::compositionShouldUpdate(true, L""));
+    CHECK(ImeInPlace::compositionShouldUpdate(false, L"shijie"));
+    CHECK(ImeInPlace::compositionShouldUpdate(true, L"shijie"));
+    CHECK_EQ(ImeInPlace::compositionCursorUnits(L"shijie", -1), 6);
+    CHECK_EQ(ImeInPlace::compositionCursorUnits(L"你shijie", -1), 9);
+    CHECK_EQ(ImeInPlace::compositionCursorUnits(L"shijie", 2), 2);
+}
+
 } // namespace
 
 int main() {
@@ -277,6 +297,7 @@ int main() {
         }
 
         test_destroy_cancels_inflight_ai_request(cfg, logPath);
+        test_ime_composition_decisions();
     }
     fs::remove_all(scratch, ec);
 

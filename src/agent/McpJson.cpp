@@ -16,18 +16,18 @@ void encodeInto(const OpValue &v, std::string &out, int depth);
 // not a valid sequence (bad continuation, overlong, surrogate half, out of
 // range, truncated). Valid sequences are copied through verbatim; broken
 // ones are replaced by U+FFFD so a frame is always valid UTF-8.
-int utf8SeqLen(const std::string &s, size_t i)
+int utf8SeqLenAt(const char *s, size_t size, size_t i)
 {
     const unsigned char c = (unsigned char)s[i];
     if (c < 0x80) return 1;
     if (c < 0xC2) return 0;                       // continuation byte / overlong
     if (c < 0xE0) {                               // 2-byte: C2..DF
-        if (i + 1 >= s.size()) return 0;
+        if (i + 1 >= size) return 0;
         const unsigned char c1 = (unsigned char)s[i + 1];
         return (c1 >= 0x80 && c1 <= 0xBF) ? 2 : 0;
     }
     if (c < 0xF0) {                               // 3-byte: E0..EF
-        if (i + 2 >= s.size()) return 0;
+        if (i + 2 >= size) return 0;
         const unsigned char c1 = (unsigned char)s[i + 1];
         const unsigned char c2 = (unsigned char)s[i + 2];
         if (c1 < 0x80 || c1 > 0xBF) return 0;
@@ -37,7 +37,7 @@ int utf8SeqLen(const std::string &s, size_t i)
         return 3;
     }
     if (c < 0xF5) {                               // 4-byte: F0..F4
-        if (i + 3 >= s.size()) return 0;
+        if (i + 3 >= size) return 0;
         const unsigned char c1 = (unsigned char)s[i + 1];
         const unsigned char c2 = (unsigned char)s[i + 2];
         const unsigned char c3 = (unsigned char)s[i + 3];
@@ -49,6 +49,11 @@ int utf8SeqLen(const std::string &s, size_t i)
         return 4;
     }
     return 0;
+}
+
+int utf8SeqLen(const std::string &s, size_t i)
+{
+    return utf8SeqLenAt(s.data(), s.size(), i);
 }
 
 void encodeString(const std::string &s, std::string &out)
@@ -251,7 +256,19 @@ struct Parser {
             char c = *p++;
             if (c == '"') break;
             if ((unsigned char)c < 0x20) return fail("raw control char in string");
-            if (c != '\\') { s += c; if (s.size() > kMaxTextLen) return fail("string too long"); continue; }
+            if (c != '\\') {
+                if ((unsigned char)c >= 0x80) {
+                    const char *start = p - 1;
+                    const int n = utf8SeqLenAt(start, (size_t)(end - start), 0);
+                    if (n <= 0) return fail("raw invalid UTF-8 in string");
+                    s.append(start, (size_t)n);
+                    p = start + n;
+                } else {
+                    s += c;
+                }
+                if (s.size() > kMaxTextLen) return fail("string too long");
+                continue;
+            }
             if (p >= end) return fail("unterminated escape");
             char e = *p++;
             switch (e) {

@@ -72,6 +72,7 @@ private:
     std::vector<char>        m_mono;    // -1 unknown, 0/1 = isMono(m_all[i])
     std::string m_current;
     std::string m_chosen;
+    class Fl_Button *m_okBtn    = nullptr;     // disabled while the list is empty
     SearchInput     *m_search  = nullptr;      // 共享搜索框(ThemeWidgets.h)
     Fl_Box          *m_searchHint = nullptr;   // 输入内浅色提示字(共用搜索框)
     Fl_Check_Button *m_monoBox = nullptr;

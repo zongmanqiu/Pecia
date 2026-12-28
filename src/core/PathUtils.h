@@ -24,6 +24,16 @@ namespace pathutil {
 // Returns the directory containing the running executable as a UTF-8
 // string (no trailing slash).  Returns an empty string if it cannot be
 // determined; callers should then fall back to CWD-relative paths.
+inline std::string exeDirFromPath(const std::string &exeUtf8) {
+    std::string dir = exeUtf8;
+    auto p = dir.find_last_of("\\/");
+    if (p == std::string::npos) return dir;
+    const bool driveRoot = p == 2 && dir[1] == ':' &&
+        ((dir[0] >= 'A' && dir[0] <= 'Z') || (dir[0] >= 'a' && dir[0] <= 'z'));
+    dir.resize(driveRoot ? p + 1 : p);
+    return dir;
+}
+
 inline std::string exeDir() {
 #if defined(_WIN32)
     DWORD capacity = FL_PATH_MAX;
@@ -41,9 +51,7 @@ inline std::string exeDir() {
     if (len > 0) {
         std::string utf8(static_cast<size_t>(len - 1), '\0');
         WideCharToMultiByte(CP_UTF8, 0, wbuf.data(), -1, &utf8[0], len, nullptr, nullptr);
-        auto p = utf8.find_last_of("\\/");
-        if (p != std::string::npos) utf8.resize(p);
-        return utf8;
+        return exeDirFromPath(utf8);
     }
 #endif
     return std::string();

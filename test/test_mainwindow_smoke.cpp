@@ -174,6 +174,53 @@ private:
     std::vector<std::pair<fs::path, std::string>> m_saved;
 };
 
+static fs::path luaDraftFilePath() {
+    wchar_t exePath[32768];
+    const DWORD n = GetModuleFileNameW(
+        nullptr, exePath, sizeof(exePath) / sizeof(exePath[0]));
+    if (n == 0 || n >= sizeof(exePath) / sizeof(exePath[0])) return {};
+    return fs::path(exePath).parent_path() / "script.last.txt";
+}
+
+// console.set persists the draft to script.last.txt next to the exe. Restore
+// the file's existence and exact bytes on exit: calling console.set("") when
+// no draft file existed would leave a 0-byte residue behind.
+class ScopedLuaDraftFile {
+public:
+    ScopedLuaDraftFile(HostRegistry &registry, const std::string &text)
+        : m_registry(registry), m_path(luaDraftFilePath()), m_text(text) {
+        if (m_path.empty()) return;
+        std::error_code ec;
+        m_existed = fs::exists(m_path, ec);
+        if (m_existed) {
+            std::ifstream in(m_path, std::ios::binary);
+            if (in) {
+                m_bytes.assign((std::istreambuf_iterator<char>(in)),
+                               std::istreambuf_iterator<char>());
+            }
+        }
+    }
+    ~ScopedLuaDraftFile() {
+        std::error_code ec;
+        if (m_existed) {
+            std::map<std::string, OpValue> args;
+            args["code"] = OpValue::makeStr(m_text);
+            m_registry.dispatch("console.set", args);
+            std::ofstream out(m_path, std::ios::binary | std::ios::trunc);
+            if (out) out.write(m_bytes.data(), (std::streamsize)m_bytes.size());
+        } else {
+            fs::remove(m_path, ec);
+        }
+    }
+
+private:
+    HostRegistry &m_registry;
+    fs::path m_path;
+    std::string m_text;
+    std::string m_bytes;
+    bool m_existed = false;
+};
+
 class SmokeMainWindow : public MainWindow {
 public:
     SmokeMainWindow(int w, int h, const char *title, fs::path draftRoot = {})
@@ -1257,6 +1304,18 @@ static void test_preview_only_edit_lock()
 static void test_host_lua_ops()
 {
     HostRegistry &reg = HostRegistry::instance();
+    // A CHECK abort skips scope guards and can leave a 0-byte script.last.txt
+    // next to the test exe. Clear that residue before snapshotting so a clean
+    // run does not persist an empty draft when the user had none.
+    const fs::path draftPath = luaDraftFilePath();
+    {
+        std::error_code ec;
+        const auto size = fs::file_size(draftPath, ec);
+        if (!ec && size == 0) {
+            fs::remove(draftPath, ec);
+            CHECK(!ec);
+        }
+    }
     auto call = [&reg](const char *name, std::map<std::string, OpValue> args) {
         return reg.dispatch(name, args);
     };
@@ -1423,6 +1482,7 @@ static void test_host_lua_ops()
     // The draft is persisted in script.last.txt next to the exe, so the test
     // must hand back whatever the user had there.
     {
+        ScopedLuaDraftFile restore{reg, ""};
         std::string savedDraft;
         OpOutcome pre = call("console.get", {});
         if (pre.ok) savedDraft = pre.value.getString();
@@ -1455,29 +1515,17 @@ static void test_host_lua_ops()
         OpOutcome empty = call("console.show", {});
         CHECK(!empty.ok);
         CHECK(!empty.err.empty());
-
-        std::map<std::string, OpValue> back;
-        back["code"] = OpValue::makeStr(savedDraft);
-        call("console.set", back);
     }
 
     // ---- script.save: real anchored write + explicit overwrite -----------
     {
-        // This block changes the persistent Lua draft. Restore the original
-        // text on EVERY exit path; g_smokeRoot cleanup does not cover
-        // script.last.txt next to the executable.
+        // This block changes the persistent Lua draft. Snapshot the file's
+        // existence and exact bytes on entry and give them back on EVERY exit
+        // path; g_smokeRoot cleanup does not cover script.last.txt.
         std::string originalDraft;
         if (OpOutcome pre = call("console.get", {}); pre.ok)
             originalDraft = pre.value.getString();
-        struct DraftRestore {
-            HostRegistry &registry;
-            std::string text;
-            ~DraftRestore() {
-                std::map<std::string, OpValue> args;
-                args["code"] = OpValue::makeStr(text);
-                registry.dispatch("console.set", args);
-            }
-        } restore{reg, originalDraft};
+        ScopedLuaDraftFile restore{reg, originalDraft};
 
         const std::string name = "r3_save_" +
             std::to_string(GetCurrentProcessId()) + "_" +
@@ -1530,13 +1578,7 @@ static void test_host_lua_ops()
         std::map<std::string, OpValue> restoreArgs;
         restoreArgs["code"] = OpValue::makeStr(originalDraft);
         CHECK(call("console.set", restoreArgs).ok);
-        wchar_t exePath[32768];
-        const DWORD exeLen = GetModuleFileNameW(
-            nullptr, exePath, sizeof(exePath) / sizeof(exePath[0]));
-        CHECK(exeLen > 0 && exeLen < sizeof(exePath) / sizeof(exePath[0]));
-        if (exeLen > 0) {
-            fs::path draftPath(exePath);
-            draftPath = draftPath.parent_path() / "script.last.txt";
+        if (!draftPath.empty()) {
             std::ifstream in(draftPath, std::ios::binary);
             const std::string bytes((std::istreambuf_iterator<char>(in)),
                                     std::istreambuf_iterator<char>());
@@ -1922,6 +1964,14 @@ static void test_host_lua_ops_locked()
     settle();
     const std::string before = docText();
 
+    // console.set below writes script.last.txt next to the exe even while the
+    // edit lock is on. Restore the user's Lua draft on every exit path so the
+    // shared build/ directory is never left with the test sentinel string.
+    std::string originalDraft;
+    if (OpOutcome pre = call("console.get", {}); pre.ok)
+        originalDraft = pre.value.getString();
+    ScopedLuaDraftFile restore{reg, originalDraft};
+
     MainWindow::cbTogglePreviewOnly(&w, &w);   // 与 test_preview_only_edit_lock 同法
     settle();
     Editor *ed = findEditor(&w);
@@ -2299,7 +2349,8 @@ static void test_script_dialog_measurement()
         const OpValue *lab = node.find("label");
         const OpValue *val = node.find("value");
         if (!cls || !pth) continue;
-        if (cls->getString() == "Fl_Input") {
+        if (cls->getString() == "Fl_Input" ||
+            cls->getString() == "ThemedInput") {
             inputPathDepth = (int)pth->list().size();
             inputPath = pth->list();
             if (val) CHECK(val->getString() == "abc");
@@ -2325,7 +2376,8 @@ static void test_script_dialog_measurement()
         for (const OpValue &node : ins2.value.list()) {
             const OpValue *cls = node.find("class");
             const OpValue *val = node.find("value");
-            if (cls && cls->getString() == "Fl_Input" && val &&
+            if (cls && (cls->getString() == "Fl_Input" ||
+                        cls->getString() == "ThemedInput") && val &&
                 val->getString() == "abcXYZ") seen = true;
         }
         CHECK(seen);

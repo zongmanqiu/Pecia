@@ -121,7 +121,7 @@ public:
     // Register once at startup.
     //
     // Duplicate names: the SAME owner registering a name twice is a hard
-    // programming error - reported to stderr and the entry is SKIPPED (last
+    // programming error - reported to OpLog and the entry is SKIPPED (last
     // registration does not win - silently shadowing an op would desync the
     // Lua/MCP views).
     //

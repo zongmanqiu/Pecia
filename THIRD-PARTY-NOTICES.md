@@ -16,7 +16,7 @@
 | Lua | 5.5.1 | https://github.com/lua/lua | MIT | 否 |
 | PCRE2 | 10.49 | https://github.com/PCRE2Project/pcre2 | BSD-3-Clause | 否 |
 | md4c | 2026-10-19 (f9e5eb23) | https://github.com/mity/md4c | MIT | 否 |
-| litehtml | 0.10 | https://github.com/litehtml/litehtml | BSD-3-Clause（内嵌 gumbo：MIT） | ✅ 25 个文件（见『三、本项目对第三方库源码的修改』） |
+| litehtml | 0.10 | https://github.com/litehtml/litehtml | BSD-3-Clause（内嵌 gumbo：Apache-2.0，`Copyright 2010 Google Inc.`，见 `licenses/gumbo-LICENSE.txt`） | ✅ 25 个文件（见『三、本项目对第三方库源码的修改』） |
 | stb | 2026-12-11 (21866938) | https://github.com/nothings/stb | MIT（dual：公有领域 / MIT） | 否 |
 
 > 各库完整的版权与许可文本均保留在 `.thirdparty/<库名>/` 对应目录
@@ -49,6 +49,21 @@ MIT / Apache-2.0 / BSD-2/3-Clause / Zlib，以及 MIT + Unicode-3.0 组合；
 重新生成可使用 `cargo-about` 并读取 `tools/build/cargo-about.toml` 的 SPDX 接受列表；
 生成后应核对两个 FFI 依赖图、唯一 crate 数和完整文本，不要只保留本文件中的关键组件表。
 
+> **内嵌字体的实际许可（SIL OFL-1.1）**：`ratex-katex-fonts 0.1.16` 的 crate
+> 元数据声明 `MIT`（因此 cargo-about 只按 MIT 记账），但 `ratex-svg` 启用
+> `embed-fonts` 后通过 `include_bytes!` 把 20 个 `KaTeX_*.ttf` 字体二进制
+> 原样编入 `ratex_ffi.lib` 并链入 `Pecia.exe`。这些字体由 KaTeX 项目以
+> **SIL Open Font License, Version 1.1（OFL-1.1）** 发布，不属于 crate 的 MIT
+> 授权范围；`RUST-THIRD-PARTY-NOTICES.txt` 中的该 crate 行已注明此区别，
+> 并在末尾「Embedded Font Software (SIL OFL-1.1)」小节及独立文件
+> [`licenses/KATEX-FONTS-OFL-1.1.txt`](licenses/KATEX-FONTS-OFL-1.1.txt) 中
+> 原样附上 `OFL.txt` 全文、`FONT_NOTICE.txt`、TTF 内嵌版权行
+> （`Copyright (c) 2009-2010, Design Science, Inc.`、`Copyright (c) 2014-2018
+> Khan Academy`）与 12 个保留字体名（Reserved Font Name：`KaTeX_AMS`、
+> `KaTeX_Caligraphic`、`KaTeX_Fraktur`、`KaTeX_Main`、`KaTeX_Math`、
+> `KaTeX_SansSerif`、`KaTeX_Script`、`KaTeX_Size1`～`KaTeX_Size4`、
+> `KaTeX_Typewriter`）。Pecia 原样分发未修改字体，未以保留字体名命名衍生字体。
+
 ## 三、本项目对第三方库源码的修改（全部归档，可重放）
 
 | 库 | 内容 | 记录文档 | 归档位置 |
@@ -66,8 +81,15 @@ MIT / Apache-2.0 / BSD-2/3-Clause / Zlib，以及 MIT + Unicode-3.0 组合；
    分发时须保留版权声明与 COPYING 文本（本项目发布补丁版，已在
    NOTICES 与归档文件中标明修改）。
 3. **MIT / BSD / Apache-2.0**：分发源码或二进制时须保留各版权与许可
-   声明；本项目以各自上游许可使用，未做任何超出许可范围的改动。
-4. 修改第三方库不改变其上游许可证；本项目补丁以同一许可证继续分发
+   声明；本项目以各自上游许可使用，未做任何超出许可范围的改动。内嵌 gumbo
+   （`litehtml-0.10/src/gumbo/`，Apache-2.0）按第 4(c) 条保留
+   `Copyright 2010 Google Inc.` 与 Apache-2.0 全文（`licenses/gumbo-LICENSE.txt`）。
+4. **SIL OFL-1.1（内嵌 KaTeX TTF 字体）**：允许随软件捆绑、嵌入与再分发，
+   但每份副本须附版权声明、保留字体名（Reserved Font Name）与 OFL-1.1 全文；
+   字体不得单独出售，衍生版本不得使用保留字体名。对应文本见
+   `licenses/KATEX-FONTS-OFL-1.1.txt` 与
+   `licenses/RUST-THIRD-PARTY-NOTICES.txt` 的「Embedded Font Software」小节。
+5. 修改第三方库不改变其上游许可证；本项目补丁以同一许可证继续分发
    （FLTK 修改版仍按 FLTK License，litehtml 修改版仍按 BSD-3-Clause）。
 
 ## 五、发布包（项目根 `release/`）内容
@@ -86,7 +108,7 @@ MIT / Apache-2.0 / BSD-2/3-Clause / Zlib，以及 MIT + Unicode-3.0 组合；
 |------|------|
 | `LICENSE` | AGPL-3.0 全文（本项目，自 `main/LICENSE` 拷贝） |
 | `THIRD-PARTY-NOTICES.md` | 本文件（组件清单、修改说明、义务摘要、Lua 许可全文附录） |
-| `licenses/` | 各直接链接 C/C++ 库的许可证原文（自 `.thirdparty/` 拷贝）：`FLTK-COPYING.txt`、`litehtml-LICENSE.txt`、`lua-LICENSE.html`、`md4c-LICENSE.md`、`pcre2-LICENCE.md`、`pcre2-COPYING.txt`、`stb-LICENSE.txt`；以及随源码 `main/assets/licenses/` 维护并由 CMake 复制的 `RUST-THIRD-PARTY-NOTICES.txt`（当前锁文件 163 个唯一 crate 的完整版权/许可汇总） |
+| `licenses/` | 各直接链接 C/C++ 库的许可证原文（自 `.thirdparty/` 拷贝）：`FLTK-COPYING.txt`、`litehtml-LICENSE.txt`、`gumbo-LICENSE.txt`（`Copyright 2010 Google Inc.` + Apache-2.0 全文）、`lua-LICENSE.html`、`md4c-LICENSE.md`、`pcre2-LICENCE.md`、`pcre2-COPYING.txt`、`stb-LICENSE.txt`；以及随源码 `main/assets/licenses/` 维护并由 CMake 复制的 `RUST-THIRD-PARTY-NOTICES.txt`（当前锁文件 163 个唯一 crate 的完整版权/许可汇总，含内嵌 KaTeX 字体 OFL-1.1 小节）与 `KATEX-FONTS-OFL-1.1.txt`（OFL-1.1 全文、版权行与保留字体名声明） |
 
 > Lua 上游 tar 包根目录未随附独立 LICENSE 文件，其 MIT 声明位于
 > `doc/readme.html`（已按上表原样拷贝），本文件附录中也复现了一份

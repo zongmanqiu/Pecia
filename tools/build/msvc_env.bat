@@ -32,9 +32,10 @@ if defined PECIA_MSVC_ROOT (
     set "PECIA_MSVC_ROOT="
 )
 
-REM NOTE: use a literal path instead of %ProgramFiles(x86)% - cmd's parser
-REM terminates the variable name at the ")" and the expansion silently breaks.
-set "VSWHERE=C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe"
+REM NOTE: %ProgramFiles(x86)% cannot be expanded directly in a batch file -
+REM cmd's parser terminates the variable name at ")" and the expansion breaks.
+REM %SystemDrive%\Program Files (x86) avoids that while honouring a non-C: system drive.
+set "VSWHERE=%SystemDrive%\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe"
 set "VS_INSTALL="
 if exist "%VSWHERE%" (
     for /f "usebackq tokens=*" %%I in (`"%VSWHERE%" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do (
@@ -57,11 +58,11 @@ if defined VS_INSTALL (
 
 if not defined PECIA_MSVC_ROOT (
     for %%P in (
-        "C:\Program Files\Microsoft Visual Studio\2022\Community"
-        "C:\Program Files\Microsoft Visual Studio\2022\Professional"
-        "C:\Program Files\Microsoft Visual Studio\2022\Enterprise"
-        "C:\Program Files\Microsoft Visual Studio\2022\BuildTools"
-        "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools"
+        "%ProgramFiles%\Microsoft Visual Studio\2022\Community"
+        "%ProgramFiles%\Microsoft Visual Studio\2022\Professional"
+        "%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise"
+        "%ProgramFiles%\Microsoft Visual Studio\2022\BuildTools"
+        "%SystemDrive%\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools"
     ) do (
         if not defined PECIA_MSVC_ROOT (
             if exist "%%~P\VC\Tools\MSVC" (
@@ -90,8 +91,8 @@ if defined PECIA_SDK_ROOT (
     set "PECIA_SDK_ROOT="
 )
 for %%P in (
-    "C:\Program Files (x86)\Windows Kits\10"
-    "C:\Program Files\Windows Kits\10"
+    "%SystemDrive%\Program Files (x86)\Windows Kits\10"
+    "%ProgramFiles%\Windows Kits\10"
 ) do (
     if not defined PECIA_SDK_ROOT if exist "%%~P\Include" set "PECIA_SDK_ROOT=%%~P"
 )

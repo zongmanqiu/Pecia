@@ -75,6 +75,8 @@
 #include "ui/Layout.h"
 #include "ui/HoverMenuBar.h"
 
+void uninstallUiBridge(const Theme *theme);
+
 // Buffer sizes above this force word wrap off at open time (the wrap
 // Layout constants
 // Layout constants are defined in ui/Layout.h (TITLE_H, MENU_H, etc.)
@@ -661,7 +663,16 @@ MainWindow::MainWindow(int w, int h, const char *title,
     // Start the file-change watcher so this window stays in sync with other
     // Pecia processes that write to settings.ini. Uses ReadDirectoryChangesW
     // on Windows for immediate notification.
-    m_cfg->setChangeCallback([this]() { syncFromConfig(); });
+    // Old #11: defer the rebuild out of Config's Fl::awake callback. It can
+    // run inside a pulldown menu's modal loop (Fl_Menu.cxx calls Fl::wait),
+    // so wait until no menu/modal grab is active before touching menu item
+    // text pointers or rebuilding the script bar.
+    m_cfg->setChangeCallback([this]() {
+        if (!m_alive->load() || m_configSyncScheduled) return;
+        m_configSyncScheduled = true;
+        Fl::remove_timeout(s_configSyncDeferred, this);
+        Fl::add_timeout(0.05, s_configSyncDeferred, this);
+    });
     m_cfg->startWatcher();
 
     // Start the auto-save timer. Repeats every getAutoSaveInterval() seconds
@@ -690,6 +701,9 @@ MainWindow::~MainWindow() {
 
     unregisterHostOps();   // dispatch must never reach a dying window
     clearScriptUiHooks();  // same reason for the win:input/select hooks
+    // The static UiBridgeImpl holds &m_theme; drop it if this window owns it
+    // so no later core call can reach a dangling Theme*.
+    uninstallUiBridge(&m_theme);
 
     // Revoke the OLE drop target before the window is destroyed.
     // RevokeDragDrop releases the reference held by OLE; if our
@@ -703,8 +717,13 @@ MainWindow::~MainWindow() {
     }
 #endif
 
-    // Stop the file-change watcher thread
-    if (m_cfg) m_cfg->stopWatcher();
+    // Stop the file-change watcher thread and drop its callback: an awake
+    // message already queued in FLTK must not invoke a lambda that captures
+    // this half-destroyed window (old #11).
+    if (m_cfg) {
+        m_cfg->setChangeCallback(std::function<void()>());
+        m_cfg->stopWatcher();
+    }
 
     saveSettings();
 
@@ -737,6 +756,8 @@ MainWindow::~MainWindow() {
     // it now reads the m_alive token cleared above instead.
     Fl::remove_timeout(autoPreviewCb, this);
     Fl::remove_timeout(s_applyThemeDeferred, this);
+    Fl::remove_timeout(s_configSyncDeferred, this);
+    m_configSyncScheduled = false;
 
     // Preview teardown: the preview view is a CHILD of this window, so letting
     // FLTK destroy it together with the window would leave PreviewPanel (its

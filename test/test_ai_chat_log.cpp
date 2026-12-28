@@ -45,6 +45,36 @@ void test_roundtrip() {
     CHECK(v[2].content == "no timestamp");
 }
 
+void test_exact_roundtrip() {
+    const char *cases[] = {
+        "hello", "hello\n", "hello\n\n", "hello\n\n\n", "\nhello",
+        "hello\r\n\r\n", "", "\n", "first\n\nsecond",
+        "[assistant 2026-01-02 03:04:05]\nbody\n"
+    };
+    for (const char *text : cases) {
+        const std::string file = ai_chat_log::serializeTurn("user", "t", text);
+        const auto v = ai_chat_log::parseChatLog(file);
+        CHECK_EQ(v.size(), (size_t)1);
+        if (v.size() == 1) {
+            CHECK(v[0].role == "user");
+            CHECK(v[0].time == "t");
+            CHECK(v[0].content == text);
+        }
+    }
+}
+
+void test_truncated_tail_recovery() {
+    std::string file;
+    for (int i = 0; i < 4; ++i)
+        file += ai_chat_log::serializeTurn("user", "", "payload" + std::to_string(i));
+    file += ai_chat_log::serializeTurn("user", "", "half-written");
+    file.resize(file.size() - 5);
+    auto v = ai_chat_log::parseChatLog(file);
+    CHECK_EQ(v.size(), (size_t)4);
+    for (int i = 0; i < 4 && i < (int)v.size(); ++i)
+        CHECK(v[i].content == "payload" + std::to_string(i));
+}
+
 void test_role_marker_lines_inside_content_roundtrip() {
     const std::string content =
         "before\n[assistant 2026-01-02 03:04:05]\n"
@@ -236,6 +266,8 @@ void test_reply_after() {
 
 int main() {
     test_roundtrip();
+    test_exact_roundtrip();
+    test_truncated_tail_recovery();
     test_role_marker_lines_inside_content_roundtrip();
     test_multiline_and_internal_blank_lines();
     test_bom_and_empty_file();

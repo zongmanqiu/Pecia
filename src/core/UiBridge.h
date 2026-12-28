@@ -37,6 +37,8 @@ UiBridge *uiBridge();
 void setUiBridge(UiBridge *bridge);
 
 // UI-layer helper: install the ConfirmDialog-backed bridge (ui/UiBridge.cpp).
-// Call once at application startup before any core code may show dialogs.
+// MainWindow calls it once at startup and again whenever the theme or UI font
+// size changes (applyThemeColors / applySettings); re-calling updates the
+// stored theme pointer and font size in place.
 class Theme;
 void installUiBridge(const Theme *theme, int uiFontSize);

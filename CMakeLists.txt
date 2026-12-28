@@ -15,7 +15,7 @@ if(CMAKE_GENERATOR MATCHES "Makefiles")
     set(CMAKE_DEPENDS_USE_COMPILER FALSE)
 endif()
 
-project(Pecia VERSION 1.3.5 LANGUAGES C CXX)
+project(Pecia VERSION 1.3.6 LANGUAGES C CXX)
 
 # ── Supported target is strictly Windows x64 (64-bit) only. ────────────────
 # The project is deliberately single-platform / single-arch: it uses Windows
@@ -477,6 +477,11 @@ add_custom_target(pecia_copy_licenses ALL
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
         "${CMAKE_SOURCE_DIR}/assets/licenses/RUST-THIRD-PARTY-NOTICES.txt"
         "${PECIA_LICENSE_DIR}/RUST-THIRD-PARTY-NOTICES.txt"
+    # V-46: verbatim SIL OFL-1.1 text, copyright and Reserved Font Names for
+    # the KaTeX TTF binaries embedded by ratex-katex-fonts (crate metadata MIT).
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${CMAKE_SOURCE_DIR}/assets/licenses/KATEX-FONTS-OFL-1.1.txt"
+        "${PECIA_LICENSE_DIR}/KATEX-FONTS-OFL-1.1.txt"
     # Verbatim license texts of the directly linked C/C++ libraries.
     # Note the upstream filenames differ per project (FLTK ships COPYING, Lua
     # keeps its MIT text inside doc/readme.html), so each is named explicitly.
@@ -486,6 +491,10 @@ add_custom_target(pecia_copy_licenses ALL
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
         "${PECIA_THIRDPARTY}/litehtml-0.10/LICENSE"
         "${PECIA_LICENSE_DIR}/litehtml-LICENSE.txt"
+    # V-47: litehtml bundles gumbo under Apache-2.0 (Copyright 2010 Google Inc.).
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${PECIA_THIRDPARTY}/litehtml-0.10/src/gumbo/LICENSE"
+        "${PECIA_LICENSE_DIR}/gumbo-LICENSE.txt"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
         "${PECIA_THIRDPARTY}/lua-5.5.1/doc/readme.html"
         "${PECIA_LICENSE_DIR}/lua-LICENSE.html"
@@ -538,16 +547,36 @@ enable_testing()
 # order, stats) - no FLTK widgets, no MainWindow (m020 single-source core).
 add_executable(test_host_ops
     test/test_host_ops.cpp
+    test/test_stubs.cpp
     src/core/HostOps.cpp
+    src/core/OpLog.cpp
 )
 target_include_directories(test_host_ops PRIVATE
     ${CMAKE_SOURCE_DIR}
     ${CMAKE_SOURCE_DIR}/src
+    ${FLTK_INCLUDE_DIRS}
 )
 if(MSVC)
     target_compile_options(test_host_ops PRIVATE /utf-8 /permissive- /W4 /WX /MD)
     target_compile_definitions(test_host_ops PRIVATE _CRT_SECURE_NO_WARNINGS)
 endif()
+target_link_libraries(test_host_ops PRIVATE
+    ${FLTK_LIBRARIES}
+    comctl32
+    shell32
+    user32
+    imm32
+    gdi32
+    kernel32
+    winspool
+    ole32
+    oleaut32
+    uuid
+    comdlg32
+    advapi32
+    ws2_32
+    gdiplus
+)
 add_test(NAME host_ops COMMAND test_host_ops)
 
 # MCP protocol rounds run INSIDE the shipping exe (被测单元=出货单元):
@@ -1156,6 +1185,9 @@ target_link_libraries(test_paste_media PRIVATE
     gdiplus
 )
 add_test(NAME paste_media COMMAND test_paste_media)
+# Real-clipboard test: opt-in via PECIA_PASTE_MEDIA_GATE=1, returns 77 when
+# disabled so CTest reports Skipped (never a false Passed). See V-52.
+set_tests_properties(paste_media PROPERTIES SKIP_RETURN_CODE 77)
 
 add_executable(test_config
     test/test_config.cpp
@@ -1868,6 +1900,7 @@ add_executable(test_shortcut_core
     test/test_stubs.cpp
     src/core/ShortcutCore.cpp
     src/core/Config.cpp
+    src/core/OpLog.cpp
 )
 target_include_directories(test_shortcut_core PRIVATE
     ${CMAKE_SOURCE_DIR}

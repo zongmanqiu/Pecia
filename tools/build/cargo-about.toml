@@ -1,6 +1,13 @@
 # Accepted SPDX licenses for the two Rust FFI dependency graphs.
 # cargo-about still writes the full license text for every used crate into
 # the generated notice; this list only allows generation to complete.
+#
+# NOTE (V-46): crate metadata alone cannot express embedded assets.
+# ratex-katex-fonts 0.1.16 declares MIT for its Rust code while embedding 20
+# KaTeX TTF font binaries under SIL OFL-1.1; cargo-about therefore emits MIT
+# only. The post-processing step appends the verbatim OFL-1.1 text, copyright
+# lines and Reserved Font Names to assets/licenses/RUST-THIRD-PARTY-NOTICES.txt
+# and ships assets/licenses/KATEX-FONTS-OFL-1.1.txt as a standalone notice.
 accepted = [
     "MIT",
     "MIT-0",
@@ -18,4 +25,5 @@ accepted = [
     "MPL-2.0",
     "OpenSSL",
     "CDLA-Permissive-2.0",
+    "OFL-1.1",
 ]

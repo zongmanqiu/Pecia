@@ -74,6 +74,7 @@ private:
     void rebuildComboLabels();
     std::string comboText(const ShortcutCombo &combo) const;
     void onRowComboClicked(RowWidget *w);
+    void onRowComboClear(RowWidget *w);
     void onRowBlur(RowWidget *w);
     void stopRecording();
     void onRowComboChanged(RowWidget *w, const ShortcutCombo &combo);

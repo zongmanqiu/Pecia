@@ -241,6 +241,7 @@ FontDialog::FontDialog(const Theme *theme, int uiFontSize, const char *currentFo
 
     HoverButton *btnOk     = new HoverButton(0, 0, 0, gBtnH, I18n::get("dlg.ok"));
     HoverButton *btnCancel = new HoverButton(0, 0, 0, gBtnH, I18n::get("dlg.cancel"));
+    m_okBtn = btnOk;
     btnOk->callback(cbOk, this);
     btnCancel->callback(cbCancel, this);
     btnOk->when(FL_WHEN_RELEASE);
@@ -323,15 +324,35 @@ void FontDialog::updateSearchHint() {
 void FontDialog::rebuildList() {
     const char *q = m_search ? m_search->value() : "";
     bool monoOnly = m_monoBox && m_monoBox->value();
+    // Keep the previously selected face if it survives the filter; otherwise
+    // fall back to the current font, then to the first row. Without this the
+    // clear() left value()==0: preview stayed on the old font and OK closed
+    // the dialog as if cancelled.
+    int oldLine = m_list ? m_list->value() : 0;
+    std::string previous;
+    if (oldLine >= 1 && oldLine <= (int)m_shown.size())
+        previous = m_shown[oldLine - 1];
+    if (previous.empty()) previous = m_current;
     m_shown.clear();
     m_list->clear();
+    int selectedLine = 0;
     for (size_t i = 0; i < m_all.size(); ++i) {
         if (!containsCI(m_all[i], q)) continue;
         if (monoOnly && !isMono(i)) continue;
         m_shown.push_back(m_all[i]);
         m_list->add(m_all[i].c_str());
+        if (selectedLine == 0 && !previous.empty() &&
+            FontUtils::strCaseCmp(m_all[i].c_str(), previous.c_str()) == 0)
+            selectedLine = (int)m_shown.size();
+    }
+    if (selectedLine == 0 && !m_shown.empty()) selectedLine = 1;
+    if (selectedLine > 0) m_list->value(selectedLine);
+    if (m_okBtn) {
+        if (m_shown.empty()) m_okBtn->deactivate();
+        else                m_okBtn->activate();
     }
     m_list->redraw();
+    syncSelection();
 }
 
 void FontDialog::syncSelection() {
@@ -377,8 +398,10 @@ void FontDialog::cbOk(Fl_Widget *, void *data) {
     FontDialog *self = static_cast<FontDialog *>(data);
     if (!self) return;
     int line = self->m_list->value();
-    if (line >= 1 && line <= (int)self->m_shown.size())
-        self->m_chosen = self->m_shown[line - 1];
+    // No valid row (e.g. the list is empty): keep the dialog open instead of
+    // closing with an empty choice that the caller reads as "cancelled".
+    if (line < 1 || line > (int)self->m_shown.size()) return;
+    self->m_chosen = self->m_shown[line - 1];
     self->hide();
 }
 

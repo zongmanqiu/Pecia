@@ -554,6 +554,9 @@ static LRESULT WINAPI mainWindowSubclassProc(HWND hwnd, UINT msg,
 //     immediately, instead of waiting for the user to click the window.
 void MainWindow::fixTaskbarCb(void *data) {
     auto *self = static_cast<MainWindow *>(data);
+    if (!self) return;
+    // Red line 6: timer callback - swallow and log instead of fastfailing.
+    try {
 #if defined(_WIN32)
     HWND hwnd = fl_xid(self);
     if (hwnd) {
@@ -679,6 +682,9 @@ void MainWindow::fixTaskbarCb(void *data) {
     }
 #endif
     (void)self;
+    } catch (...) {
+        opLog("fixTaskbarCb: swallowed exception");
+    }
 }
 
 // --------------------------------------------------------------------------

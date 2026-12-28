@@ -32,7 +32,9 @@ int rawSearchBackward(const char *text, int len, int fromPos,
                       bool matchCase, bool wholeWord);
 
 // Fast match counter for ASCII needles: scans text[start..end) with
-// memchr + ASCII case folding. Same semantics as rawSearchForward.
+// memchr + ASCII case folding. Same match semantics as rawSearchForward,
+// but counts non-overlapping occurrences: after a match it resumes at
+// pos + needleLen (same stepping as navigation/replacement).
 // The sequence number (1-based) of the match at `targetPos` is stored
 // into `targetIdx` when that position is encountered (0 = not captured).
 void countRawRange(const char *text, int len, int start, int end,

@@ -63,6 +63,22 @@ int main()
     CHECK(pecia_update::splitHttpUrl("https://cdn.test?x=1", host, path, tls, port));
     CHECK(path == "/?x=1");
     CHECK(!pecia_update::splitHttpUrl("https:///x.zip", host, path, tls, port));
+    // V-43: strict scheme/authority/port validation.
+    CHECK(!pecia_update::splitHttpUrl("ftp://cdn.test/x.zip", host, path, tls, port));
+    CHECK(!pecia_update::splitHttpUrl("cdn.test/x.zip", host, path, tls, port));
+    CHECK(!pecia_update::splitHttpUrl("https://cdn.test:99999/x.zip", host, path, tls, port));
+    CHECK(!pecia_update::splitHttpUrl("https://cdn.test:abc/x.zip", host, path, tls, port));
+    CHECK(!pecia_update::splitHttpUrl("https://cdn.test:/x.zip", host, path, tls, port));
+    CHECK(!pecia_update::splitHttpUrl("https://::1/x.zip", host, path, tls, port));
+    CHECK(pecia_update::splitHttpUrl("https://[::1]:8443/x.zip", host, path, tls, port));
+    CHECK(tls);
+    CHECK(port == 8443);
+    CHECK(host == "::1");
+    CHECK(path == "/x.zip");
+    CHECK(pecia_update::splitHttpUrl("https://[::1]/x.zip", host, path, tls, port));
+    CHECK(host == "::1");
+    CHECK(port == 443);
+    CHECK(path == "/x.zip");
 
     // Version parsing must clamp instead of overflowing a signed int. A long
     // digit run is attacker-controlled via the update manifest.

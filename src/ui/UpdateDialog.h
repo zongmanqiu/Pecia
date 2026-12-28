@@ -82,7 +82,7 @@ private:
     UpdateManifest         m_manifest;      // what is currently displayed
     bool                   m_busy = false;  // a worker thread owns the UI
     bool                   m_canInstall = false;
-    std::shared_ptr<bool>  m_alive = std::make_shared<bool>(true);
+    std::shared_ptr<std::atomic<bool>> m_alive = std::make_shared<std::atomic<bool>>(true);
     std::shared_ptr<std::atomic<bool>> m_downloadCancel;
     std::string m_lastBatPath;
     std::string m_lastZipPath;

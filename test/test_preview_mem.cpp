@@ -57,10 +57,57 @@
 
 #include <windows.h>
 #include <psapi.h>
+#include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <vector>
+#include <stb_image_write.h>
+
+// The image-budget gates below must exercise production MyContainer, not a
+// reimplementation of its budget. This test target's source list is fixed in
+// CMakeLists.txt, so the production TUs are included directly here; they are
+// compiled with the same /W4 /WX flags as the product.
+#include "core/OpLog.cpp"
+#include "editor/FontUtils.cpp"
+#include "mdview/block_layout.cpp"
+#include "core/SearchCore.cpp"
+#include "mdview/selection.cpp"
+#include "mdview/container.cpp"
+#include <FL/Fl_Image_Surface.H>
+
+// Theme.cpp's global and the remote-image layer's symbols; the image gates
+// never fetch over the network, so only their minimal definitions are needed.
+Fl_Color g_borderColour = FL_BLACK;
+Fl_Color g_popupCheckColor = FL_BLACK;
+const char* I18n::get(const char*) { return ""; }
+bool is_preview_image_name(const std::string&) { return false; }
+bool is_external_openable_image_name(const std::string& url) {
+    const size_t q = url.find_first_of("?#");
+    const std::string s = url.substr(0, q == std::string::npos ? url.size() : q);
+    const size_t dot = s.find_last_of('.');
+    if (dot == std::string::npos) return false;
+    std::string ext = s.substr(dot + 1);
+    for (char& c : ext) c = (char)std::tolower((unsigned char)c);
+    return ext == "png" || ext == "jpg" || ext == "jpeg" || ext == "gif" ||
+           ext == "webp" || ext == "bmp" || ext == "ico" || ext == "avif";
+}
+RemoteFetchFn default_remote_fetch() { return nullptr; }
+std::string remote_image_cache_file(const std::string&) { return {}; }
+void ensure_remote_image_cache_dir() {}
+bool copy_remote_image_from_cache(const std::string&, const std::string&, int) { return false; }
+bool commit_remote_image_cache(const std::string&, const std::string&, const std::string&) { return false; }
+std::string RemoteImageNameAllocator::assign(const std::string&) { return {}; }
+bool RemoteImageNameAllocator::reserve(const std::string&) { return false; }
+void RemoteImageNameAllocator::reserveDirectory(const std::string&) {}
+void RemoteImageNameAllocator::allowUrlBase(const std::string&) {}
+void RemoteImageNameAllocator::reserveLocalReference(const std::string&) {}
+bool RemoteImageNameAllocator::isTaken(const std::string&) const { return false; }
+void RemoteImageNameAllocator::clear() {}
+std::shared_ptr<RemoteImageNameAllocator> RemoteImageNameAllocator::fork() const { return {}; }
 
 #pragma comment(lib, "psapi.lib")
 
@@ -238,6 +285,318 @@ static std::string makeDoc(size_t targetBytes) {
     return s;
 }
 
+// ---------- image-budget gates (production MyContainer) ----------
+
+static std::string g_assetDir;
+
+static const std::string& imageScratchDir()
+{
+    if (g_assetDir.empty()) {
+        namespace fs = std::filesystem;
+        const fs::path dir = fs::temp_directory_path() /
+            ("pecia_preview_mem_" + std::to_string(GetCurrentProcessId()));
+        std::error_code ec;
+        fs::remove_all(dir, ec);
+        fs::create_directories(dir, ec);
+        g_assetDir = dir.u8string() + "\\";
+    }
+    return g_assetDir;
+}
+
+static void writeBytes(const std::string& path, const unsigned char* data, size_t n)
+{
+    std::ofstream f(path, std::ios::binary);
+    f.write(reinterpret_cast<const char*>(data), (std::streamsize)n);
+}
+
+static uint32_t pngCrc(const unsigned char* data, size_t n)
+{
+    uint32_t c = 0xFFFFFFFFu;
+    for (size_t i = 0; i < n; ++i) {
+        c ^= data[i];
+        for (int k = 0; k < 8; ++k)
+            c = (c >> 1) ^ (0xEDB88320u & (0u - (c & 1u)));
+    }
+    return c ^ 0xFFFFFFFFu;
+}
+
+static void appendU32be(std::vector<unsigned char>& v, uint32_t x)
+{
+    v.push_back((unsigned char)(x >> 24));
+    v.push_back((unsigned char)(x >> 16));
+    v.push_back((unsigned char)(x >> 8));
+    v.push_back((unsigned char)x);
+}
+
+static void appendPngChunk(std::vector<unsigned char>& png, const char type[4],
+                           const unsigned char* data, size_t n)
+{
+    appendU32be(png, (uint32_t)n);
+    std::vector<unsigned char> body(type, type + 4);
+    if (n) body.insert(body.end(), data, data + n);
+    png.insert(png.end(), body.begin(), body.end());
+    appendU32be(png, pngCrc(body.data(), body.size()));
+}
+
+extern "C" unsigned char* stbi_zlib_compress(unsigned char* data, int data_len,
+                                             int* out_len, int quality);
+
+// 8192x4096 grayscale PNG (33.5 Mpx > kMaxBitmapDecodePixels), compressed to
+// a few KB with stb's own zlib compressor. Without the header pre-check the
+// decoder would allocate ~134 MB for its RGBA buffer.
+static void writeLargePng(const std::string& path, int w, int h)
+{
+    std::vector<unsigned char> raw((size_t)w * (size_t)h, 0);
+    int zlen = 0;
+    unsigned char* z = stbi_zlib_compress(raw.data(), (int)raw.size(), &zlen, 0);
+    CHECK(z != nullptr);
+    if (!z) return;
+    std::vector<unsigned char> png = {
+        137, 80, 78, 71, 13, 10, 26, 10
+    };
+    unsigned char ihdr[13] = {
+        (unsigned char)(w >> 24), (unsigned char)(w >> 16),
+        (unsigned char)(w >> 8), (unsigned char)w,
+        (unsigned char)(h >> 24), (unsigned char)(h >> 16),
+        (unsigned char)(h >> 8), (unsigned char)h,
+        8, 0, 0, 0, 0
+    };
+    appendPngChunk(png, "IHDR", ihdr, sizeof(ihdr));
+    appendPngChunk(png, "IDAT", z, (size_t)zlen);
+    appendPngChunk(png, "IEND", nullptr, 0);
+    free(z);
+    writeBytes(path, png.data(), png.size());
+}
+
+// Minimal solid-colour GIF LZW stream (min code size 2, clear every 500
+// literals so 3-bit codes never overflow).
+static std::vector<unsigned char> gifLzwSolid(int pixels)
+{
+    std::vector<unsigned char> bits;
+    auto emit = [&](int code) {
+        for (int i = 0; i < 3; ++i)
+            bits.push_back((unsigned char)((code >> i) & 1));
+    };
+    emit(4);
+    int remaining = pixels;
+    while (remaining > 0) {
+        const int n = std::min(remaining, 500);
+        for (int i = 0; i < n; ++i) emit(0);
+        remaining -= n;
+        if (remaining > 0) emit(4);
+    }
+    emit(5);
+    std::vector<unsigned char> out;
+    for (size_t i = 0; i < bits.size(); i += 8) {
+        unsigned v = 0;
+        for (size_t j = 0; j < 8 && i + j < bits.size(); ++j)
+            v |= (unsigned)bits[i + j] << j;
+        out.push_back((unsigned char)v);
+    }
+    std::vector<unsigned char> res{2};
+    for (size_t i = 0; i < out.size(); i += 255) {
+        const size_t n = std::min<size_t>(255, out.size() - i);
+        res.push_back((unsigned char)n);
+        res.insert(res.end(), out.begin() + (ptrdiff_t)i,
+                   out.begin() + (ptrdiff_t)(i + n));
+    }
+    res.push_back(0);
+    return res;
+}
+
+static void writeGif(const std::string& path, int w, int h, int frames, int delayCs)
+{
+    const std::vector<unsigned char> lzw = gifLzwSolid(w * h);
+    std::vector<unsigned char> g = {
+        'G', 'I', 'F', '8', '9', 'a',
+        (unsigned char)w, (unsigned char)(w >> 8),
+        (unsigned char)h, (unsigned char)(h >> 8),
+        0x80, 0, 0, 0, 0, 0, 0xFF, 0xFF, 0xFF
+    };
+    for (int i = 0; i < frames; ++i) {
+        g.insert(g.end(), {
+            0x21, 0xF9, 0x04, 0x00,
+            (unsigned char)delayCs, (unsigned char)(delayCs >> 8),
+            0x00, 0x00,
+            0x2C, 0, 0, 0, 0,
+            (unsigned char)w, (unsigned char)(w >> 8),
+            (unsigned char)h, (unsigned char)(h >> 8),
+            0x00
+        });
+        g.insert(g.end(), lzw.begin(), lzw.end());
+    }
+    g.push_back(0x3B);
+    writeBytes(path, g.data(), g.size());
+}
+
+static size_t wsKb()
+{
+    PROCESS_MEMORY_COUNTERS pmc;
+    return GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc))
+               ? pmc.WorkingSetSize / 1024 : 0;
+}
+
+static size_t peakKb()
+{
+    PROCESS_MEMORY_COUNTERS pmc;
+    return GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc))
+               ? pmc.PeakWorkingSetSize / 1024 : 0;
+}
+
+static void drawBox(MyContainer& c, const std::string& name,
+                    const std::string& dir, float w, float h)
+{
+    Fl_Image_Surface surf(32, 32);
+    Fl_Surface_Device::push_current(&surf);
+    litehtml::background_layer layer;
+    layer.border_box = litehtml::position(0, 0, w, h);
+    c.draw_image(0, layer, name, dir.c_str());
+    Fl_Surface_Device::pop_current();
+}
+
+static void test_image_budgets()
+{
+    const std::string& dir = imageScratchDir();
+    opLogSetRootForTests(dir.c_str());
+    volatile uint64_t vMaxPx = MyContainer::kMaxImagePixels;
+    volatile uint64_t vBmpPx = MyContainer::kMaxBitmapDecodePixels;
+    volatile uint64_t vAggPx = MyContainer::kMaxAggregateImagePixels;
+    volatile size_t vAggBytes = MyContainer::kMaxAggregateImageBytes;
+    volatile int vMinDelay = MyContainer::kMinGifDelayMs;
+    CHECK(vMaxPx >= vBmpPx);
+    CHECK(vAggPx >= vMaxPx);
+    CHECK(vAggBytes >= vMaxPx * 4);
+    CHECK(vMinDelay >= 100);
+
+    // 1) pre-decode bitmap budget: header pre-check rejects 8192x4096 before
+    //    stbi allocates its RGBA decode buffer.
+    writeLargePng(dir + "big.png", 8192, 4096);
+    {
+        auto c = std::make_shared<MyContainer>();
+        c->set_base_url(dir.c_str());
+        const size_t peakBefore = peakKb();
+        c->load_image("big.png", dir.c_str(), false);
+        litehtml::size sz{0, 0};
+        c->get_image_size("big.png", dir.c_str(), sz);
+        const size_t delta = peakKb() > peakBefore ? peakKb() - peakBefore : 0;
+        std::fprintf(stderr, "  [bitmap-budget] peak_delta=%zuKB cache=%zu px=%llu\n",
+                     delta, c->image_cache_count(),
+                     (unsigned long long)c->image_cache_pixels());
+        CHECK(delta < 64 * 1024);
+        CHECK(c->image_cache_count() == 0);
+        CHECK(c->image_cache_pixels() == 0);
+        CHECK(sz.width == 40 && sz.height == 40);   // unsupported placeholder
+        c->clear_images();
+    }
+
+    // 2) aggregate pixel/byte budget with LRU recency (each GIF is 48 Mpx:
+    //    2 fit under the 96 Mpx aggregate cap, the 3rd must evict the LRU
+    //    entry, not the one touched via get_image_size).
+    for (int i = 1; i <= 3; ++i)
+        writeGif(dir + "s" + std::to_string(i) + ".gif", 4096, 4096, 3, 10);
+    {
+        auto c = std::make_shared<MyContainer>();
+        c->set_base_url(dir.c_str());
+        const size_t wsBefore = wsKb();
+        c->load_image("s1.gif", dir.c_str(), false);
+        c->load_image("s2.gif", dir.c_str(), false);
+        CHECK(c->image_cache_count() == 2);
+        litehtml::size sz{0, 0};
+        c->get_image_size("s1.gif", dir.c_str(), sz);  // s1 becomes MRU
+        CHECK(sz.width == 4096);
+        c->load_image("s3.gif", dir.c_str(), false);
+        const std::string k1 = c->image_open_target("s1.gif");
+        const std::string k2 = c->image_open_target("s2.gif");
+        const std::string k3 = c->image_open_target("s3.gif");
+        std::fprintf(stderr, "  [aggregate-budget] ws_delta=%zuKB count=%zu px=%llu\n",
+                     wsKb() > wsBefore ? wsKb() - wsBefore : 0,
+                     c->image_cache_count(),
+                     (unsigned long long)c->image_cache_pixels());
+        CHECK(c->image_cache_count() == 2);
+        CHECK(c->image_cache_pixels() <= MyContainer::kMaxAggregateImagePixels);
+        CHECK(c->image_cache_bytes() <= MyContainer::kMaxAggregateImageBytes);
+        CHECK(c->has_image_in_cache(k1));
+        CHECK(!c->has_image_in_cache(k2));
+        CHECK(c->has_image_in_cache(k3));
+        CHECK(wsKb() - wsBefore < 600 * 1024);
+        c->clear_images();
+    }
+
+    // 3) scaled cache cap: one entry larger than 32 MiB must not be cached.
+    {
+        static const unsigned char kTinyPng[] = {
+            137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82,
+            0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0, 144, 119, 83, 222, 0, 0, 0,
+            12, 73, 68, 65, 84, 120, 218, 99, 96, 96, 96, 0, 0, 0, 4, 0, 1,
+            200, 234, 235, 249, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130
+        };
+        writeBytes(dir + "tiny.png", kTinyPng, sizeof(kTinyPng));
+        auto c = std::make_shared<MyContainer>();
+        c->set_base_url(dir.c_str());
+        c->load_image("tiny.png", dir.c_str(), false);
+        drawBox(*c, "tiny.png", dir, 6000, 6000);
+        std::fprintf(stderr, "  [scaled-cap] count=%zu bytes=%zu\n",
+                     c->scaled_cache_count(), c->scaled_cache_bytes());
+        CHECK(c->scaled_cache_count() == 0);
+        CHECK(c->scaled_cache_bytes() == 0);
+        CHECK(c->scaled_cache_bytes() <= 32u * 1024u * 1024u);
+        CHECK(c->draw_image_calls() == 1);
+        drawBox(*c, "tiny.png", dir, 100, 100);
+        CHECK(c->scaled_cache_count() == 1);
+        CHECK(c->scaled_cache_bytes() == 100u * 100u * 4u);
+        c->clear_images();
+    }
+
+    // 4) GIF delay=0 must be clamped to >= 100 ms (no 72 repaints/s storm).
+    writeGif(dir + "zero.gif", 16, 16, 3, 0);
+    {
+        auto c = std::make_shared<MyContainer>();
+        c->set_base_url(dir.c_str());
+        static int repaints = 0;
+        repaints = 0;
+        c->set_repaint_callback([]() { ++repaints; });
+        c->load_image("zero.gif", dir.c_str(), false);
+        drawBox(*c, "zero.gif", dir, 16, 16);
+        const auto t0 = std::chrono::steady_clock::now();
+        while (std::chrono::duration<double, std::milli>(
+                   std::chrono::steady_clock::now() - t0).count() < 250.0)
+            Fl::wait(0.005);
+        const double ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t0).count();
+        std::fprintf(stderr, "  [gif-delay] %.0f ms -> %d repaints\n", ms, repaints);
+        CHECK(repaints <= 5);
+        c->clear_images();
+    }
+
+    // 5) denial log stays bounded and clear_images() empties it.
+    {
+        auto c = std::make_shared<MyContainer>();
+        c->set_base_url(dir.c_str());
+        const size_t wsBefore = wsKb();
+        for (int round = 0; round < 3; ++round) {
+            for (int i = 0; i < 60; ++i) {
+                const std::string u = "data:image/png;base64," +
+                    std::string(1024 * 1024, 'A') + std::to_string(round * 1000 + i);
+                c->load_image(u.c_str(), dir.c_str(), false);
+            }
+            CHECK(c->logged_image_denials() > 0);
+            CHECK(c->logged_image_denials() <= MyContainer::kMaxLoggedImageDenials);
+            CHECK(c->logged_image_denial_bytes() <= MyContainer::kMaxLoggedImageDenialBytes);
+            c->clear_images();
+            c->clear_text_width_cache();
+            CHECK(c->logged_image_denials() == 0);
+            CHECK(c->logged_image_denial_bytes() == 0);
+            std::fprintf(stderr, "  [denial-log] round %d ws_delta=%zuKB\n",
+                         round, wsKb() > wsBefore ? wsKb() - wsBefore : 0);
+            CHECK(wsKb() - wsBefore < 64 * 1024);
+        }
+    }
+
+    std::error_code ec;
+    std::filesystem::remove_all(imageScratchDir(), ec);
+    g_assetDir.clear();
+}
+
 int main() {
     std::fprintf(stderr, "sizeof(css_properties) = %zu\n", sizeof(css_properties));
     std::fprintf(stderr, "sizeof(element)        = %zu  (css is %.0f%% of a node)\n",
@@ -297,6 +656,8 @@ int main() {
         // Memory must track nodes (not blow past it).
         CHECK(memRatio < nodeRatio * 1.6);
     }
+
+    test_image_budgets();
 
     int fails = test::failCount();
     std::fprintf(stderr, "\n%d checks, %d failures\n", test::checkCount(), fails);

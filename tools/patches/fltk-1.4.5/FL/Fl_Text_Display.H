@@ -335,6 +335,10 @@ public:
   int word_end(int pos) const { return buffer()->word_end(pos); }
 
 
+  /* PATCH (Pecia, V-63 cache invariant): Pecia's width/line caches are
+     invalidated by peciaInvalidateFontCaches(), which highlight_data() calls.
+     Callers that mutate style_buffer contents or a Style_Table_Entry in place
+     must call highlight_data() again so the caches stay coherent. */
   void highlight_data(Fl_Text_Buffer *styleBuffer,
                       const Style_Table_Entry *styleTable,
                       int nStyles, char unfinishedStyle,
@@ -684,6 +688,11 @@ protected:
   mutable int mPeciaRawLineCount;
   mutable bool mPeciaRawLineCountValid;
   mutable int mPeciaWrappedLayoutWidth;
+  /* PATCH (Pecia): set by buffer_modified_cb on real text edits so the next
+     recalc_display() recomputes mNBufferLines. Pure scrolling does not set it,
+     preserving the 1.3.5 scroll-performance win while preventing CJK wrap
+     line-count drift from accumulating across keystrokes (V-55). */
+  mutable bool mPeciaWrapTextDirty;
 
   /* PATCH (Pecia): sparse physical-line checkpoints for unwrapped documents
      (2026-12-20, P1). One entry every K lines; lookups binary-search the nearest
@@ -712,7 +721,8 @@ protected:
      text/style/font/tab/width generation. Any such change invalidates it and
      it is rebuilt lazily; pure vertical scrolling reuses it. */
   void peciaInvalidateWrapLineIndex() const;
-  void peciaBuildWrapLineIndex() const;
+  // V-60: build/extend on demand up to targetLine (0 = whole buffer).
+  void peciaBuildWrapLineIndex(int targetLine = 0) const;
   bool peciaWrapLineStartFromIndex(int line, int &offset) const;
   mutable std::vector<PeciaLineCheckpoint> mPeciaWrapLineIndex;
   mutable bool mPeciaWrapLineIndexValid;

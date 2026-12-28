@@ -19,6 +19,11 @@
 #include <string>
 #include <vector>
 
+namespace ImeInPlace {
+bool compositionShouldUpdate(bool resultOk, const std::wstring &compW);
+int compositionCursorUnits(const std::wstring &compW, LONG cp);
+}
+
 namespace {
 
 int utf16OffsetToUtf8Offset(const wchar_t *s, int utf16Units) {
@@ -99,32 +104,63 @@ LRESULT CALLBACK imeWindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
             HIMC himc = ImmGetContext(hwnd);
             bool handled = false;
             if (himc) {
-                if (lParam & GCS_COMPSTR) {
+                // One message can carry BOTH the finalized result
+                // (GCS_RESULTSTR) and the still-unconverted remainder
+                // (GCS_COMPSTR) - e.g. Microsoft Pinyin partial selection
+                // ("nihaoshijie" -> "你好" + "shijie"). Read both strings
+                // first, then commit the result BEFORE updating the
+                // composition: imeCompositionCommit() always ends the local
+                // composition state, so updating first left the remainder
+                // wiped by the commit that followed (lost text / wrong
+                // caret on the next keystroke).
+                const bool hasComp = (lParam & GCS_COMPSTR) != 0;
+                const bool hasResult = (lParam & GCS_RESULTSTR) != 0;
+                std::wstring compW;
+                bool compOk = false;
+                LONG cp = -1;
+                if (hasComp) {
                     LONG n = ImmGetCompositionStringW(himc, GCS_COMPSTR, nullptr, 0);
                     if (n >= 0) {
-                        std::wstring w(static_cast<size_t>(n / 2), L'\0');
+                        compW.assign(static_cast<size_t>(n / 2), L'\0');
                         if (n > 0)
-                            ImmGetCompositionStringW(himc, GCS_COMPSTR, &w[0], n);
-                        std::string utf8 = utf16ToUtf8(w.c_str());
-                        LONG cp = 0;
+                            ImmGetCompositionStringW(himc, GCS_COMPSTR, &compW[0], n);
                         if (lParam & GCS_CURSORPOS)
                             ImmGetCompositionStringW(himc, GCS_CURSORPOS, &cp, sizeof(cp));
-                        host->imeCompositionUpdate(
-                            utf8.c_str(),
-                            utf16OffsetToUtf8Offset(w.c_str(), (int)cp));
-                        handled = true;
+                        compOk = true;
                     }
                 }
-                if (lParam & GCS_RESULTSTR) {
+                std::wstring resultW;
+                bool resultOk = false;
+                if (hasResult) {
                     LONG n = ImmGetCompositionStringW(himc, GCS_RESULTSTR, nullptr, 0);
                     if (n > 0) {
-                        std::wstring w(static_cast<size_t>(n / 2), L'\0');
-                        ImmGetCompositionStringW(himc, GCS_RESULTSTR, &w[0], n);
-                        host->imeCompositionCommit(utf16ToUtf8(w.c_str()).c_str());
-                        handled = true;
+                        resultW.assign(static_cast<size_t>(n / 2), L'\0');
+                        ImmGetCompositionStringW(himc, GCS_RESULTSTR, &resultW[0], n);
+                        resultOk = true;
                     }
                 }
                 ImmReleaseContext(hwnd, himc);
+
+                if (resultOk) {
+                    host->imeCompositionCommit(utf16ToUtf8(resultW.c_str()).c_str());
+                    handled = true;
+                }
+                if (compOk) {
+                    // After a commit the local composition is finished
+                    // (m_compActive == false): an empty GCS_COMPSTR then
+                    // just means "nothing left". Calling update("") would
+                    // reopen an empty composition, so skip it. With a
+                    // non-empty remainder, update() restarts composition
+                    // (imeCompositionStart) at the caret, i.e. right after
+                    // the committed result.
+                    if (ImeInPlace::compositionShouldUpdate(resultOk, compW)) {
+                        const std::string utf8 = utf16ToUtf8(compW.c_str());
+                        host->imeCompositionUpdate(
+                            utf8.c_str(),
+                            ImeInPlace::compositionCursorUnits(compW, cp));
+                        handled = true;
+                    }
+                }
             }
             return handled ? 1 : 0;
         }
@@ -145,6 +181,16 @@ LRESULT CALLBACK imeWindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
 namespace ImeInPlace {
 
 #if defined(_WIN32)
+
+bool compositionShouldUpdate(bool resultOk, const std::wstring &compW) {
+    (void)resultOk;
+    return !compW.empty();
+}
+
+int compositionCursorUnits(const std::wstring &compW, LONG cp) {
+    const int units = cp < 0 ? static_cast<int>(compW.size()) : static_cast<int>(cp);
+    return utf16OffsetToUtf8Offset(compW.c_str(), units);
+}
 
 void attach(Host *host) {
     if (!host) return;

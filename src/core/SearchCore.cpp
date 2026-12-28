@@ -159,8 +159,13 @@ void countRawRange(const char *text, int len, int start, int end,
             ++count;
             if (targetIdx == 0 && pos == targetPos)
                 targetIdx = (int)count;
+            // V-14: non-overlapping count, matching navigation/replacement
+            // stepping (pos + needleLen) instead of overlapping (pos + 1).
+            // "aa" in "aaaa" is 2 matches, not 3.
+            i = pos + needleLen;
+        } else {
+            i = pos + 1;
         }
-        i = pos + 1;
     }
 }
 

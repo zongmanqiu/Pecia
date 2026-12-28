@@ -1,6 +1,7 @@
 // HostOps.cpp - registry storage, validation, permission gate, marshalling.
 // See HostOps.h for the contract.
 #include "core/HostOps.h"
+#include "core/OpLog.h"
 
 #include <algorithm>
 #include <cctype>
@@ -134,12 +135,12 @@ void HostRegistry::add(OpDef def, void *owner)
     // compared against the index (and reported as a duplicate) instead of
     // being rejected as the broken registration it is.
     if (def.name.empty()) {
-        std::fprintf(stderr, "HostRegistry: op with empty name ignored\n");
+        opLog("HostRegistry: op with empty name ignored");
         return;
     }
     if (!def.handler) {
-        std::fprintf(stderr, "HostRegistry: op '%s' with empty handler ignored\n",
-                     def.name.c_str());
+        opLog("HostRegistry: op '%s' with empty handler ignored",
+              def.name.c_str());
         return;
     }
     // The permission class is the ONLY enforcement point of the write gate.
@@ -148,10 +149,9 @@ void HostRegistry::add(OpDef def, void *owner)
     // safe direction is to refuse the registration instead - the author has
     // to state what the op does.
     if (def.perm == OpPerm::Unset) {
-        std::fprintf(stderr,
-                     "HostRegistry: op '%s' ignored: permission class not declared "
-                     "(pass OpPerm::Read / Write / Exec)\n",
-                     def.name.c_str());
+        opLog("HostRegistry: op '%s' ignored: permission class not declared "
+              "(pass OpPerm::Read / Write / Exec)",
+              def.name.c_str());
         return;
     }
 
@@ -169,8 +169,7 @@ void HostRegistry::add(OpDef def, void *owner)
             // Same owner, same name: a hard programming error. Skip and shout.
             // Letting the last add win would leave Lua and MCP projecting
             // different handlers than the first registrant intended.
-            std::fprintf(stderr, "HostRegistry: duplicate op '%s' ignored\n",
-                         def.name.c_str());
+            opLog("HostRegistry: duplicate op '%s' ignored", def.name.c_str());
             return;
         }
     }

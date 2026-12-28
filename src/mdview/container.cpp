@@ -6,6 +6,7 @@
 #include "core/OpLog.h"      // rejected local-image boundary diagnostics
 #include "core/Theme.h"      // g_borderColour（box() 边框与其它输入框同色）
 #include "image_export.h"    // remote_image_file_name（远程图命名，与导出一致）
+#include "url_entities.h"    // pecia_url::splitUrl（远程图 URL 剥 ?query/#fragment）
 #include "scroll_geom.h"     // 自绘滚动条几何（64 位，超长文档不溢出）
 
 #include <FL/Fl.H>
@@ -20,7 +21,9 @@
 #include <cstdio>
 #include <cstdlib>    // getenv：PECIA_PROFILE
 #include <atomic>
+#include <cstdint>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 namespace fs = std::filesystem;
 #include <fstream>
@@ -213,7 +216,10 @@ static unsigned char* stbi_load_utf8(const char* path, int* x, int* y, int* comp
     fseek(f, 0, SEEK_END);
     long size = ftell(f);
     fseek(f, 0, SEEK_SET);
-    if (size <= 0) { fclose(f); return nullptr; }
+    if (size <= 0 || (size_t)size > MyContainer::kMaxImageFileBytes) {
+        fclose(f);
+        return nullptr;
+    }
     auto* buf = static_cast<unsigned char*>(malloc((size_t)size));
     if (!buf) { fclose(f); return nullptr; }
     size_t rd = fread(buf, 1, (size_t)size, f);
@@ -221,6 +227,43 @@ static unsigned char* stbi_load_utf8(const char* path, int* x, int* y, int* comp
     unsigned char* data = stbi_load_from_memory(buf, (int)rd, x, y, comp, req);
     free(buf);
     return data;
+}
+
+// 解码前只读图像头拿宽高（stbi_info 不分配解码缓冲）。先读 64 KiB 覆盖
+// 绝大多数 PNG/JPEG/GIF/WebP；SOF 落在更后的 JPEG 再按文件上限整读重试。
+static bool stbi_info_utf8(const char* path, int* x, int* y, int* comp)
+{
+    FILE* f = _wfopen(widen(path).c_str(), L"rb");
+    if (!f) return false;
+    unsigned char head[65536];
+    const size_t rd = fread(head, 1, sizeof(head), f);
+    fclose(f);
+    if (rd > 0 && stbi_info_from_memory(head, (int)rd, x, y, comp)) return true;
+    if (rd < sizeof(head)) return false;
+
+    FILE* full = _wfopen(widen(path).c_str(), L"rb");
+    if (!full) return false;
+    fseek(full, 0, SEEK_END);
+    long size = ftell(full);
+    fseek(full, 0, SEEK_SET);
+    if (size <= 0 || (size_t)size > MyContainer::kMaxImageFileBytes) {
+        fclose(full);
+        return false;
+    }
+    auto* buf = static_cast<unsigned char*>(malloc((size_t)size));
+    if (!buf) { fclose(full); return false; }
+    const size_t n = fread(buf, 1, (size_t)size, full);
+    fclose(full);
+    const bool ok = n > 0 && stbi_info_from_memory(buf, (int)n, x, y, comp);
+    free(buf);
+    return ok;
+}
+
+static bool within_bitmap_decode_budget(int w, int h)
+{
+    if (w <= 0 || h <= 0) return false;
+    const uint64_t px = (uint64_t)(unsigned)w * (uint64_t)(unsigned)h;
+    return px <= MyContainer::kMaxBitmapDecodePixels;
 }
 
 // ==================== MyContainer ====================
@@ -274,11 +317,130 @@ void MyContainer::clear_images()
     clear_scaled();
 
     // 清除自定义像素数据（按分配器区分释放方式）
-    for (auto& [p, fromStbi] : m_owned_pixels) {
-        if (fromStbi) stbi_image_free(p);
-        else delete[] p;
+    for (auto& px : m_owned_pixels) {
+        if (px.fromStbi) stbi_image_free(px.ptr);
+        else delete[] px.ptr;
     }
     m_owned_pixels.clear();
+    m_visibleImageKeys.clear();
+    m_imageMem.clear();
+    m_imageLru.clear();
+    m_imageLruIndex.clear();
+    m_imageBytes = 0;
+    m_imagePixels = 0;
+    m_loggedImageDenials.clear();
+    m_loggedImageDenialBytes = 0;
+}
+
+void MyContainer::touch_image_key(const std::string& key)
+{
+    if (key.empty() || !m_imageMem.count(key)) return;
+    auto iit = m_imageLruIndex.find(key);
+    if (iit != m_imageLruIndex.end() && iit->second != std::prev(m_imageLru.end()))
+        m_imageLru.splice(m_imageLru.end(), m_imageLru, iit->second);
+}
+
+void MyContainer::forget_image_key(const std::string& key)
+{
+    auto mit = m_imageMem.find(key);
+    if (mit != m_imageMem.end()) {
+        m_imageBytes -= mit->second.bytes;
+        m_imagePixels -= mit->second.pixels;
+        m_imageMem.erase(mit);
+    }
+    auto iit = m_imageLruIndex.find(key);
+    if (iit != m_imageLruIndex.end()) {
+        m_imageLru.erase(iit->second);
+        m_imageLruIndex.erase(iit);
+    }
+}
+
+bool MyContainer::reserve_image_budget(uint64_t pixels, size_t bytes)
+{
+    while (m_imagePixels + pixels > kMaxAggregateImagePixels ||
+           m_imageBytes + bytes > kMaxAggregateImageBytes) {
+        if (m_imageLru.empty()) return false;
+        std::string victim = m_imageLru.front();
+        release_image_key(victim);
+    }
+    return true;
+}
+
+void MyContainer::register_image_mem(const std::string& key, uint64_t pixels, size_t bytes)
+{
+    forget_image_key(key);
+    if (key.empty()) return;
+    m_imageMem[key] = ImageMem{bytes, pixels};
+    m_imageBytes += bytes;
+    m_imagePixels += pixels;
+    m_imageLru.push_back(key);
+    m_imageLruIndex[key] = std::prev(m_imageLru.end());
+}
+
+void MyContainer::begin_draw_frame()
+{
+    m_visibleImageKeys.clear();
+}
+
+void MyContainer::remember_owned_pixels(const std::string& key, unsigned char* ptr,
+                                        bool fromStbi)
+{
+    OwnedPixels px;
+    px.ptr = ptr;
+    px.fromStbi = fromStbi;
+    px.key = key;
+    m_owned_pixels.push_back(std::move(px));
+}
+
+// 释放单张图对应的全部资源：GIF（含定时器/像素/首帧图）或普通 Fl_Image；
+// 同时回收归属于该 key 的像素缓冲，以及按 key@WxH 缓存的缩放副本。
+// V-44: 分块模式滚出视口的图片/动画由此回收，内存与视口成正比。
+void MyContainer::release_image_key(std::string key)
+{
+    if (key.empty()) return;
+    forget_image_key(key);
+    auto git = m_gifs.find(key);
+    if (git != m_gifs.end()) {
+        dispose_gif(git);   // 内部 erase m_images[key] 并取消定时器
+    } else {
+        auto iit = m_images.find(key);
+        if (iit != m_images.end()) {
+            Fl_Image* img = iit->second;
+            if (img && img != unsupportedImage()) delete img;
+            m_images.erase(iit);
+        }
+    }
+
+    for (size_t i = 0; i < m_owned_pixels.size();) {
+        if (m_owned_pixels[i].key == key) {
+            const OwnedPixels px = m_owned_pixels[i];
+            if (px.fromStbi) stbi_image_free(px.ptr);
+            else delete[] px.ptr;
+            m_owned_pixels.erase(m_owned_pixels.begin() + (std::ptrdiff_t)i);
+        } else {
+            ++i;
+        }
+    }
+
+    const std::string prefix = key + "@";
+    std::vector<std::string> stale;
+    for (const auto& entry : m_scaledImages) {
+        if (entry.first.compare(0, prefix.size(), prefix) == 0)
+            stale.push_back(entry.first);
+    }
+    for (const auto& k : stale) drop_scaled(k);
+}
+
+void MyContainer::prune_images_to_visible()
+{
+    std::set<std::string> drop;
+    for (const auto& entry : m_images)
+        if (!m_visibleImageKeys.count(entry.first)) drop.insert(entry.first);
+    for (const auto& entry : m_gifs)
+        if (!m_visibleImageKeys.count(entry.first)) drop.insert(entry.first);
+    for (const auto& px : m_owned_pixels)
+        if (!px.key.empty() && !m_visibleImageKeys.count(px.key)) drop.insert(px.key);
+    for (const auto& key : drop) release_image_key(key);
 }
 
 void MyContainer::set_viewport_size(int w, int h)
@@ -575,24 +737,37 @@ static bool is_remote_url(const std::string& url)
     return schemeIs("http://") || schemeIs("https://");
 }
 
+// 旧 #22: 判断 path/URL 的扩展名。远程 URL 的 ?query / #fragment 不属于文件
+// 扩展名（"pic.svg?Expires=123&Signature=abc" 仍然是 .svg；"a.gif?x=1#f"
+// 仍然是 .gif），直接对原串 rfind('.') 会把 ".svg?..." 整段当后缀而判错类型，
+// 导致带 query 的 SVG/GIF 走错解码器。只在 scheme URL 上剥 '#'（本地文件名
+// 里 '#' 可能是合法字符）；'?' 在 Windows 文件名中不可能出现，两种都先截断。
+static bool has_path_extension(const std::string& path_or_url, const char* ext)
+{
+    std::string path = path_or_url.find("://") != std::string::npos
+                           ? pecia_url::splitUrl(path_or_url).path
+                           : path_or_url;
+    const size_t query = path.find('?');
+    if (query != std::string::npos) path.resize(query);
+    const size_t slash = path.find_last_of("/\\");
+    const size_t dot = path.rfind('.');
+    if (dot == std::string::npos || (slash != std::string::npos && dot < slash))
+        return false;   // 无扩展名，或点号只在目录段里
+    std::string got;
+    got.reserve(path.size() - dot);
+    for (size_t i = dot; i < path.size(); i++)
+        got.push_back((char)std::tolower((unsigned char)path[i]));
+    return got == ext;
+}
+
 static bool is_svg_path(const std::string& path)
 {
-    auto pos = path.rfind('.');
-    if (pos == std::string::npos) return false;
-    std::string ext;
-    for (size_t i = pos; i < path.size(); i++)
-        ext.push_back((char)std::tolower((unsigned char)path[i]));
-    return ext == ".svg";
+    return has_path_extension(path, ".svg");
 }
 
 static bool is_gif_path(const std::string& path)
 {
-    auto pos = path.rfind('.');
-    if (pos == std::string::npos) return false;
-    std::string ext;
-    for (size_t i = pos; i < path.size(); i++)
-        ext.push_back((char)std::tolower((unsigned char)path[i]));
-    return ext == ".gif";
+    return has_path_extension(path, ".gif");
 }
 
 // 图片加载失败的占位图：灰底 + 细边框 + 居中 ×（纯符号，无语言问题）。
@@ -636,100 +811,105 @@ void MyContainer::remote_download_fail_cb(void* data)
 {
     auto* task = static_cast<RemoteFail*>(data);
     if (!task) return;
-    std::shared_ptr<MyContainer> self = task->wc.lock();
-    if (self) {
-        const bool current = task->state->valid.load() &&
-                             task->state == self->m_remoteState;
-        if (task->state->pending > 0) --task->state->pending;
-        auto flight = self->m_remoteInFlight.find(task->url);
-        if (flight != self->m_remoteInFlight.end() && flight->second == task->state)
-            self->m_remoteInFlight.erase(flight);
-        if (!current) {
-            delete task;
-            return;
+    std::unique_ptr<RemoteFail> guard(task);   // 异常时也保证不泄漏 task
+    try {
+        std::shared_ptr<MyContainer> self = task->wc.lock();
+        if (self) {
+            const bool current = task->state->valid.load() &&
+                                 task->state == self->m_remoteState;
+            if (task->state->pending > 0) --task->state->pending;
+            auto flight = self->m_remoteInFlight.find(task->url);
+            if (flight != self->m_remoteInFlight.end() && flight->second == task->state)
+                self->m_remoteInFlight.erase(flight);
+            if (!current) return;
+            self->release_image_key(task->url);
+            self->m_images[task->url] = unsupportedImage();
+            if (self->m_remote_done_cb) self->m_remote_done_cb();
+            if (task->state->valid.load() && task->state == self->m_remoteState &&
+                task->state->pending == 0 && self->m_remote_settled_cb)
+                self->m_remote_settled_cb();
         }
-        self->m_images[task->url] = unsupportedImage();
-        if (self->m_remote_done_cb) self->m_remote_done_cb();
-        if (task->state->valid.load() && task->state == self->m_remoteState &&
-            task->state->pending == 0 && self->m_remote_settled_cb)
-            self->m_remote_settled_cb();
+    } catch (const std::exception& e) {
+        opLog("preview remote fail callback exception: %s", e.what());
+    } catch (...) {
+        opLog("preview remote fail callback unknown exception");
     }
-    delete task;
 }
 
 void MyContainer::remote_download_done_cb(void* data)
 {
     auto* task = static_cast<RemoteDone*>(data);
     if (!task) return;
-    std::shared_ptr<MyContainer> self = task->wc.lock();
-    if (self) {
-        const bool current = task->state->valid.load() &&
-                             task->state == self->m_remoteState;
-        if (task->state->pending > 0) --task->state->pending;
-        auto flight = self->m_remoteInFlight.find(task->url);
-        if (flight != self->m_remoteInFlight.end() && flight->second == task->state)
-            self->m_remoteInFlight.erase(flight);
-        if (!current) {
-            delete task;
-            return;
+    std::unique_ptr<RemoteDone> guard(task);   // 异常时也保证不泄漏 task
+    try {
+        std::shared_ptr<MyContainer> self = task->wc.lock();
+        if (self) {
+            const bool current = task->state->valid.load() &&
+                                 task->state == self->m_remoteState;
+            if (task->state->pending > 0) --task->state->pending;
+            auto flight = self->m_remoteInFlight.find(task->url);
+            if (flight != self->m_remoteInFlight.end() && flight->second == task->state)
+                self->m_remoteInFlight.erase(flight);
+            if (!current) return;
+            // 按类型加载缓存文件（与"缓存已存在"路径共用同一分派函数）
+            self->release_image_key(task->url);
+            Fl_Image* img = self->load_cached_image(task->cache_file, task->url);
+            if (img) self->m_images[task->url] = img;
+            else self->m_images[task->url] = unsupportedImage();   // 下载成功但解析失败 → 占位
+            if (self->m_remote_done_cb) self->m_remote_done_cb();
+            // 放在重绘/重排之后：只有最后一张下载结束才通知，scheduleTrimSoon
+            // 再做 2s 去抖。慢网下不会在图片还在陆续到达时提前把页面踢出工作集。
+            if (task->state->valid.load() && task->state == self->m_remoteState &&
+                task->state->pending == 0 && self->m_remote_settled_cb)
+                self->m_remote_settled_cb();
         }
-        // 按类型加载缓存文件（与"缓存已存在"路径共用同一分派函数）
-        Fl_Image* img = self->load_cached_image(task->cache_file, task->url);
-        if (img) self->m_images[task->url] = img;
-        else self->m_images[task->url] = unsupportedImage();   // 下载成功但解析失败 → 占位
-        if (self->m_remote_done_cb) self->m_remote_done_cb();
-        // 放在重绘/重排之后：只有最后一张下载结束才通知，scheduleTrimSoon
-        // 再做 2s 去抖。慢网下不会在图片还在陆续到达时提前把页面踢出工作集。
-        if (task->state->valid.load() && task->state == self->m_remoteState &&
-            task->state->pending == 0 && self->m_remote_settled_cb)
-            self->m_remote_settled_cb();
+    } catch (const std::exception& e) {
+        opLog("preview remote done callback exception: %s", e.what());
+    } catch (...) {
+        opLog("preview remote done callback unknown exception");
     }
-    delete task;
 }
 
 // mmdr FFI（resvg）渲染 SVG 文本为位图（自动使用系统字体）；超过 200px 等比缩到 200px 内
-Fl_Image* MyContainer::load_svg_text(const std::string& svg_text)
+// V-02: fit directly into the 200px box in one pass, so a huge SVG canvas
+// never allocates a full-size pixmap before being downscaled.
+Fl_Image* MyContainer::load_svg_text(const std::string& svg_text, const std::string& key)
 {
     MmdrBitmap bmp = {0};
-    if (mmdr_svg_to_png(svg_text.c_str(), 0, 0, &bmp) != 0 ||
+    if (mmdr_svg_to_png_fit(svg_text.c_str(), 200, 200, &bmp) != 0 ||
         !bmp.pixels || bmp.width <= 0 || bmp.height <= 0) {
         mmdr_bitmap_free(&bmp);
         return nullptr;
     }
-    int dw = bmp.width, dh = bmp.height;
-    int rw = dw, rh = dh;
-    int longer = std::max(dw, dh);
-    if (longer > 200) {
-        float sc = 200.0f / longer;
-        rw = std::max(1, (int)(dw * sc));
-        rh = std::max(1, (int)(dh * sc));
-    }
-    if (rw != dw || rh != dh) {
-        // 需要缩放：释放自然尺寸位图，按目标尺寸重渲
-        mmdr_bitmap_free(&bmp);
-        if (mmdr_svg_to_png(svg_text.c_str(), rw, rh, &bmp) != 0 ||
-            !bmp.pixels || bmp.width <= 0 || bmp.height <= 0) {
-            mmdr_bitmap_free(&bmp);
-            return nullptr;
-        }
-    }
     int stride = bmp.stride;
     int bw = bmp.width, bh = bmp.height;
     size_t alloc = (size_t)bh * (size_t)stride;
+    forget_image_key(key);
+    if (!reserve_image_budget((uint64_t)(unsigned)bw * (uint64_t)(unsigned)bh, alloc)) {
+        mmdr_bitmap_free(&bmp);
+        return nullptr;
+    }
     auto* pixels = new unsigned char[alloc];
     memcpy(pixels, bmp.pixels, alloc);
-    m_owned_pixels.emplace_back(pixels, false);   // new[] -> delete[]
+    remember_owned_pixels(key, pixels, false);    // new[] -> delete[]
+    register_image_mem(key, (uint64_t)(unsigned)bw * (uint64_t)(unsigned)bh, alloc);
     Fl_Image* img = new Fl_RGB_Image(pixels, bw, bh, 4, stride);
     mmdr_bitmap_free(&bmp);
     return img;
 }
 
 // 用 stb_image 加载位图（本地文件/远程缓存），超过 200px 等比缩到 200px 内
-Fl_Image* MyContainer::load_bitmap_file(const std::string& file)
+Fl_Image* MyContainer::load_bitmap_file(const std::string& file, const std::string& key)
 {
+    int iw = 0, ih = 0, ich = 0;
+    if (!stbi_info_utf8(file.c_str(), &iw, &ih, &ich) ||
+        !within_bitmap_decode_budget(iw, ih)) return nullptr;
     int rw = 0, rh = 0, rch = 0;
     unsigned char* rdata = stbi_load_utf8(file.c_str(), &rw, &rh, &rch, 4);
-    if (!rdata) return nullptr;
+    if (!rdata || !within_bitmap_decode_budget(rw, rh)) {
+        if (rdata) stbi_image_free(rdata);
+        return nullptr;
+    }
     rch = 4;
     int longer = std::max(rw, rh);
     bool fromStbi = true;
@@ -750,9 +930,86 @@ Fl_Image* MyContainer::load_bitmap_file(const std::string& file)
         rw = nw; rh = nh;
         fromStbi = false;               // now a new[] buffer
     }
-    m_owned_pixels.emplace_back(rdata, fromStbi);
+    const uint64_t pixels = (uint64_t)(unsigned)rw * (uint64_t)(unsigned)rh;
+    const size_t bytes = pixels * (size_t)rch;
+    forget_image_key(key);
+    if (!reserve_image_budget(pixels, bytes)) {
+        if (fromStbi) stbi_image_free(rdata);
+        else delete[] rdata;
+        return nullptr;
+    }
+    remember_owned_pixels(key, rdata, fromStbi);
+    register_image_mem(key, pixels, bytes);
     return new Fl_RGB_Image(rdata, rw, rh, rch);
 }
+
+// V-44: GIF 解码预算。stbi_load_gif_from_memory 会把全部帧按原尺寸一次性解成
+// RGBA（1920x1080x150 帧约 1.24 GB），这里先轻量扫描 GIF 头/块得到画布尺寸
+// 与帧数，文件字节数或 宽*高*帧 超过预算直接拒载（显示占位图），不做巨额分配。
+namespace {
+
+constexpr uint64_t kMaxGifDecodedPixels = MyContainer::kMaxImagePixels;
+
+struct GifHeaderBudget {
+    uint32_t w = 0;
+    uint32_t h = 0;
+    uint64_t frames = 0;
+};
+
+bool skip_gif_subblocks(const unsigned char* data, size_t size, size_t& pos)
+{
+    while (pos < size) {
+        const unsigned int n = data[pos++];
+        if (n == 0) return true;
+        if ((size_t)n > size - pos) return false;
+        pos += (size_t)n;
+    }
+    return false;
+}
+
+bool scan_gif_budget(const unsigned char* data, size_t size, GifHeaderBudget& out)
+{
+    if (size < 13) return false;
+    if (memcmp(data, "GIF87a", 6) != 0 && memcmp(data, "GIF89a", 6) != 0)
+        return false;
+    out.w = (uint32_t)data[6] | ((uint32_t)data[7] << 8);
+    out.h = (uint32_t)data[8] | ((uint32_t)data[9] << 8);
+    size_t pos = 13;
+    const unsigned char packed = data[10];
+    if (packed & 0x80) {
+        const size_t gct = 3u * ((size_t)1 << ((packed & 7) + 1));
+        if (gct > size - pos) return false;
+        pos += gct;
+    }
+    out.frames = 0;
+    while (pos < size) {
+        const unsigned char block = data[pos++];
+        if (block == 0x3b) break;           // trailer
+        if (block == 0x21) {                // extension
+            if (pos >= size) return false;
+            ++pos;                          // extension label
+            if (!skip_gif_subblocks(data, size, pos)) return false;
+        } else if (block == 0x2c) {         // image descriptor
+            if (size - pos < 9) return false;
+            const unsigned char ipacked = data[pos + 8];
+            pos += 9;
+            if (ipacked & 0x80) {
+                const size_t lct = 3u * ((size_t)1 << ((ipacked & 7) + 1));
+                if (lct > size - pos) return false;
+                pos += lct;
+            }
+            if (pos >= size) return false;
+            ++pos;                          // LZW minimum code size
+            if (!skip_gif_subblocks(data, size, pos)) return false;
+            ++out.frames;
+        } else {
+            return false;                   // malformed
+        }
+    }
+    return out.frames > 0 && out.w > 0 && out.h > 0;
+}
+
+} // namespace
 
 // 用 stb_image 加载 GIF 的所有帧（宽字符打开，中文路径安全），返回首帧；
 // 同时注册到 m_gifs 以支持动画。本地文件路径与远程下载缓存文件都走这里。
@@ -762,6 +1019,7 @@ void MyContainer::dispose_gif(const std::map<std::string, GifAnim*>::iterator& i
 {
     if (it == m_gifs.end()) return;
     GifAnim* gif = it->second;
+    forget_image_key(it->first);
     m_images.erase(it->first);
     if (gif) {
         // Cancel both the currently scheduled callback and any stale matching
@@ -783,11 +1041,33 @@ Fl_Image* MyContainer::load_gif_file(const std::string& file, const std::string&
     fseek(f, 0, SEEK_END);
     long fsize = ftell(f);
     fseek(f, 0, SEEK_SET);
-    if (fsize <= 0) { fclose(f); return nullptr; }
-    auto* buf = new unsigned char[(size_t)fsize];
+    if (fsize <= 0 || (size_t)fsize > MyContainer::kMaxImageFileBytes) {
+        fclose(f);
+        return nullptr;
+    }
+    auto* buf = new (std::nothrow) unsigned char[(size_t)fsize];
+    if (!buf) { fclose(f); return nullptr; }
     size_t rd = fread(buf, 1, (size_t)fsize, f);
     fclose(f);
     if (rd != (size_t)fsize) { delete[] buf; return nullptr; }
+
+    // V-44: 解码前做预算扫描；预算不够直接拒载（不触发 stb 的巨额分配）。
+    GifHeaderBudget budget;
+    if (!scan_gif_budget(buf, rd, budget)) { delete[] buf; return nullptr; }
+    const uint64_t canvasPixels = (uint64_t)budget.w * (uint64_t)budget.h;
+    if (canvasPixels == 0 ||
+        budget.frames > kMaxGifDecodedPixels / canvasPixels) {
+        delete[] buf;
+        return nullptr;
+    }
+    const uint64_t totalPixels = canvasPixels * budget.frames;
+    const size_t totalBytes = (size_t)totalPixels * 4;
+    // 同一 key 重载时先释放旧实例，再按聚合预算淘汰最久未用的图。
+    release_image_key(key);
+    if (!reserve_image_budget(totalPixels, totalBytes)) {
+        delete[] buf;
+        return nullptr;
+    }
 
     int w = 0, h = 0, frames = 0, ch = 0;
     int* delays = nullptr;
@@ -795,6 +1075,20 @@ Fl_Image* MyContainer::load_gif_file(const std::string& file, const std::string&
     delete[] buf;
 
     if (pixels && frames > 0) {
+        if (w <= 0 || h <= 0 || !delays) {
+            if (delays) stbi_image_free(delays);
+            stbi_image_free(pixels);
+            return nullptr;
+        }
+        // 解码后再核一次实际尺寸/帧数预算（防御 header 与实际不一致）。
+        const uint64_t actualCanvas = (uint64_t)(unsigned)w * (uint64_t)(unsigned)h;
+        if (actualCanvas == 0 ||
+            (uint64_t)(unsigned)frames > kMaxGifDecodedPixels / actualCanvas) {
+            stbi_image_free(delays);
+            stbi_image_free(pixels);
+            return nullptr;
+        }
+        const uint64_t actualPixels = actualCanvas * (uint64_t)(unsigned)frames;
         ch = 4;
         auto* gif = new GifAnim();
         gif->pixels = pixels;  // stbi_malloc，不用 delete[]
@@ -806,14 +1100,11 @@ Fl_Image* MyContainer::load_gif_file(const std::string& file, const std::string&
         gif->container = this;
         // 第一帧作为初始 Fl_RGB_Image（像素数据已包含在 pixels 中）
         gif->image = new Fl_RGB_Image(pixels, w, h, ch);
-        // The same key can be loaded again after a forced refresh or a late
-        // download. Dispose the previous instance before replacing it; merely
-        // assigning m_gifs[key] orphaned its timer and pixel buffers.
-        auto old = m_gifs.find(key);
-        if (old != m_gifs.end()) dispose_gif(old);
+        register_image_mem(key, actualPixels, (size_t)actualPixels * 4);
         m_gifs[key] = gif;
         return gif->image;     // 第一帧
     }
+    if (delays) stbi_image_free(delays);
     if (pixels) stbi_image_free(pixels);
     return nullptr;
 }
@@ -855,9 +1146,15 @@ std::string MyContainer::resolve_image_path(const std::string& url, const std::s
     auto deny = [&](const char* reason) -> std::string {
         // Never log the full document or URL; one line per source/reason is
         // enough to diagnose a rejected image without copying file contents.
-        std::string key = std::string(reason) + ":" + url;
-        if (!m_loggedImageDenials[key]) {
+        // Keys are truncated and bounded so a document full of unique 1 MB
+        // data: URLs cannot grow the denial set without limit.
+        std::string key = std::string(reason) + ":" + std::to_string(url.size()) + ":";
+        key.append(url, 0, std::min<size_t>(url.size(), 96));
+        if (!m_loggedImageDenials.count(key) &&
+            m_loggedImageDenials.size() < kMaxLoggedImageDenials &&
+            m_loggedImageDenialBytes + key.size() <= kMaxLoggedImageDenialBytes) {
             m_loggedImageDenials[key] = true;
+            m_loggedImageDenialBytes += key.size();
             opLog("preview image denied: %s (source length %zu)", reason, url.size());
         }
         return {};
@@ -1010,17 +1307,22 @@ Fl_Image* MyContainer::load_cached_image(const std::string& cache_file,
 {
     if (is_svg_path(url)) {
         std::string svg_text = read_file(cache_file.c_str());
-        return svg_text.empty() ? nullptr : load_svg_text(svg_text);
+        return svg_text.empty() ? nullptr : load_svg_text(svg_text, url);
     }
     if (is_gif_path(url)) return load_gif_file(cache_file, url);
-    return load_bitmap_file(cache_file);
+    return load_bitmap_file(cache_file, url);
 }
 
 Fl_Image* MyContainer::load_image_file(const std::string& path)
 {
     // 检查缓存
     auto it = m_images.find(path);
-    if (it != m_images.end()) return it->second;
+    if (it != m_images.end()) {
+        touch_image_key(path);
+        return it->second;
+    }
+    // 同一 key 重新加载（强制刷新/晚到下载）前先释放旧实例与记账。
+    release_image_key(path);
 
     Fl_Image* img = nullptr;
 
@@ -1080,6 +1382,7 @@ Fl_Image* MyContainer::load_image_file(const std::string& path)
                 // a repeated download could overwrite the same asset and load
                 // competing GIF instances under the same key.
                 if (m_remoteInFlight.find(path) != m_remoteInFlight.end()) {
+                    release_image_key(path);
                     img = unsupportedImage();
                     m_images[path] = img;
                     return img;
@@ -1089,37 +1392,53 @@ Fl_Image* MyContainer::load_image_file(const std::string& path)
                 auto wp = shared_from_this();
                 try {
                 std::thread([wp, state, path, cache_file]() {
-                    std::string staging = remote_image_cache_file(path);
-                    if (!staging.empty()) ensure_remote_image_cache_dir();
-                    else staging = cache_file;
-                    staging += ".download-" + std::to_string(GetCurrentProcessId()) +
-                               "-" + std::to_string(GetCurrentThreadId()) + ".tmp";
-                    DeleteFileW(widen(staging).c_str());
-
-                    // Use the same bounded WinHTTP fetch as export: it caps
-                    // bytes while streaming and removes truncated staging.
-                    const bool fetched = default_remote_fetch()(path, staging);
-                    if (fetched) {
-                        bool publish = false;
-                        {
-                            std::lock_guard<std::mutex> lock(remotePublishMutex());
-                            if (state->valid.load()) {
-                                publish = true;
-                                commit_remote_image_cache(path, staging, cache_file);
-                                DeleteFileW(widen(staging).c_str());   // best-effort cleanup
-                            }
+                    // 红线 6: 后台线程入口首层兜底，异常不能逃出线程触发 terminate。
+                    auto postFailure = [&]() {
+                        try {
+                            auto task = new RemoteFail{wp, state, path};
+                            Fl::awake(remote_download_fail_cb, task);
+                        } catch (...) {
+                            // 连失败通知都分配不出来时只能记日志
                         }
-                        if (publish) {
-                            auto task = new RemoteDone{wp, state, path, cache_file};
-                            Fl::awake(remote_download_done_cb, task);
+                    };
+                    try {
+                        std::string staging = remote_image_cache_file(path);
+                        if (!staging.empty()) ensure_remote_image_cache_dir();
+                        else staging = cache_file;
+                        staging += ".download-" + std::to_string(GetCurrentProcessId()) +
+                                   "-" + std::to_string(GetCurrentThreadId()) + ".tmp";
+                        DeleteFileW(widen(staging).c_str());
+
+                        // Use the same bounded WinHTTP fetch as export: it caps
+                        // bytes while streaming and removes truncated staging.
+                        const bool fetched = default_remote_fetch()(path, staging);
+                        if (fetched) {
+                            bool publish = false;
+                            {
+                                std::lock_guard<std::mutex> lock(remotePublishMutex());
+                                if (state->valid.load()) {
+                                    publish = true;
+                                    commit_remote_image_cache(path, staging, cache_file);
+                                    DeleteFileW(widen(staging).c_str());   // best-effort cleanup
+                                }
+                            }
+                            if (publish) {
+                                auto task = new RemoteDone{wp, state, path, cache_file};
+                                Fl::awake(remote_download_done_cb, task);
+                            } else {
+                                DeleteFileW(widen(staging).c_str());
+                            }
                         } else {
                             DeleteFileW(widen(staging).c_str());
+                            // 下载失败 → 主线程显示占位（不重试，刷新预览可重新触发）
+                            postFailure();
                         }
-                    } else {
-                        DeleteFileW(widen(staging).c_str());
-                        // 下载失败 → 主线程显示占位（不重试，刷新预览可重新触发）
-                        auto task = new RemoteFail{wp, state, path};
-                        Fl::awake(remote_download_fail_cb, task);
+                    } catch (const std::exception& e) {
+                        opLog("preview remote fetch thread exception: %s", e.what());
+                        postFailure();
+                    } catch (...) {
+                        opLog("preview remote fetch thread unknown exception");
+                        postFailure();
                     }
                 }).detach();
                 } catch (...) {
@@ -1127,6 +1446,7 @@ Fl_Image* MyContainer::load_image_file(const std::string& path)
                     auto flight = m_remoteInFlight.find(path);
                     if (flight != m_remoteInFlight.end() && flight->second == state)
                         m_remoteInFlight.erase(flight);
+                    release_image_key(path);
                     img = unsupportedImage();
                     m_images[path] = img;
                     return img;
@@ -1142,7 +1462,7 @@ Fl_Image* MyContainer::load_image_file(const std::string& path)
             // 用 mmdr FFI（resvg 0.47）直接渲染 SVG 为位图（自动使用系统字体）
             std::string svg_text = read_file(path.c_str());
             if (!svg_text.empty()) {
-                img = load_svg_text(svg_text);
+                img = load_svg_text(svg_text, path);
             }
             if (!img) return unsupportedImage();   // 加载失败 → 占位
         }
@@ -1157,7 +1477,11 @@ Fl_Image* MyContainer::load_image_file(const std::string& path)
             // 位图用 stb_image 加载 + 手动缩放
             // 注意：必须 else，否则 SVG/GIF 分支成功加载的图片也会被此块
             // 用 stbi_load 重新解码并覆盖（SVG 永远显示占位、GIF 动画失效）。
+            // 解码前用图像头预检宽高与总像素，超限直接拒载，不分配解码缓冲。
             int iw = 0, ih = 0, ich = 0;
+            if (!stbi_info_utf8(path.c_str(), &iw, &ih, &ich) ||
+                !within_bitmap_decode_budget(iw, ih))
+                return unsupportedImage();
             unsigned char* data = stbi_load_utf8(path.c_str(), &iw, &ih, &ich, 4);
             if (data) {
                 ich = 4;
@@ -1195,7 +1519,16 @@ Fl_Image* MyContainer::load_image_file(const std::string& path)
                         }
                     }
                 }
-                m_owned_pixels.emplace_back(data, fromStbi);
+                const uint64_t pixels = (uint64_t)(unsigned)iw * (uint64_t)(unsigned)ih;
+                const size_t bytes = pixels * (size_t)ich;
+                forget_image_key(path);
+                if (!reserve_image_budget(pixels, bytes)) {
+                    if (fromStbi) stbi_image_free(data);
+                    else delete[] data;
+                    return unsupportedImage();
+                }
+                remember_owned_pixels(path, data, fromStbi);
+                register_image_mem(path, pixels, bytes);
                 img = new Fl_RGB_Image(data, iw, ih, ich);
             } else {
                 return unsupportedImage();   // 解码失败（格式不支持/损坏）→ 占位
@@ -1205,6 +1538,7 @@ Fl_Image* MyContainer::load_image_file(const std::string& path)
 
     // 存入缓存
     m_images[path] = img;
+    touch_image_key(path);
     return img;
 }
 
@@ -1226,6 +1560,7 @@ void MyContainer::get_image_size(const char* src, const char* baseurl, litehtml:
     Fl_Image* img = nullptr;
     if (it != m_images.end()) {
         img = it->second;
+        touch_image_key(full);
     } else {
         // 尝试加载
         img = load_image_file(full);
@@ -1282,12 +1617,16 @@ void MyContainer::drop_scaled(const std::string& key)
     }
 }
 
-void MyContainer::insert_scaled(const std::string& key, Fl_Image* img)
+bool MyContainer::insert_scaled(const std::string& key, Fl_Image* img)
 {
+    const size_t need = image_bytes(img);
+    // 单条就超过缓存上限时不能直接入缓存（否则 m_scaledBytes 永久破限，
+    // 后续淘汰甚至会把缓存清空也放不下它）。返回 false，由调用方显示并释放。
+    if (need > kScaledCacheMaxBytes) return false;
+
     // 已存在同 key（GIF 换帧等）→ 先删旧的，避免计数错乱
     if (m_scaledImages.count(key)) drop_scaled(key);
 
-    const size_t need = image_bytes(img);
     // 淘汰最久未用的单条，直到能放下。注意是「淘汰一条」而不是「全清」：
     // 全清会让图片数刚超过上限的文档进入「每帧重建全部」的抖动。
     while (!m_scaledLru.empty() &&
@@ -1301,6 +1640,7 @@ void MyContainer::insert_scaled(const std::string& key, Fl_Image* img)
     m_scaledLru.push_back(key);
     m_scaledLruIndex[key] = std::prev(m_scaledLru.end());
     m_scaledBytes += need;
+    return true;
 }
 
 void MyContainer::clear_scaled()
@@ -1332,10 +1672,14 @@ void MyContainer::draw_image(litehtml::uint_ptr /*hdc*/, const litehtml::backgro
     }
 
     std::string full = resolve_image_path(url, base_url.empty() ? m_base_url : base_url);
+    // V-44: 记入本帧可见集合 —— GIF 只在可见时续期，分块模式帧尾据此回收
+    // 滚出视口的图片/GIF（像素缓冲与定时器）。
+    if (!full.empty()) m_visibleImageKeys.insert(full);
     auto it = m_images.find(full);
     Fl_Image* img = nullptr;
     if (it != m_images.end()) {
         img = it->second;
+        touch_image_key(full);
     } else {
         img = load_image_file(full);
     }
@@ -1347,7 +1691,9 @@ void MyContainer::draw_image(litehtml::uint_ptr /*hdc*/, const litehtml::backgro
     if (git != m_gifs.end() && git->second && git->second->frame_count > 1) {
         GifAnim* gif = git->second;
         if (!Fl::has_timeout(gif_timer_cb, gif)) {
-            int delay = std::max(1, gif->delays[0]);
+            int delay = gif->delays
+                ? std::max(kMinGifDelayMs, gif->delays[gif->current_frame])
+                : kMinGifDelayMs;
             Fl::add_timeout(delay / 1000.0, gif_timer_cb, gif);
         }
     }
@@ -1356,6 +1702,7 @@ void MyContainer::draw_image(litehtml::uint_ptr /*hdc*/, const litehtml::backgro
     // Fl_Image::draw 的 W/H 参数是裁剪语义（源图大于目标时只画左上角），
     // 因此先 copy 出目标尺寸（BILINEAR 缩放）再 1:1 绘制，结果按目标尺寸缓存。
     Fl_Image* draw_img = img;
+    bool temp_scaled = false;
     int bw = (int)box.width, bh = (int)box.height;
     if (bw > 0 && bh > 0 && (bw != img->w() || bh != img->h())) {
         std::string key = full + "@" + std::to_string(bw) + "x" + std::to_string(bh);
@@ -1365,13 +1712,18 @@ void MyContainer::draw_image(litehtml::uint_ptr /*hdc*/, const litehtml::backgro
             draw_img = img->copy(bw, bh);
             // copy() 在内存不足/尺寸非法时可能返回 nullptr；insert_scaled 会
             // 解引用它，draw_img->draw 更是直接崩。缩放副本拿不到就退回原图。
-            if (draw_img)
-                insert_scaled(key, draw_img);
-            else
+            if (draw_img) {
+                if (insert_scaled(key, draw_img))
+                    temp_scaled = false;    // 缓存接管所有权
+                else
+                    temp_scaled = true;     // 太大：本次显示后立即释放
+            } else {
                 draw_img = img;
+            }
         }
     }
     draw_img->draw((int)box.x, (int)box.y);
+    if (temp_scaled) delete draw_img;
 
     // 1px 黑色边框
     fl_color(fl_rgb_color(0, 0, 0));
@@ -1383,43 +1735,70 @@ void MyContainer::draw_image(litehtml::uint_ptr /*hdc*/, const litehtml::backgro
 
 void MyContainer::gif_timer_cb(void* data)
 {
-    auto* gif = (GifAnim*)data;
-    if (!gif || !gif->pixels || gif->frame_count <= 1) return;
+    // 红线 6: FLTK 定时器回调首层兜底，异常不能逃出事件循环。
+    try {
+        auto* gif = (GifAnim*)data;
+        if (!gif || !gif->pixels || gif->frame_count <= 1) return;
+        MyContainer* c = gif->container;
+        if (!c) return;
+        // 所属 GIF 已被 dispose（定时器本应已 remove，双重保险防 UAF）。
+        auto reg = c->m_gifs.find(gif->cache_key);
+        if (reg == c->m_gifs.end() || reg->second != gif) return;
+        // V-44: 不在最近一帧可见集合（滚出视口 / 块已释放）→ 不再续期、不重绘。
+        // 滚回可见时 draw_image 会用 !Fl::has_timeout 自动重新拉起定时器。
+        if (!c->m_visibleImageKeys.count(gif->cache_key)) return;
 
-    // 更新到下一帧
-    gif->current_frame = (gif->current_frame + 1) % gif->frame_count;
+        // 更新到下一帧
+        gif->current_frame = (gif->current_frame + 1) % gif->frame_count;
 
-    // 更新 Fl_RGB_Image 指向当前帧数据
-    int frame_size = gif->w * gif->h * gif->ch;
-    const uchar* frame_data = gif->pixels + gif->current_frame * frame_size;
-    delete gif->image;
-    gif->image = new Fl_RGB_Image(frame_data, gif->w, gif->h, gif->ch);
+        // 更新 Fl_RGB_Image 指向当前帧数据（所有乘加走 size_t，防 32 位溢出越界）
+        if (gif->w <= 0 || gif->h <= 0 || gif->ch <= 0) return;
+        const size_t frame_size =
+            (size_t)(unsigned)gif->w * (size_t)(unsigned)gif->h * (size_t)(unsigned)gif->ch;
+        const size_t frame_count = (size_t)gif->frame_count;
+        if (frame_size == 0 || frame_count > std::numeric_limits<size_t>::max() / frame_size)
+            return;
+        const size_t total = frame_size * frame_count;
+        const size_t offset = (size_t)gif->current_frame * frame_size;
+        if (offset > total || total - offset < frame_size) return;
+        const uchar* frame_data = gif->pixels + offset;
+        Fl_RGB_Image* new_img = new Fl_RGB_Image(frame_data, gif->w, gif->h, gif->ch);
+        delete gif->image;
+        gif->image = new_img;
 
-    // 更新 m_images 缓存
-    if (gif->container && !gif->cache_key.empty()) {
-        auto& imgs = gif->container->m_images;
-        auto kit2 = imgs.find(gif->cache_key);
-        if (kit2 != imgs.end()) {
-            kit2->second = gif->image;
+        // 更新 m_images 缓存
+        if (!gif->cache_key.empty()) {
+            auto& imgs = c->m_images;
+            auto kit2 = imgs.find(gif->cache_key);
+            if (kit2 != imgs.end()) {
+                kit2->second = gif->image;
+            }
+            // 帧更新后旧缩放缓存失效（key 前缀 = 路径@）。
+            // 必须走 drop_scaled() 而不是直接 erase —— LRU 链与字节计数要同步，
+            // 否则 m_scaledBytes 会虚高，淘汰逻辑提前触发。
+            std::string prefix = gif->cache_key + "@";
+            std::vector<std::string> stale;
+            for (const auto& [k, si] : c->m_scaledImages) {
+                if (k.compare(0, prefix.size(), prefix) == 0) stale.push_back(k);
+            }
+            for (const auto& k : stale) c->drop_scaled(k);
         }
-        // 帧更新后旧缩放缓存失效（key 前缀 = 路径@）。
-        // 必须走 drop_scaled() 而不是直接 erase —— LRU 链与字节计数要同步，
-        // 否则 m_scaledBytes 会虚高，淘汰逻辑提前触发。
-        std::string prefix = gif->cache_key + "@";
-        std::vector<std::string> stale;
-        for (const auto& [k, si] : gif->container->m_scaledImages) {
-            if (k.compare(0, prefix.size(), prefix) == 0) stale.push_back(k);
-        }
-        for (const auto& k : stale) gif->container->drop_scaled(k);
+
+        // 安排下一帧（delay=0 的 GIF 钳到最小 100ms，避免 72 次/秒重绘风暴）
+        c->touch_image_key(gif->cache_key);
+        int delay = gif->delays
+            ? std::max(kMinGifDelayMs, gif->delays[gif->current_frame])
+            : kMinGifDelayMs;
+        Fl::add_timeout(delay / 1000.0, gif_timer_cb, gif);
+
+        // 只重绘所属预览视图（旧实现 Fl::first_window()->redraw() 会把整窗
+        // 甚至弹出的模态对话框每 20-100ms 标脏重绘一次）。
+        if (c->m_repaint_cb) c->m_repaint_cb();
+    } catch (const std::exception& e) {
+        opLog("preview gif timer exception: %s", e.what());
+    } catch (...) {
+        opLog("preview gif timer unknown exception");
     }
-
-    // 安排下一帧
-    int delay = std::max(1, gif->delays[gif->current_frame]);
-    Fl::add_timeout(delay / 1000.0, gif_timer_cb, gif);
-
-    // 触发重绘（通过全局 FLTK 窗口）
-    Fl_Window* win = Fl::first_window();
-    if (win) win->redraw();
 }
 
 // ---------- 背景填充 ----------
@@ -1631,11 +2010,14 @@ ViewWidget::ViewWidget(int x, int y, int w, int h, MyContainer* container)
         m_container->set_anchor_callback([this](const std::string& id) {
             if (scroll_to_anchor(id)) redraw();
         });
+        // V-44: GIF 帧更新只重绘本预览视图（容器可能比视图活得久，析构时清）。
+        m_container->set_repaint_callback([this]() { redraw(); });
     }
 }
 
 ViewWidget::~ViewWidget()
 {
+    if (m_container) m_container->set_repaint_callback({});
     // resize() schedules a re-render 120 ms later. Closing the preview or
     // switching tabs inside that window deletes this widget, and the pending
     // callback would then dereference freed memory - cancel it on the way out.
@@ -1644,18 +2026,18 @@ ViewWidget::~ViewWidget()
 
 void ViewWidget::load_and_render(const std::string& html)
 {
-    if (!m_container) return;
-    // 取消可能挂起的防抖重排——新文档已加载，旧宽度的重排无意义。
-    cancel_deferred_render();
-    // 换文档/重排 = 旧文档的文本几何全部作废，选区不能跨这一代存活。
-    reset_selection();
-    // Litehtml parsing and layout allocate per-node DOM structures: a huge
-    // document can throw bad_alloc here. The preview no longer has a size
-    // limit (see MainWindow.h), so this path is reachable — and an escaping
-    // exception would unwind straight out of the FLTK event loop and take the
-    // whole process (with every other tab's unsaved work) down with it.
-    // Report it in the panel instead.
+    // 红线 6: 回调/重排入口首层 try/catch 兜底。Litehtml parsing and layout
+    // allocate per-node DOM structures: a huge document can throw bad_alloc
+    // here. The preview no longer has a size limit (see MainWindow.h), so this
+    // path is reachable — and an escaping exception would unwind straight out
+    // of the FLTK event loop and take the whole process (with every other
+    // tab's unsaved work) down with it. Report it in the panel instead.
     try {
+        if (!m_container) return;
+        // 取消可能挂起的防抖重排——新文档已加载，旧宽度的重排无意义。
+        cancel_deferred_render();
+        // 换文档/重排 = 旧文档的文本几何全部作废，选区不能跨这一代存活。
+        reset_selection();
         // 内容变了 = 换文档：上一个文档的图片解码结果与文本测量结果全部作废。
         // 内容没变只是重排（拖分隔条 / 字体缩放）时**不能清** —— 清了就得把
         // 所有图片重新解码、所有文本重新测量一遍，滚动和拖拽会卡一下。
@@ -1695,18 +2077,66 @@ void ViewWidget::load_and_render(const std::string& html)
         m_renderError.clear();
         redraw();
     } catch (const std::bad_alloc &) {
+        opLog("preview load_and_render: out of memory");
         m_current_html.clear();
         if (m_container) m_container->set_document(nullptr);
         m_scroll_y = 0;
         m_scroll_x = 0;
         set_render_error(I18n::get("preview.fail.oom"));
     } catch (...) {
+        opLog("preview load_and_render: unknown exception");
         m_current_html.clear();
         if (m_container) m_container->set_document(nullptr);
         m_scroll_y = 0;
         m_scroll_x = 0;
         set_render_error(I18n::get("preview.fail.render"));
     }
+}
+
+// V-07: 远程图片下载完成后需要把新图尺寸纳入布局，但用户可能正在阅读/拖选，
+// 不能像换文档那样把滚动清零、选区清空。保存当前滚动像素位置与选区端点，
+// 复用 load_and_render 重排后再恢复。分块模式会重建块表：恢复滚动后再实例化
+// 视口块；选区只在原块仍存活（或全量文档重建后端点仍有效）时恢复。
+void ViewWidget::reload_preserving_view()
+{
+    if (!m_container || m_current_html.empty() || !has_content()) return;
+    const std::string html = m_current_html;
+    const int savedY = m_scroll_y;
+    const int savedX = m_scroll_x;
+    pecia::TextSelection::Pos selA, selB;
+    const bool hadSel = m_sel.range(selA, selB);
+    const int savedSelBlock = m_sel_block;
+
+    load_and_render(html);
+    if (!m_container || !has_content()) return;
+
+    m_scroll_y = std::max(0, std::min(savedY, std::max(0, content_height() - h())));
+    m_scroll_x = std::max(0, std::min(savedX, std::max(0, content_width() - w())));
+    if (m_blocks && m_blocks->active()) {
+        ensure_visible_blocks(h());
+        const int maxY = std::max(0, content_height() - h());
+        if (m_scroll_y > maxY) m_scroll_y = maxY;
+    }
+
+    if (hadSel) {
+        if (m_blocks && m_blocks->active()) {
+            if (savedSelBlock >= 0 && (size_t)savedSelBlock < m_blocks->count()) {
+                const pecia::BlockLayout::Block& b =
+                    m_blocks->block((size_t)savedSelBlock);
+                if (b.doc) {
+                    m_sel.build(b.doc.get(), m_container);
+                    if (m_sel.restore_range(selA, selB)) m_sel_block = savedSelBlock;
+                }
+            }
+        } else {
+            litehtml::document::ptr doc = m_container->document();
+            if (doc) {
+                m_sel.build(doc.get(), m_container);
+                if (m_sel.restore_range(selA, selB)) m_sel_block = -1;
+            }
+        }
+    }
+    redraw();
 }
 
 bool ViewWidget::render_chunked(const std::string& html)
@@ -1906,6 +2336,9 @@ void ViewWidget::draw()
     fl_color(FL_WHITE);
     fl_rectf(x(), y(), w(), h());
 
+    // V-44: 开始新一帧的可见图集合（draw_image 会把真正落在视口内的图记入）。
+    if (m_container) m_container->begin_draw_frame();
+
     if (has_content())
     {
         const bool chunked = m_blocks && m_blocks->active();
@@ -1936,6 +2369,9 @@ void ViewWidget::draw()
         {
             // 分块：只画可见块（前后各预取一块已由 draw_chunked 实例化）。
             draw_chunked(content_w, content_h, clip);
+            // V-44: 分块模式帧尾回收滚出视口（或所属块已释放）的图片/GIF：
+            // 停掉隐藏 GIF 定时器、释放其像素缓冲与解码缓存，内存与视口成正比。
+            m_container->prune_images_to_visible();
         }
         else
         {
@@ -2107,8 +2543,16 @@ void ViewWidget::resize(int X, int Y, int W, int H)
 void ViewWidget::debounce_timer_cb(void* data)
 {
     auto* self = static_cast<ViewWidget*>(data);
-    self->m_debounce_active = false;
-    self->do_deferred_render();
+    if (!self) return;
+    // 红线 6: FLTK 定时器回调首层兜底。
+    try {
+        self->m_debounce_active = false;
+        self->do_deferred_render();
+    } catch (const std::exception& e) {
+        opLog("preview debounce timer exception: %s", e.what());
+    } catch (...) {
+        opLog("preview debounce timer unknown exception");
+    }
 }
 
 void ViewWidget::do_deferred_render()
@@ -2145,8 +2589,10 @@ void ViewWidget::do_deferred_render()
     try {
         m_container->document()->render(litehtml::pixel_t((float)W));
     } catch (const std::bad_alloc &) {
+        opLog("preview deferred render: out of memory");
         set_render_error(I18n::get("preview.fail.oom"));
     } catch (...) {
+        opLog("preview deferred render: unknown exception");
         set_render_error(I18n::get("preview.fail.render"));
     }
     redraw();

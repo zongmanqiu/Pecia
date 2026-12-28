@@ -89,7 +89,7 @@ quote 1.0.47 — MIT OR Apache-2.0
 ratex-ffi 0.1.0 — MIT
 ratex-font 0.1.16 — MIT
 ratex-font-loader 0.1.16 — MIT
-ratex-katex-fonts 0.1.16 — MIT
+ratex-katex-fonts 0.1.16 — MIT (crate code); embedded KaTeX TTF fonts: SIL OFL-1.1 (see "Embedded Font Software (SIL OFL-1.1)" below)
 ratex-layout 0.1.16 — MIT
 ratex-lexer 0.1.16 — MIT
 ratex-parser 0.1.16 — MIT
@@ -2016,3 +2016,166 @@ the following restrictions:
 
  3. This notice may not be removed or altered from any source distribution.
 
+
+Embedded Font Software (SIL OFL-1.1)
+============================================================
+
+NOTE: cargo-about reads Cargo.toml metadata only, which declares MIT for
+ratex-katex-fonts 0.1.16. However, with the embed-fonts feature enabled
+(used by Pecia), this crate embeds 20 KaTeX_*.ttf font binaries under
+SIL Open Font License, Version 1.1. The copyright notices and Reserved
+Font Names below are extracted verbatim from OFL.txt, FONT_NOTICE.txt and
+the TTF name table (ID 13) of the cargo registry crate source; they are
+also shipped as licenses/KATEX-FONTS-OFL-1.1.txt.
+
+Embedded KaTeX TTF Font Software (SIL Open Font License 1.1)
+============================================================
+
+ratex-katex-fonts 0.1.16 embeds 20 KaTeX_*.ttf font binaries via
+include_bytes! when the embed-fonts feature is enabled (used by Pecia).
+The crate Cargo.toml declares license = "MIT" for its Rust code, so
+cargo-about records MIT only. The font binaries themselves are licensed
+under SIL OFL-1.1 and are NOT covered by the crate MIT license.
+
+Source of the verbatim texts below: cargo registry cache of
+ratex-katex-fonts-0.1.16/fonts/OFL.txt, FONT_NOTICE.txt and the
+copyright / Reserved Font Name statements in the name table (ID 13)
+of all 20 embedded KaTeX_*.ttf files.
+
+--- FONT_NOTICE.txt (verbatim) ---
+
+KaTeX font files (KaTeX_*.ttf)
+================================
+
+These TrueType fonts are taken from the KaTeX project:
+  https://github.com/KaTeX/KaTeX
+
+They are licensed under the SIL Open Font License, Version 1.1. The full
+license text is in OFL.txt in this directory.
+
+KaTeX's own MIT license applies to its software, not to the font binaries;
+font licensing follows OFL as described in KaTeX's documentation and
+upstream repository.
+
+--- Copyright and Reserved Font Name statements (from TTF name ID 13) ---
+
+Copyright (c) 2009-2010, Design Science, Inc. (<www.mathjax.org>)
+Copyright (c) 2014-2018 Khan Academy (<www.khanacademy.org>),
+with Reserved Font Name <family> as listed below.
+
+Each font family has its own Reserved Font Name; Pecia distributes the
+unmodified original font binaries and does not use any Reserved Font Name
+for a Modified Version.
+
+Reserved Font Name: KaTeX_AMS
+  Files: KaTeX_AMS-Regular.ttf
+Reserved Font Name: KaTeX_Caligraphic
+  Files: KaTeX_Caligraphic-Bold.ttf, KaTeX_Caligraphic-Regular.ttf
+Reserved Font Name: KaTeX_Fraktur
+  Files: KaTeX_Fraktur-Bold.ttf, KaTeX_Fraktur-Regular.ttf
+Reserved Font Name: KaTeX_Main
+  Files: KaTeX_Main-Bold.ttf, KaTeX_Main-BoldItalic.ttf, KaTeX_Main-Italic.ttf, KaTeX_Main-Regular.ttf
+Reserved Font Name: KaTeX_Math
+  Files: KaTeX_Math-BoldItalic.ttf, KaTeX_Math-Italic.ttf
+Reserved Font Name: KaTeX_SansSerif
+  Files: KaTeX_SansSerif-Bold.ttf, KaTeX_SansSerif-Italic.ttf, KaTeX_SansSerif-Regular.ttf
+Reserved Font Name: KaTeX_Script
+  Files: KaTeX_Script-Regular.ttf
+Reserved Font Name: KaTeX_Size1
+  Files: KaTeX_Size1-Regular.ttf
+Reserved Font Name: KaTeX_Size2
+  Files: KaTeX_Size2-Regular.ttf
+Reserved Font Name: KaTeX_Size3
+  Files: KaTeX_Size3-Regular.ttf
+Reserved Font Name: KaTeX_Size4
+  Files: KaTeX_Size4-Regular.ttf
+Reserved Font Name: KaTeX_Typewriter
+  Files: KaTeX_Typewriter-Regular.ttf
+
+--- SIL OPEN FONT LICENSE Version 1.1 (OFL.txt, verbatim) ---
+
+SIL OPEN FONT LICENSE Version 1.1 - 26 February 2007
+-----------------------------------------------------------
+
+PREAMBLE
+The goals of the Open Font License (OFL) are to stimulate worldwide
+development of collaborative font projects, to support the font creation
+efforts of academic and linguistic communities, and to provide a free and
+open framework in which fonts may be shared and improved in partnership
+with others.
+
+The OFL allows the licensed fonts to be used, studied, modified and
+redistributed freely as long as they are not sold by themselves. The
+fonts, including any derivative works, can be bundled, embedded, 
+redistributed and/or sold with any software provided that any reserved
+names are not used by derivative works. The fonts and derivatives,
+however, cannot be released under any other type of license. The
+requirement for fonts to remain under this license does not apply
+to any document created using the fonts or their derivatives.
+
+DEFINITIONS
+"Font Software" refers to the set of files released by the Copyright
+Holder(s) under this license and clearly marked as such. This may
+include source files, build scripts and documentation.
+
+"Reserved Font Name" refers to any names specified as such after the
+copyright statement(s).
+
+"Original Version" refers to the collection of Font Software components as
+distributed by the Copyright Holder(s).
+
+"Modified Version" refers to any derivative made by adding to, deleting,
+or substituting -- in part or in whole -- any of the components of the
+Original Version, by changing formats or by porting the Font Software to a
+new environment.
+
+"Author" refers to any designer, engineer, programmer, technical
+writer or other person who contributed to the Font Software.
+
+PERMISSION & CONDITIONS
+Permission is hereby granted, free of charge, to any person obtaining
+a copy of the Font Software, to use, study, copy, merge, embed, modify,
+redistribute, and sell modified and unmodified copies of the Font
+Software, subject to the following conditions:
+
+1) Neither the Font Software nor any of its individual components,
+in Original or Modified Versions, may be sold by itself.
+
+2) Original or Modified Versions of the Font Software may be bundled,
+redistributed and/or sold with any software, provided that each copy
+contains the above copyright notice and this license. These can be
+included either as stand-alone text files, human-readable headers or
+in the appropriate machine-readable metadata fields within text or
+binary files as long as those fields can be easily viewed by the user.
+
+3) No Modified Version of the Font Software may use the Reserved Font
+Name(s) unless explicit written permission is granted by the corresponding
+Copyright Holder. This restriction only applies to the primary font name as
+presented to the users.
+
+4) The name(s) of the Copyright Holder(s) or the Author(s) of the Font
+Software shall not be used to promote, endorse or advertise any
+Modified Version, except to acknowledge the contribution(s) of the
+Copyright Holder(s) and the Author(s) or with their explicit written
+permission.
+
+5) The Font Software, modified or unmodified, in part or in whole,
+must be distributed entirely under this license, and must not be
+distributed under any other license. The requirement for fonts to
+remain under this license does not apply to any document created
+using the Font Software.
+
+TERMINATION
+This license becomes null and void if any of the above conditions are
+not met.
+
+DISCLAIMER
+THE FONT SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO ANY WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT
+OF COPYRIGHT, PATENT, TRADEMARK, OR OTHER RIGHT. IN NO EVENT SHALL THE
+COPYRIGHT HOLDER BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,
+INCLUDING ANY GENERAL, SPECIAL, INDIRECT, INCIDENTAL, OR CONSEQUENTIAL
+DAMAGES, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+FROM, OUT OF THE USE OR INABILITY TO USE THE FONT SOFTWARE OR FROM
+OTHER DEALINGS IN THE FONT SOFTWARE.

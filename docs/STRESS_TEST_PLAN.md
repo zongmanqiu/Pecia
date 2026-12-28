@@ -142,7 +142,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\gen_large_md.ps1 `
 
 | # | 步骤 | 判据 |
 |---|---|---|
-| H1 | 按 `docs/RELEASE_CHECKLIST.md` 第三节手动打包 | zip 内**不含** `test_*.exe`；`lang/ theme/ script/ docs/ licenses/` 等运行时目录齐全（源码侧分别对应 `assets/lang/ assets/theme/ src/script/ docs/ assets/licenses/`）（`docs/` 内含两份使用说明与 `MCP接入.md`，帮助菜单要用） |
+| H1 | 发版脚本按 `docs/RELEASE_CHECKLIST.md` 第三节自动打包 | zip 内**不含** `test_*.exe`；`lang/ theme/ script/ docs/ licenses/` 等运行时目录齐全（源码侧分别对应 `assets/lang/ assets/theme/ src/script/ docs/ assets/licenses/`）（`docs/` 内含两份使用说明与 `MCP接入.md`，帮助菜单要用） |
 | H2 | zip 名 `Pecia_x64_<版本>.zip` 与 tag 一致 | `docs/update.json` 的 `url_gitee` / `url_github` 指向该 Release 资产；地址由 `tools/build/gen_update_json.py` 按 `releases/download/<tag>/Pecia_x64_<tag>.zip` 生成，`Updater.cpp` 只读取清单，不再自行拼接文件名。同时核对版本、tag 与实际上传资产 |
 | H3 | 用上一个版本 exe 点「检查更新」 | 检测到新版本 → 下载 → 覆盖 → 重启后关于页版本号正确 |
 
@@ -244,7 +244,7 @@ foreach($n in @('100kb','1mb','5mb')){
 | 预览**只读**：不提供正文编辑、复选框交互、复制按钮或跨块选区 | 2026-10-23 起的明确取舍；当前支持链接点击/悬停、双击允许类型的图片、拖选复制已渲染文字。这些现有能力不属于“无响应”，应按实际约定验证；预览到源文档定位仍未实现 | 否 |
 | `src/ui/ImeInPlace.cpp` 的 `release()` 两段循环冗余，`nativeSubclass::uninstall()` 实际不执行 | **已修**：`release()` 改为无条件 `nativeSubclass::uninstall`，IME 子类在释放时真正摘除 | 否 |
 | 未命名文档崩溃草稿 | **已实现**：编辑后定期保存，启动时恢复；删除失败会阻止关闭，避免静默丢稿 | 否 |
-| 更新包只有 HTTPS 校验，无签名/哈希；无回滚 | 已知缺口 | 否（但**发版时必须人工核对 zip 与 tag**，见 H2） |
+| 更新包只有 HTTPS 校验，无签名/哈希；无回滚 | 已知缺口 | 否（但**发版脚本必须核对 zip 与 tag**，见 H2） |
 
 ### 5.1 压力测试历史发现（2026-10-23 实测，处置状态见右列）
 
@@ -299,7 +299,7 @@ foreach($n in @('100kb','1mb','5mb')){
 | H1–H3 | 未执行（手动） | — | 打包与更新链路 |
 
 **结论**：☑ 阻塞项已清零，允许发版（#1/#2/#3 已修、#5 非缺陷、#4 已知不阻塞）。
-仍有 **H1–H3 打包与更新链路为人工项**，须在打包产物上单独执行后才能实际发布。
+**H1–H3 打包与更新链路由发版脚本自动执行并校验**，不再有人工打包步骤。
 
 **当前阻塞项**（按严重度）：
 
@@ -312,3 +312,19 @@ foreach($n in @('100kb','1mb','5mb')){
 | 5 | ~~B4 大块剪贴板粘贴被丢弃~~ | **非缺陷（测试伪影）**：Ctrl+End 未送达导致整篇仍全选，粘贴被正确执行成「替换选区」，内容相同故尺寸不变；修正投键后 50 MB 粘贴实测 50→100→150 MB | — |
 
 签字/日期：__________
+
+## 八、1.3.6 发版前复核记录（2026-12-28）
+
+环境：1920×1080、16 GB、`PECIA_PROFILE=1`；所有运行文件、样本、日志与截图均在 `temp/stress_run/`，未写 `main/` 或 `build/`，无崩溃、卡死、内容丢失。
+
+| 用例 | 结果 | 实测值 | 备注 |
+| --- | --- | --- | --- |
+| A1（100kb / 1mb / 5mb） | 通过 | 首屏 0.66 / 1.06 / 2.44 s；渲染 118 / 252 / 1047 ms；峰值 WS 99.7 / 70.0 / 192.8 MB | 与 1.3.5 基线相当 |
+| A2、A3、A5 | 通过 | 1mb 三轮到底回顶差 0%；5mb 滚动条一次修正无抖动；编辑后视口保持 | 见 `temp/stress_run/logs/A5_v3_*` |
+| B1、B2 | 通过 | 50 MB 首屏 0.56 s、峰值 WS 175.8 MB；500 MB 只读打开 3.88 s、峰值 1528.9 MB | 与基线一致 |
+| C1 / C1b / C3 / C4 | 通过 | 深嵌套 / 1000 div / 200 列 / 200 图均存活，峰值 38.6 / 37.5 / 78.1 / 37.1 MB | — |
+| C2（单行 1 MB） | 通过（内存偏高） | 存活，峰值 236 MB（基线 185 MB，+27%），draw 1.33 s | 不崩溃、不阻塞发版，列入后续优化观察 |
+| D1、D2 | 通过 | 15 标签全开峰值 128.7 MB、句柄 720、GDI 138，10 次切换 234–250 ms；预览开关 10 次 GDI +3 | 无崩溃 |
+| G | 通过 | 92 个内置 Lua 门禁 73 checks 0 failures；`--mcp-stdio` 实跑 10 个配对/编号/参数化脚本 verdict=pass | 无 Lua 错误框 |
+
+未执行：A4/A6/A7/A8、B3/B4、C5–C8、D3（依赖原生对话框或已有 `test_mainwindow_smoke` / `test_document` 门禁覆盖；H1–H3 由发版脚本自动完成）。证据目录：`temp/stress_run/logs/`、`temp/stress_run/shots/`（46 张）、`temp/stress_run/preview_profile.log`。

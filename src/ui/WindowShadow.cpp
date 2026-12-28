@@ -35,6 +35,7 @@
 #include <windows.h>
 #include <dwmapi.h>
 #include <cmath>
+#include <cstring>
 #endif
 
 namespace {
@@ -165,7 +166,32 @@ HBITMAP makeFrameBmp(int W, int H, int N, int radius, int aMax, double sigma,
     struct Px { BYTE b, g, r, a; };
     Px *p = static_cast<Px *>(bits);
     for (int y = 0; y < bh; ++y) {
+        // V-27: the window interior is fully transparent (nx bcov nor glow).
+        // Its rows are a contiguous run of pixels whose qx and qy are both
+        // < -2 (so d < -2: outside the stroke band d in (-1.5, 1.5) and not
+        // a glow pixel d > 0). Zero that run with memset and skip all the
+        // sqrt/erfc work there instead of evaluating the SDF per pixel.
+        const double qyRow = std::fabs(double(y) + 0.5 - cy) - hy + r;
+        int skipL = bw, skipR = -1;
+        if (qyRow < -2.0) {
+            // qx < -2  <=>  |x + 0.5 - cx| < hx - r - 2
+            const double span = hx - r - 2.0;
+            if (span > 0.0) {
+                const double lo = cx - span - 0.5;   // x > lo
+                const double hi = cx + span - 0.5;   // x < hi
+                int l = (int)std::floor(lo) + 1;
+                int rr = (int)std::ceil(hi) - 1;
+                if (l < 0) l = 0;
+                if (rr > bw - 1) rr = bw - 1;
+                if (l <= rr) { skipL = l; skipR = rr; }
+            }
+        }
+        if (skipR >= skipL) {
+            std::memset(&p[size_t(y) * bw + skipL], 0,
+                        (size_t)(skipR - skipL + 1) * sizeof(Px));
+        }
         for (int x = 0; x < bw; ++x) {
+            if (x >= skipL && x <= skipR) { x = skipR; continue; }
             // Rounded-rect SDF (negative inside).
             const double qx = std::fabs(double(x) + 0.5 - cx) - hx + r;
             const double qy = std::fabs(double(y) + 0.5 - cy) - hy + r;

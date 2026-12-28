@@ -44,7 +44,7 @@ fn shared_fontdb() -> &'static Mutex<std::sync::Arc<fontdb::Database>> {
 /// 任意 SVG 字符串 → straight-RGBA 位图。
 /// width/height ≤ 0 时使用 SVG 自然尺寸。
 /// 系统字体通过共享 fontdb 加载（中文渲染支持，仅首次枚举）。
-fn svg_to_bitmap(svg: &str, width: i32, height: i32) -> Result<MmdrBitmap, ()> {
+fn svg_to_bitmap(svg: &str, width: i32, height: i32, fit_box: bool) -> Result<MmdrBitmap, ()> {
     let db_arc = {
         let mut guard = shared_fontdb().lock().map_err(|_| ())?;
         if guard.len() == 0 {
@@ -61,16 +61,29 @@ fn svg_to_bitmap(svg: &str, width: i32, height: i32) -> Result<MmdrBitmap, ()> {
     };
     let tree = usvg::Tree::from_str(svg, &opt).map_err(|_| ())?;
     let size = tree.size();
-    let pw = if width > 0 {
-        width as u32
+    let (pw, ph) = if fit_box {
+        // V-02: fit the SVG inside (width, height) in ONE render pass, keeping
+        // aspect ratio and never upscaling small icons.
+        let bw = if width > 0 { width as f32 } else { 200.0 };
+        let bh = if height > 0 { height as f32 } else { 200.0 };
+        let scale = (bw / size.width().max(1.0))
+            .min(bh / size.height().max(1.0))
+            .min(1.0);
+        ((size.width() * scale).ceil().max(1.0) as u32,
+         (size.height() * scale).ceil().max(1.0) as u32)
     } else {
-        size.width().ceil().max(1.0) as u32
+        (if width > 0 { width as u32 } else { size.width().ceil().max(1.0) as u32 },
+         if height > 0 { height as u32 } else { size.height().ceil().max(1.0) as u32 })
     };
-    let ph = if height > 0 {
-        height as u32
-    } else {
-        size.height().ceil().max(1.0) as u32
-    };
+    // V-02: tiny-skia allocates with vec![0; pw*ph*4] and aborts on failure
+    // (handle_alloc_error), which catch_unwind cannot intercept. Reject absurd
+    // canvas sizes before calling Pixmap::new so a malicious SVG cannot kill
+    // the host process.
+    const MAX_SIDE: u32 = 8192;
+    const MAX_PIXELS: u64 = 32_000_000;
+    if pw > MAX_SIDE || ph > MAX_SIDE || (pw as u64) * (ph as u64) > MAX_PIXELS {
+        return Err(());
+    }
     let mut pixmap = resvg::tiny_skia::Pixmap::new(pw, ph).ok_or(())?;
     let mut pm = pixmap.as_mut();
     // 指定渲染尺寸时内容必须按比例缩放：默认 transform（单位矩阵）会把
@@ -139,7 +152,7 @@ pub extern "C" fn mmdr_mermaid_to_png(
         }
         let md = unsafe { cstr_to_str(mmd)? };
         let svg = render_with_options(md, RenderOptions::default()).map_err(|_| ())?;
-        let bmp = svg_to_bitmap(&svg, width, height)?;
+        let bmp = svg_to_bitmap(&svg, width, height, false)?;
         // SAFETY: out 非空（已检查），bmp 无别名。
         unsafe { *out = bmp };
         Ok(())
@@ -160,7 +173,28 @@ pub extern "C" fn mmdr_svg_to_png(
             return Err(());
         }
         let s = unsafe { cstr_to_str(svg)? };
-        let bmp = svg_to_bitmap(s, width, height)?;
+        let bmp = svg_to_bitmap(s, width, height, false)?;
+        // SAFETY: out 非空（已检查），bmp 无别名。
+        unsafe { *out = bmp };
+        Ok(())
+    })
+}
+
+/// 任意 SVG 文本 → 等比适配进 (width, height) 框内的 RGBA 位图（V-02）。
+/// 一次渲染到位，避免先按自然尺寸全尺寸渲染再缩放的多次大内存分配。
+#[unsafe(no_mangle)]
+pub extern "C" fn mmdr_svg_to_png_fit(
+    svg: *const c_char,
+    width: i32,
+    height: i32,
+    out: *mut MmdrBitmap,
+) -> i32 {
+    run_ffi(|| {
+        if out.is_null() {
+            return Err(());
+        }
+        let s = unsafe { cstr_to_str(svg)? };
+        let bmp = svg_to_bitmap(s, width, height, true)?;
         // SAFETY: out 非空（已检查），bmp 无别名。
         unsafe { *out = bmp };
         Ok(())

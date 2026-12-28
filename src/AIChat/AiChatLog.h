@@ -175,7 +175,7 @@ using Turns = std::vector<Turn>;
 struct Entry {
     std::string role;     // "user" / "assistant"
     std::string time;     // "2026-10-31 12:00:00"；旧条目/缺失时为空
-    std::string content;  // 可多行（不含结尾换行）
+    std::string content;  // 可多行，原样保留首尾/结尾换行
     size_t fileOffset = 0; // marker byte offset in the raw log
 };
 
@@ -229,6 +229,49 @@ inline bool escapedRoleMarkerLine(const std::string &line) {
     return at > 0 && roleMarkerAt(line, at);
 }
 
+// New blocks carry an explicit byte length so content trailing newlines,
+// leading blank lines and embedded marker lines round-trip exactly. Only the
+// single '\n' after the content is the inter-block separator.
+inline bool hasLengthHeader(const std::string &body, size_t afterMarker) {
+    static const char kPrefix[] = "PECIA_";
+    const size_t prefixLen = strlen(kPrefix);
+    return afterMarker + prefixLen <= body.size() &&
+           body.compare(afterMarker, prefixLen, kPrefix) == 0;
+}
+
+inline bool lengthBlockEnd(const std::string &body, size_t afterMarker,
+                           size_t &blockEnd, size_t &contentStart,
+                           size_t &contentLen) {
+    static const char kPrefix[] = "PECIA_LEN:";
+    const size_t prefixLen = strlen(kPrefix);
+    if (afterMarker + prefixLen > body.size() ||
+        body.compare(afterMarker, prefixLen, kPrefix) != 0)
+        return false;
+    const size_t lenStart = afterMarker + prefixLen;
+    const size_t nl = body.find('\n', lenStart);
+    if (nl == std::string::npos || nl == lenStart) return false;
+    contentStart = nl + 1;
+    const size_t avail = body.size() - contentStart;
+    size_t n = 0;
+    for (size_t i = lenStart; i < nl; ++i) {
+        const char c = body[i];
+        if (c < '0' || c > '9') return false;
+        const size_t d = static_cast<size_t>(c - '0');
+        if (n > avail / 10 || (n == avail / 10 && d > avail % 10)) return false;
+        n = n * 10 + d;
+    }
+    contentLen = n;
+    const size_t afterContent = contentStart + contentLen;
+    if (afterContent >= body.size() || body[afterContent] != '\n') return false;
+    blockEnd = afterContent + 1;
+    if (blockEnd == body.size()) return true;
+    const size_t nextNl = body.find('\n', blockEnd);
+    std::string nextLine = body.substr(
+        blockEnd, (nextNl == std::string::npos ? body.size() : nextNl) - blockEnd);
+    if (!nextLine.empty() && nextLine.back() == '\r') nextLine.pop_back();
+    return roleMarkerAt(nextLine, 0);
+}
+
 } // namespace detail
 
 // 一条记录 → 文本块（追加进文件的最小单位）。
@@ -270,22 +313,9 @@ inline std::string serializeTurn(const char *role, const char *ts,
                                  const std::string &text) {
     std::string out = std::string("[") + (role ? role : "");
     if (ts && *ts) { out += ' '; out += ts; }
-    out += "]\n";
-    size_t pos = 0;
-    while (pos <= text.size()) {
-        const size_t end = text.find('\n', pos);
-        std::string line = text.substr(pos, end == std::string::npos
-                                               ? std::string::npos : end - pos);
-        if (!line.empty() && line.back() == '\r') line.pop_back();
-        size_t markerAt = 0;
-        while (markerAt < line.size() && line[markerAt] == '\\') ++markerAt;
-        if (detail::roleMarkerAt(line, markerAt)) out += '\\';
-        out += line;
-        if (end == std::string::npos) break;
-        out += '\n';
-        pos = end + 1;
-    }
-    out += "\n\n";
+    out += "]\nPECIA_LEN:" + std::to_string(text.size()) + "\n";
+    out += text;
+    out += '\n';
     return out;
 }
 
@@ -344,6 +374,24 @@ inline std::vector<Entry> parseChatLog(const std::string &raw) {
                     inEntry = true;
                     isMarker = true;
                 }
+            }
+        }
+        if (isMarker) {
+            const size_t afterMarker = eol == std::string::npos ? body.size() : eol + 1;
+            if (detail::hasLengthHeader(body, afterMarker)) {
+                size_t blockEnd = 0, contentStart = 0, contentLen = 0;
+                if (detail::lengthBlockEnd(body, afterMarker, blockEnd,
+                                           contentStart, contentLen)) {
+                    cur.content = body.substr(contentStart, contentLen);
+                    out.push_back(cur);
+                    cur = Entry();
+                    inEntry = false;
+                    pos = blockEnd;
+                    if (pos >= body.size()) break;
+                    continue;
+                }
+                flush();   // half-written final block: drop the fragment
+                break;
             }
         }
         if (!isMarker && inEntry) {

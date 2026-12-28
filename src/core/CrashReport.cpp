@@ -40,12 +40,15 @@ void tempDir(wchar_t *out, int cap) {
 // Crash 专用窄字符缓冲：崩溃处理时堆可能已损坏，全部用静态缓冲。
 static char g_crashBuf[64 * 1024];
 
-// 当前时间戳（文件命名用）：YYYYMMDD_HHMMSS
+// 当前时间戳（文件命名用）：YYYYMMDD_HHMMSS_<pid>
+// V-34: two instances crashing in the same second used to overwrite each
+// other's dump/txt; append the PID like OpLog does.
 static void stampFile(char *out, size_t n) {
     SYSTEMTIME st;
     GetLocalTime(&st);
-    snprintf(out, n, "%04u%02u%02u_%02u%02u%02u",
-             st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+    snprintf(out, n, "%04u%02u%02u_%02u%02u%02u_%lu",
+             st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond,
+             static_cast<unsigned long>(GetCurrentProcessId()));
 }
 
 // exe 基名（去掉目录和 .exe），与 OpLog 的日志命名规则保持一致。

@@ -66,7 +66,7 @@ WorkBuddy 等）直接驱动编辑器：读文档、改文本、跑内置 Lua �
 |---|---|---|
 | 读 | `doc.get_text` `doc.info` `doc.api` `outline.list` `find.all` `script.list` `tab.list` `doc.reveal` | 文本/状态/文档/大纲/检索 |
 | 写 | `doc.apply_edit` `doc.replace_all` `doc.save` `doc.open` `doc.new` `tab.switch` | 锚点定位=唯一命中才动；普通工具级 `isError` 表示未完成，`-32603`/超时例外见下 |
-| 执行 | `lua.validate` `lua.run` `script.run` | 先验后跑；普通脚本输出基于文档快照，但 `pecia.doc_*` 宿主直写会立即作用于活文档：直写后即使脚本报错/超时也可能已生效，须实际读回核对（已知行为缺口，见全量审计） |
+| 执行 | `lua.validate` `lua.run` `script.run` | 先验后跑；普通脚本输出基于文档快照，但 `pecia.doc_*` 宿主直写会立即作用于活文档：直写后即使脚本报错/超时也可能已生效（此时 `verdict` 仍为 `error` 但 `applied=true`），须实际读回核对 |
 | 草稿 | `console.get` `console.set` `console.show` `script.save` | 读写那份草稿（**已无控制台窗口**，m037）；`console.show` 把它开成普通编辑器标签给人看 |
 | 内置对话 | `ai.send` `ai.get` | 喂 Pecia 自己的 AI 对话面板（主窗口独立一栏；用的是编辑器里配置的端点，与 MCP 无关）。`ai.send` 返回这次提问的字节 offset；`ai.get(after=offset)` 只认该 offset 之后的回复，用于可靠等待自己的答案 |
 | 界面量测 | `ui.windows` `ui.inspect` `ui.pixel` `ui.send` `ui.wait` | 脚本弹出的界面（参数框、输入框、选择框）可看、可点、可取色 |
@@ -111,7 +111,9 @@ WorkBuddy 等）直接驱动编辑器：读文档、改文本、跑内置 Lua �
    `error` 是 Lua 原话，`line` 是行号。**没验过就不要 run**。
 2. `lua.run(code)`：对当前文档执行。返回
    `{verdict: "pass"|"error", output, result, error, line, truncated, applied}`；
-   `applied=true` 说明文档真的变了（一次撤销即可回退）。
+   `applied=true` 说明文档真的变了：成功提交的脚本改动，或脚本报错/超时前已经
+   生效的 `pecia.doc_*` 宿主直写（失败时 `verdict` 仍为 `error`，`applied` 如实
+   标 `true`；此时撤销可能不止一步，以实际读回为准）。
 3. 报错就按 `line` 改代码重验，不要盲目重试同一份代码。
 4. 已安装的脚本用 `script.run(name, params)` 跑：`name` 取 `script.list` 的
    `all` 字段给出的相对路径（含二级分组；`script.list` 也返回 `root_path`，
@@ -159,8 +161,9 @@ Timed-out tickets are retained for the newest 64 requests; evicting the oldest o
 cancels it immediately if it has not started.
 
 The Lua loop is first-class: `lua.validate` compiles a script without running it,
-`lua.run` executes it against a scratch copy of the document (a failed run changes
-nothing, one undo reverts a successful one), and `script.run` runs an installed script
+`lua.run` executes it against a scratch copy of the document (a failed run does not
+commit scratch edits, though `pecia.doc_*` direct host writes already applied stay
+applied and set `applied=true`; one undo reverts a successful one), and `script.run` runs an installed script
 with its `--!param` values passed in. Runs are headless by default — `win:*` dialogs are
 captured into `output` instead of blocking the UI thread — and a runaway loop is cut off
 by an instruction budget rather than hanging the editor. Drafts live as a plain

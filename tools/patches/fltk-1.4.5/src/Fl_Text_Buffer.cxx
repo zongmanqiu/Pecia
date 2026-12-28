@@ -92,7 +92,7 @@ public:
     undocut(0),
     undoinsert(0),
     undoyankcut(0),
-    group(false)
+    groupId(0)
   { }
   ~Fl_Text_Undo_Action() {
     if (undobuffer)
@@ -105,7 +105,7 @@ public:
   int undocut;             // number of characters deleted there
   int undoinsert;          // number of characters inserted
   int undoyankcut;         // length of valid contents of buffer, even if undocut=0
-  bool group;              // PATCHED by Pecia: event belongs to an undo transaction
+  int groupId;             // PATCHED by Pecia: 0 = plain edit, >0 = transaction id (V-56)
 
   /*
    Resize the undo buffer to match at least the requested size.
@@ -180,6 +180,12 @@ public:
     }
   }
 
+  // PATCHED by Pecia (V-56): peek before popping so redo() never applies an
+  // action that belongs to a different undo transaction.
+  Fl_Text_Undo_Action* peek() const {
+    return list_size_ > 0 ? list_[list_size_ - 1] : NULL;
+  }
+
   void clear() {
     if (locked_) return;
     if (list_) {
@@ -232,6 +238,8 @@ Fl_Text_Buffer::Fl_Text_Buffer(int requestedSize, int preferredGapSize)
   mCursorPosHint = 0;
   mCanUndo = 1;
   mUndoGrouping = 0;   // PATCHED by Pecia: undo transaction nesting counter
+  mUndoGroupSeq = 0;   // PATCHED by Pecia: monotonic transaction id sequence
+  mCurGroupId = 0;     // PATCHED by Pecia: active transaction id
   mUndo = new Fl_Text_Undo_Action();
   mUndoList = new Fl_Text_Undo_Action_List();
   mRedoList = new Fl_Text_Undo_Action_List();
@@ -616,33 +624,29 @@ int Fl_Text_Buffer::undo(int *cursorPos) {
     return 0;
 
   int ret = 0;
-  // PATCHED by Pecia (see FLTK_PATCHES.md Patch 6): one undo() call
-  // reverts a whole undo transaction (all consecutive events marked
-  // `group`), so a script/AI insertion wrapped in undo_begin/undo_end
-  // is undone atomically.
+  // PATCHED by Pecia (Patch 6 + V-56): one undo() call reverts exactly one
+  // undo transaction. A non-zero groupId identifies the transaction; plain
+  // edits have groupId 0 and undo one action. Adjacent transactions have
+  // distinct groupIds and are never merged.
   do {
     Fl_Text_Undo_Action* action = mUndo;
     mUndo = new Fl_Text_Undo_Action();
-    bool isGroup = action->group;
+    const int groupId = action->groupId;
 
     ret |= apply_undo(action, cursorPos);
     delete action;
 
     if (ret) {
-      // PATCHED by Pecia (Patch 6): the generated redo action must carry
-      // the same transaction flag as the action just undone. Otherwise
-      // redo() stops after the first primitive event of a grouped undo.
-      mUndo->group = isGroup;
-      // push the generated undo action to the redo list
+      // The generated redo action keeps the same transaction id.
+      mUndo->groupId = groupId;
       mRedoList->push(mUndo);
-      // PATCHED by Pecia (Patch 6): apply_undo no longer pushes
-      // intermediate actions into mUndoList, so a single pop yields the
-      // previous undo action (was: pop+delete empty action, then pop).
+      // apply_undo no longer pushes intermediate actions into mUndoList,
+      // so a single pop yields the previous undo action.
       mUndo = mUndoList->pop();
       if (!mUndo) mUndo = new Fl_Text_Undo_Action();
     }
-    if (!isGroup) break;
-  } while (mUndo && mUndo->group);
+    if (groupId == 0 || !mUndo || mUndo->groupId != groupId) break;
+  } while (true);
 
   return ret;
 }
@@ -662,39 +666,48 @@ int Fl_Text_Buffer::redo(int *cursorPos) {
     return 0;
 
   int ret = 0;
-  // PATCHED by Pecia (see FLTK_PATCHES.md Patch 6): redo restores a
-  // whole undo transaction at once; events generated while redoing keep
-  // the transaction's group flag so a subsequent undo() also reverts
-  // the whole group. Symmetric to undo(): the history entry that undo()
-  // popped becomes mUndo, so redo() pushes it back onto the undo list.
+  // PATCHED by Pecia (Patch 6 + V-56): redo restores one whole undo
+  // transaction at once. Peek the top of the redo list BEFORE applying
+  // anything so a grouped redo never eats the next, unrelated entry.
+  Fl_Text_Undo_Action *top = mRedoList->peek();
+  if (!top) return 0;
+  const int targetGroupId = top->groupId;
   for (;;) {
-    Fl_Text_Undo_Action *redo_action = mRedoList->pop();
-    if (!redo_action)
+    Fl_Text_Undo_Action *redo_action = mRedoList->peek();
+    if (!redo_action || redo_action->groupId != targetGroupId)
       break;
-    bool isGroup = redo_action->group;
+    mRedoList->pop();
+    const int groupId = redo_action->groupId;
 
     Fl_Text_Undo_Action* oldUndo = mUndo;
     mUndo = new Fl_Text_Undo_Action();
     int saved = mUndoGrouping;
-    mUndoGrouping = isGroup ? 1 : 0;
+    int savedCur = mCurGroupId;
+    mUndoGrouping = groupId ? 1 : 0;
+    mCurGroupId = groupId;
     // running the redo action will also generate a new undo action
     int r2 = apply_undo(redo_action, cursorPos);
     mUndoGrouping = saved;
+    mCurGroupId = savedCur;
     ret |= r2;
     if (oldUndo) mUndoList->push(oldUndo);
 
     delete redo_action;
-    if (!isGroup) break;
+    if (groupId == 0) break;
   }
   return ret;
 }
 
-// PATCHED by Pecia (see FLTK_PATCHES.md Patch 6): begin/end an undo
-// transaction - all buffer modifications between the two calls are
-// treated as ONE undo/redo step. Nested calls are allowed (reference
-// counted).
+// PATCHED by Pecia (Patch 6 + V-56): begin/end an undo transaction - all
+// buffer modifications between the two calls share ONE non-zero groupId.
+// Nested calls are allowed (reference counted) and reuse the outer id.
 void Fl_Text_Buffer::undo_begin()
 {
+  if (mUndoGrouping == 0) {
+    ++mUndoGroupSeq;
+    if (mUndoGroupSeq <= 0) mUndoGroupSeq = 1;
+    mCurGroupId = mUndoGroupSeq;
+  }
   mUndoGrouping++;
 }
 
@@ -1465,16 +1478,18 @@ int Fl_Text_Buffer::insert_(int pos, const char *text, int insertedLength)
   update_selections(pos, 0, insertedLength);
 
   if (mCanUndo) {
-    // PATCHED by Pecia (Patch 6): merge events only when their group
-    // state matches the current transaction state - a transaction must
-    // stay atomic: pre-transaction input never merges into it, and
-    // post-transaction input never extends it.
-    bool mergeOk = (mUndo->group == (mUndoGrouping > 0));
+    // PATCHED by Pecia (Patch 6 + V-56/V-57): merge only when the last
+    // action's transaction id matches the current one. 0 = plain edit;
+    // different non-zero ids are distinct transactions.
+    const int curGroupId = mUndoGrouping > 0 ? mCurGroupId : 0;
+    bool mergeOk = (mUndo->groupId == curGroupId);
     if (mUndo->undoat == pos && mUndo->undoinsert && mergeOk) {
       // continue inserting text at the given cursor position
       mUndo->undoinsert += insertedLength;
     } else {
-      int yankcut = (mUndo->undoat == pos) ? mUndo->undocut : 0;
+      // V-57: yankcut must also respect mergeOk, otherwise a delete/insert
+      // across a transaction boundary is fused into one history entry.
+      int yankcut = (mergeOk && mUndo->undoat == pos) ? mUndo->undocut : 0;
       if (!yankcut) {
         // insert text at a new position, so generate a new undo action
         mRedoList->clear();
@@ -1485,7 +1500,7 @@ int Fl_Text_Buffer::insert_(int pos, const char *text, int insertedLength)
         if (!mRedoList->locked()) mUndoList->push(mUndo);
         else delete mUndo;
         mUndo = new Fl_Text_Undo_Action();
-        mUndo->group = (mUndoGrouping > 0);   // PATCHED by Pecia: undo transaction
+        mUndo->groupId = curGroupId;
       } else {
         // we deleted and inserted at the same position, making this a yankcut
       }
@@ -1509,9 +1524,10 @@ void Fl_Text_Buffer::remove_(int start, int end)
 {
   if (start >= end) return;
   if (mCanUndo) {
-    // PATCHED by Pecia (Patch 6): see insert_() - merge only when the
-    // group state matches the current transaction state.
-    bool mergeOk = (mUndo->group == (mUndoGrouping > 0));
+    // PATCHED by Pecia (Patch 6 + V-56): see insert_() - merge only when
+    // the transaction id matches.
+    const int curGroupId = mUndoGrouping > 0 ? mCurGroupId : 0;
+    bool mergeOk = (mUndo->groupId == curGroupId);
     if (mUndo->undoat == end && mUndo->undocut && mergeOk) {
       // continue to remove text at the same cursor position
       mUndo->undobuffersize(mUndo->undocut + end - start + 1);
@@ -1525,7 +1541,7 @@ void Fl_Text_Buffer::remove_(int start, int end)
       if (!mRedoList->locked()) mUndoList->push(mUndo);
       else delete mUndo;
       mUndo = new Fl_Text_Undo_Action();
-      mUndo->group = (mUndoGrouping > 0);   // PATCHED by Pecia: undo transaction
+      mUndo->groupId = curGroupId;
       mUndo->undocut = end - start;
       mUndo->undobuffersize(mUndo->undocut);
     }

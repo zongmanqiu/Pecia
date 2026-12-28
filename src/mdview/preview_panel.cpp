@@ -2,10 +2,12 @@
 #include "preprocess.h"
 #include "core/I18n.h"       // localized render-failure messages
 #include "core/PathUtils.h"
+#include "core/OpLog.h"
 #include <FL/Fl.H>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <exception>
 
 namespace {
 
@@ -37,14 +39,22 @@ PreviewPanel::PreviewPanel()
     m_container->set_scroll_callback([this](int y) {
         if (m_view) m_view->scroll_to(y);
     });
-    // 远程图片下载完成 → 重绘预览（下载线程回主线程后触发）
+    // 远程图片下载完成/失败 → 去抖合并后重排预览（下载线程回主线程后触发）。
+    // V-07: 以前每张图完成或失败都立刻 load_and_render（全量重排 + 滚动清零
+    // + 清选区），同一篇文档 10 张图会被拽回顶部 10 次。这里 80ms 去抖把
+    // 连续到达的完成事件合并成一次，并交给 reload_preserving_view() 保留滚动
+    // 位置与选区。
     m_container->set_remote_done_callback([this]() {
-        if (m_view) {
-            m_view->redraw();
-            if (m_view->has_content()) {
-                // 重新布局以纳入新图片尺寸
-                m_view->load_and_render(m_view->current_html());
+        try {
+            if (!m_view) return;
+            if (!m_remoteReflowArmed) {
+                m_remoteReflowArmed = true;
+                Fl::add_timeout(0.08, remoteReflowTimerCb, this);
             }
+        } catch (const std::exception &e) {
+            opLog("preview remote_done callback exception: %s", e.what());
+        } catch (...) {
+            opLog("preview remote_done callback unknown exception");
         }
     });
     m_container->set_remote_settled_callback([this]() {
@@ -81,89 +91,107 @@ PreviewPanel::~PreviewPanel()
         m_pumpArmed = false;
         Fl::remove_timeout(timerCb, this);
     }
+    if (m_remoteReflowArmed) {
+        m_remoteReflowArmed = false;
+        Fl::remove_timeout(remoteReflowTimerCb, this);
+    }
     delete m_view;
 }
 
 void PreviewPanel::workerLoop()
 {
-    for (;;) {
-        std::string markdown, build_dir, doc_dir, base_font;
-        bool force_remote = false;
-        int version = 0;
-        {
-            std::unique_lock<std::mutex> lock(m_mutex);
-            m_cv.wait(lock, [this]() { return m_stop || m_hasRequest; });
-            if (m_stop) return;
-            markdown = m_requestMd;
-            build_dir = m_requestBuildDir;
-            doc_dir = m_requestDocDir;
-            base_font = m_requestFont;
-            force_remote = m_requestForceRemote;
-            version = m_requestVersion;
-            m_hasRequest = false;              // 只处理最新请求（覆盖式）
-        }
-        std::vector<PreviewHeading> headings;
-        std::string html;
-        bool failed = false;
-        std::string failMsg;
-        auto w0 = std::chrono::steady_clock::now();
-        try {
-            html = md_to_html(markdown, build_dir, doc_dir, &headings, base_font);
-        } catch (const std::bad_alloc &) {
-            failed = true;
-            failMsg = I18n::get("preview.fail.oom");
-        } catch (...) {
-            failed = true;
-            failMsg = I18n::get("preview.fail.render");
-        }
-        mdv_prof_ms("preprocess(md_to_html)", std::chrono::duration<double, std::milli>(
-            std::chrono::steady_clock::now() - w0).count());
-        // 诊断：PECIA_DUMP_HTML=1 时把产出的 HTML 落盘到 exe 同级
-        // preview_dump.html，供离线探针（temp/probe_*.exe）用同一份输入复现
-        // 「预处理之后再解析」的成本，从而把 preprocess 与 parse 彻底分开。
-        {
-            static const bool dump = [] {
-                const char* v = getenv("PECIA_DUMP_HTML");
-                return v && *v && *v != '0';
-            }();
-            if (dump && !html.empty()) {
-                std::string p = pathutil::exeDir() + "/preview_dump.html";
-                if (FILE* f = fopen(p.c_str(), "wb")) {
-                    fwrite(html.data(), 1, html.size(), f);
-                    fclose(f);
+    // 红线 6: 线程入口首层兜底，任何 C++ 异常都不能逃出 std::thread 触发
+    // std::terminate。内层逐轮捕获后继续常驻，避免一次异常把 worker 打死。
+    try {
+        for (;;) {
+            try {
+                std::string markdown, build_dir, doc_dir, base_font;
+                bool force_remote = false;
+                int version = 0;
+                {
+                    std::unique_lock<std::mutex> lock(m_mutex);
+                    m_cv.wait(lock, [this]() { return m_stop || m_hasRequest; });
+                    if (m_stop) return;
+                    markdown = m_requestMd;
+                    build_dir = m_requestBuildDir;
+                    doc_dir = m_requestDocDir;
+                    base_font = m_requestFont;
+                    force_remote = m_requestForceRemote;
+                    version = m_requestVersion;
+                    m_hasRequest = false;              // 只处理最新请求（覆盖式）
                 }
-            }
-        }
-        if (failed) {
-            // Do not let the exception kill the worker thread: m_workerBusy
-            // must still be reset so the pump timer can stop, otherwise the
-            // 30ms poll loop would spin forever waiting on a dead worker.
-            // The failure is delivered like any other result because touching
-            // the widget has to happen on the UI thread. Preview has no size
-            // limit, so this is reachable — leaving the panel stuck on
-            // "Rendering..." forever would be its own bug.
-            std::lock_guard<std::mutex> lock(m_mutex);
-            if (version == m_nextVersion) {
-                m_pendingHtml.clear();
-                m_pendingHeadings.clear();
-                m_pendingError = failMsg;
-                m_pendingVersion = version;
-            }
-            m_workerBusy = false;
-            continue;
-        }
+                std::vector<PreviewHeading> headings;
+                std::string html;
+                bool failed = false;
+                std::string failMsg;
+                auto w0 = std::chrono::steady_clock::now();
+                try {
+                    html = md_to_html(markdown, build_dir, doc_dir, &headings, base_font);
+                } catch (const std::bad_alloc &) {
+                    failed = true;
+                    failMsg = I18n::get("preview.fail.oom");
+                } catch (...) {
+                    failed = true;
+                    failMsg = I18n::get("preview.fail.render");
+                }
+                mdv_prof_ms("preprocess(md_to_html)", std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - w0).count());
+                // 诊断：PECIA_DUMP_HTML=1 时把产出的 HTML 落盘到 exe 同级
+                // preview_dump.html，供离线探针（temp/probe_*.exe）用同一份输入复现
+                // 「预处理之后再解析」的成本，从而把 preprocess 与 parse 彻底分开。
+                {
+                    static const bool dump = [] {
+                        const char* v = getenv("PECIA_DUMP_HTML");
+                        return v && *v && *v != '0';
+                    }();
+                    if (dump && !html.empty()) {
+                        std::string p = pathutil::exeDir() + "/preview_dump.html";
+                        if (FILE* f = fopen(p.c_str(), "wb")) {
+                            fwrite(html.data(), 1, html.size(), f);
+                            fclose(f);
+                        }
+                    }
+                }
+                if (failed) {
+                    // 失败结果同样只在仍是最新请求时交付。旧 #19: m_workerBusy
+                    // 只在版本匹配时清 —— 旧版本完成时新请求可能正在排队/
+                    // 渲染，无条件清忙会让 pump 定时器停续，最新结果永不显示。
+                    std::lock_guard<std::mutex> lock(m_mutex);
+                    if (version == m_nextVersion) {
+                        m_pendingHtml.clear();
+                        m_pendingHeadings.clear();
+                        m_pendingError = failMsg;
+                        m_pendingVersion = version;
+                        m_workerBusy = false;
+                    }
+                    continue;
+                }
 
-        {
-            std::lock_guard<std::mutex> lock(m_mutex);
-            if (version == m_nextVersion) {    // 仍是最新请求 → 交付结果
-                m_pendingHtml = std::move(html);
-                m_pendingHeadings = std::move(headings);
-                m_pendingError.clear();
-                m_pendingForceRemote = force_remote;
-                m_pendingVersion = version;
+                {
+                    std::lock_guard<std::mutex> lock(m_mutex);
+                    if (version == m_nextVersion) {    // 仍是最新请求 → 交付结果
+                        m_pendingHtml = std::move(html);
+                        m_pendingHeadings = std::move(headings);
+                        m_pendingError.clear();
+                        m_pendingForceRemote = force_remote;
+                        m_pendingVersion = version;
+                        m_workerBusy = false;          // 只有最新请求完成才清忙
+                    }
+                }
+            } catch (const std::exception &e) {
+                opLog("preview worker iteration exception: %s", e.what());
+                std::lock_guard<std::mutex> lock(m_mutex);
+                if (!m_hasRequest) m_workerBusy = false;
+            } catch (...) {
+                opLog("preview worker iteration unknown exception");
+                std::lock_guard<std::mutex> lock(m_mutex);
+                if (!m_hasRequest) m_workerBusy = false;
             }
-            m_workerBusy = false;              // 渲染完成（无论是否交付）
         }
+    } catch (const std::exception &e) {
+        opLog("preview worker thread failed: %s", e.what());
+    } catch (...) {
+        opLog("preview worker thread unknown exception");
     }
 }
 
@@ -179,6 +207,7 @@ void PreviewPanel::clear()
         m_pendingError.clear();
         m_pendingForceRemote = false;
         m_hasRequest = false;
+        m_workerBusy = false;   // 作废的在途结果不会交付；旧 #19 另见 workerLoop
     }
     m_view->clear();
     // 清掉上一份文档可能留下的失败提示，否则换文档后会显示过期的错误。
@@ -231,6 +260,7 @@ void PreviewPanel::renderAsync(const std::string &markdown, const std::string &b
 
 void PreviewPanel::pump()
 {
+    try {
     std::string html;
     std::vector<PreviewHeading> headings;
     std::string error;
@@ -268,22 +298,48 @@ void PreviewPanel::pump()
         return;
     }
     applyResult(html, std::move(headings), forceRemote);
+    } catch (const std::exception &e) {
+        opLog("preview pump exception: %s", e.what());
+    } catch (...) {
+        opLog("preview pump unknown exception");
+    }
 }
 
 void PreviewPanel::timerCb(void *data)
 {
     auto *self = static_cast<PreviewPanel *>(data);
     if (!self) return;
-    self->pump();
-    // 请求未发完、worker 渲染中或在途结果未取完 → 泵继续；全部空闲才停
-    bool keep = false;
-    {
-        std::lock_guard<std::mutex> lock(self->m_mutex);
-        keep = self->m_hasRequest || self->m_workerBusy || self->m_pendingVersion > 0;
-        if (!keep) self->m_pumpArmed = false;
+    try {
+        self->pump();
+        // 请求未发完、worker 渲染中或在途结果未取完 → 泵继续；全部空闲才停
+        bool keep = false;
+        {
+            std::lock_guard<std::mutex> lock(self->m_mutex);
+            keep = self->m_hasRequest || self->m_workerBusy || self->m_pendingVersion > 0;
+            if (!keep) self->m_pumpArmed = false;
+        }
+        if (keep) {
+            Fl::add_timeout(0.03, timerCb, self);
+        }
+    } catch (const std::exception &e) {
+        opLog("preview timerCb exception: %s", e.what());
+    } catch (...) {
+        opLog("preview timerCb unknown exception");
     }
-    if (keep) {
-        Fl::add_timeout(0.03, timerCb, self);
+}
+
+void PreviewPanel::remoteReflowTimerCb(void *data)
+{
+    auto *self = static_cast<PreviewPanel *>(data);
+    if (!self) return;
+    try {
+        self->m_remoteReflowArmed = false;
+        if (self->m_view && self->m_view->has_content())
+            self->m_view->reload_preserving_view();
+    } catch (const std::exception &e) {
+        opLog("preview remote reflow exception: %s", e.what());
+    } catch (...) {
+        opLog("preview remote reflow unknown exception");
     }
 }
 

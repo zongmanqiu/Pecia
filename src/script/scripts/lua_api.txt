@@ -12,7 +12,9 @@ Pecia Lua 脚本指南 / Script Reference
   - **指令预算**（默认约 500 万条 VM 指令）——纯 Lua 死循环一定会被
     `lua_sethook` 掐断并报错，绝不会把 UI 冻住；
   - **墙钟截止时间**（默认 5000 ms，宿主可请求更短）——限制在 C 函数
-    （如巨大的字符串运算）里消耗的时间；它在脚本再次执行 VM 指令时生效。
+    （如巨大的字符串运算）里消耗的时间；`rex.gsub`/`gmatch`/`split` 的
+    C 匹配循环内也会直接检查截止时间并在超时后报错，其余 C 调用在
+    `lua_pcall` 返回后补查一次，超过截止时间一律按超时错误处理。
 - 保护**不可被脚本解除**：`debug` 库已从脚本环境移除，脚本无法调用
   `debug.sethook()` 拆掉那个钩子（`require("debug")` 同样拿不到它）。
 
@@ -153,7 +155,8 @@ win:select(prompt, {..}, pre) -- 列表选择 → 选中项|nil，pre 为 1-base
                               -- 有 UI 钩子时是 Pecia 风格对话框（可被
                               -- pecia.ui_inspect / ui_send 量测与驱动）
 win:clipboard_get()           -- 读剪贴板 / read clipboard
-win:clipboard_set("t")        -- 写剪贴板 / write clipboard
+win:clipboard_set("t")        -- 写剪贴板（空串 "" 会清空剪贴板；失败返回
+                              -- nil, 原因）/ write clipboard ("" clears it)
 win:open("path-or-url")       -- 默认程序打开 / open with default handler
 
 正则 / Regex —— rex 库（PCRE2 引擎，直接链接，推荐使用）
@@ -169,6 +172,8 @@ rex.find(subject, pattern, init?) → from, to, cap1, cap2, ...
                               -- from/to 是字节位置（1-based，to 为排他结束位置）
                               -- 后续返回值为各捕获组
                               -- 未匹配时返回 nil, nil
+                              -- init 落在多字节 UTF-8 字符中间时回退到该字符首字节
+                              -- 匹配步数超过 PCRE2 match limit 时返回 nil（不报错）
                               -- / find first match: from, to, captures... | nil, nil
 
     local s, e, c1, c2 = rex.find("hello 123 world", "([a-zA-Z]+) (\\d+)")
@@ -246,8 +251,12 @@ rex.new(pattern) → regex userdata
   * 支持 (?<name>...) 命名捕获组、(?:...) 非捕获组、(?=...) 前瞻
   * 贪婪/非贪婪：.* 贪婪、.*? 惰性
   * 零宽匹配（'x*'、'(?=...)' 等）按 Lua string.gsub 的规则处理：先输出替换
-    文本，再原样保留匹配位置上的那个字节；空串与空主体不会死循环
+    文本，再原样保留匹配位置上的那个**完整 UTF-8 字符**（按码点边界前进，
+    不会因中文字符被按字节切开而漏掉后半段）；空串与空主体不会死循环
   * rex.split 遇零宽模式不分割（整串作为一段），空主体返回空表
+  * subject 必须是合法 UTF-8，否则抛 Lua 错误（不再静默当作"没匹配"）
+  * 匹配步数超过 PCRE2 match limit：rex.find/rex.match 按既定契约返回 nil；
+    rex.gsub/rex.gmatch/rex.split 以及执行超时会抛 Lua 错误，不返回部分结果
 
 全局变量 / Globals
 --------------------------------------------------
@@ -299,7 +308,8 @@ pecia.lua_validate(code)      -- 只编译不执行：{ok,error,line}；跑脚�
 pecia.lua_run(code, sel_start?, sel_end?, timeout_ms?, out_cap?, headless?, answer?)
                               -- 通常对当前文档的快照执行，普通改动失败不写回；
                               -- 但 pecia.doc_* 宿主直写会立即作用于活文档/磁盘，
-                              -- 直写后脚本报错或超时仍可能已生效，必须读回核对。
+                              -- 直写后脚本报错或超时仍可能已生效，必须读回核对；
+                              -- 此时 verdict 仍为 error，但 applied=true 如实标注。
                               -- 返回 {verdict:pass|error,
                               -- output, result, error, line, truncated, applied}。
                               -- sel_start/sel_end 显式给选区（字节偏移）：脚本栏

@@ -51,7 +51,10 @@ enum class EOL {
 // the end). A null buffer with len > 0 is invalid; null/empty with len == 0
 // is trivially valid. Used by detectEncoding() to distinguish plain UTF-8
 // (no BOM) from ANSI.
-bool isValidUtf8(const unsigned char *data, int len);
+// `allowTruncatedTail` (old #18): true for sampling windows that may cut a
+// multi-byte sequence at the end (encoding detection); false for whole-file
+// validation, which must reject a truncated trailing sequence.
+bool isValidUtf8(const unsigned char *data, int len, bool allowTruncatedTail = true);
 
 // Detect the encoding from the first bytes of a file. BOM takes
 // precedence; then valid UTF-8; then a GB18030 4-byte sequence (only when

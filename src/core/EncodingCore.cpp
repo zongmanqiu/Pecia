@@ -17,7 +17,7 @@
 #include <windows.h>
 #endif
 
-bool isValidUtf8(const unsigned char *data, int len) {
+bool isValidUtf8(const unsigned char *data, int len, bool allowTruncatedTail) {
     if (len <= 0) return true;         // empty input is trivially valid
     if (!data) return false;           // non-empty input with no buffer is not
     int i = 0;
@@ -47,7 +47,9 @@ bool isValidUtf8(const unsigned char *data, int len) {
         for (int j = 1; j <= check; ++j) {
             if ((data[i + j] & 0xC0) != 0x80) return false;  // not a continuation byte
         }
-        if (check < need) return true;     // window cut mid-sequence: OK
+        // Whole-file validation (old #18) must reject a truncated tail;
+        // sampling windows (detection) may accept it.
+        if (check < need) return allowTruncatedTail;
 
         // Extra checks for surrogates and 4-byte range. need counts
         // CONTINUATION bytes: 3-byte seq -> need 2, 4-byte -> need 3
@@ -150,6 +152,61 @@ static bool hasGb18030FourByteSequence(const unsigned char *data, int len) {
     return false;
 }
 
+// V-31: is a UTF-16 code unit a plausible character in normal text? Used to
+// detect BOM-less CJK UTF-16 (which has no 0x00 bytes) without misclassifying
+// GBK/ANSI files. Only common ranges are whitelisted; anything rare means
+// "not confident" and detection falls back to the old ANSI/GBK answer.
+static bool isPlausibleUtf16TextUnit(unsigned int u) {
+    if (u == '\t' || u == '\r' || u == '\n') return true;
+    if (u >= 0x20 && u <= 0x7E) return true;            // ASCII printable
+    if (u >= 0xA0 && u <= 0x024F) return true;          // Latin-1 / Extended
+    if (u >= 0x0370 && u <= 0x052F) return true;        // Greek / Cyrillic
+    if (u >= 0x2000 && u <= 0x206F) return true;        // general punctuation
+    if (u >= 0x2190 && u <= 0x22FF) return true;        // arrows / math
+    if (u >= 0x2500 && u <= 0x257F) return true;        // box drawing
+    if (u >= 0x3000 && u <= 0x30FF) return true;        // CJK punct / kana
+    // CJK Ext A and Hangul are where GBK/GB18030 byte pairs land when misread
+    // as UTF-16 units; whitelisting them makes short GB18030 files look UTF-16.
+    if (u >= 0x4E00 && u <= 0x9FFF) return true;        // CJK unified
+    if (u >= 0xF900 && u <= 0xFAFF) return true;        // CJK compat
+    if (u >= 0xFF00 && u <= 0xFFEF) return true;        // fullwidth forms
+    return false;
+}
+
+// Whole sample must decode to plausible UTF-16 text (valid surrogate pairs,
+// no controls, every unit whitelisted). Returns true and the fraction of
+// CJK-ish units when confident. Odd tail bytes are ignored.
+static bool looksLikeUtf16Text(const unsigned char *data, int len,
+                               bool bigEndian) {
+    const int usable = len & ~1;
+    const int units = usable / 2;
+    // Short GBK prefixes can accidentally form plausible CJK UTF-16 units;
+    // require at least 16 units (32 bytes) before guessing without a BOM.
+    if (units < 16) return false;
+    int cjk = 0;
+    for (int i = 0; i < units; ++i) {
+        const unsigned int u = bigEndian
+            ? ((unsigned int)data[2 * i] << 8) | data[2 * i + 1]
+            : (unsigned int)data[2 * i] | ((unsigned int)data[2 * i + 1] << 8);
+        if (u >= 0xD800 && u <= 0xDBFF) {
+            if (i + 1 >= units) return false;
+            const unsigned int lo = bigEndian
+                ? ((unsigned int)data[2 * i + 2] << 8) | data[2 * i + 3]
+                : (unsigned int)data[2 * i + 2] | ((unsigned int)data[2 * i + 3] << 8);
+            if (lo < 0xDC00 || lo > 0xDFFF) return false;
+            ++i;
+            ++cjk;
+            continue;
+        }
+        if (u >= 0xDC00 && u <= 0xDFFF) return false;
+        if (!isPlausibleUtf16TextUnit(u)) return false;
+        if (u >= 0x3000 && u <= 0x9FFF) ++cjk;
+    }
+    // Require a substantial CJK/kana presence so ASCII-heavy samples rely on
+    // the NUL-pattern check above, not on guessing endianness.
+    return cjk * 5 >= units;   // >= 20% CJK-ish units
+}
+
 Encoding detectEncoding(const unsigned char *data, int len) {
     if (len >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF)
         return Encoding::UTF8_BOM;
@@ -157,20 +214,31 @@ Encoding detectEncoding(const unsigned char *data, int len) {
         return Encoding::UTF16_LE;
     if (len >= 2 && data[0] == 0xFE && data[1] == 0xFF)
         return Encoding::UTF16_BE;
-    // UTF-16 LE without BOM (kept: NUL bytes are valid UTF-8, so without
-    // this check such a file would load as UTF-8 with embedded NULs).
+    // UTF-16 without BOM: symmetric NUL-position check for ASCII-heavy text
+    // (LE puts NULs at odd offsets, BE at even offsets; V-31 added BE).
     if (len >= 64) {
-        int nullCount = 0;
+        int leNulls = 0, beNulls = 0;
         int checkLen = len < 256 ? len : 256;
-        for (int i = 1; i < checkLen; i += 2) {
-            if (data[i] == 0) ++nullCount;
+        checkLen &= ~1;
+        for (int i = 0; i + 1 < checkLen; i += 2) {
+            if (data[i + 1] == 0) ++leNulls;
+            if (data[i] == 0) ++beNulls;
         }
-        if (nullCount > checkLen / 4) return Encoding::UTF16_LE;
+        if (leNulls > checkLen / 4) return Encoding::UTF16_LE;
+        if (beNulls > checkLen / 4) return Encoding::UTF16_BE;
     }
     if (isValidUtf8(data, len)) return Encoding::UTF8;
+    // A GB18030 4-byte sequence is unambiguous; check it before the BOM-less
+    // UTF-16 heuristic, whose kana/CJK whitelist otherwise accepts pairs like
+    // 90 30 81 30 (U+10000 x20) as plausible UTF-16 LE (0x3090/0x3081).
     if (isEncodingAvailable(Encoding::GB18030) &&
         hasGb18030FourByteSequence(data, len))
         return Encoding::GB18030;
+    // V-31: BOM-less CJK UTF-16 has no NUL bytes and is not valid UTF-8.
+    // Accept it only when the whole sample is plausible UTF-16 text (a GBK
+    // sample read as UTF-16 trips controls/surrogates/rare units and fails).
+    if (looksLikeUtf16Text(data, len, false)) return Encoding::UTF16_LE;
+    if (looksLikeUtf16Text(data, len, true)) return Encoding::UTF16_BE;
     return Encoding::ANSI;   // system codepage, like Notepad
 }
 

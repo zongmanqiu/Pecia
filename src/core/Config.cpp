@@ -1,5 +1,6 @@
 // Config.cpp - INI-backed persistent settings (cross-platform)
 #include "Config.h"
+#include "core/OpLog.h"
 #include "PathUtils.h"
 
 #include <FL/Fl.H>              // Fl::set_fonts / Fl::get_font_name
@@ -14,6 +15,7 @@
 #include <atomic>
 #include <fstream>
 #include <sstream>
+#include <iterator>
 #include <algorithm>
 #include <map>
 
@@ -97,6 +99,67 @@ private:
 #endif
 };
 
+#if defined(_WIN32)
+
+constexpr DWORD kConfigPreserveAttrs =
+    FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM |
+    FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_TEMPORARY |
+    FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED;
+
+static std::wstring stripWin32ExtendedPrefix(std::wstring path) {
+    if (path.compare(0, 8, L"\\\\?\\UNC\\") == 0)
+        return L"\\\\" + path.substr(8);
+    if (path.compare(0, 4, L"\\\\?\\") == 0)
+        return path.substr(4);
+    if (path.compare(0, 4, L"\\??\\") == 0)
+        return path.substr(4);
+    return path;
+}
+
+// V-28: resolve symlinks / reparse points to the final target so saves land
+// in the target's directory (same volume for ReplaceFileW) and never replace
+// the link itself. A plain path is returned unchanged.
+static std::wstring resolveSaveTargetW(const std::wstring &input, bool &ok) {
+    ok = true;
+    const DWORD attrs = GetFileAttributesW(input.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES ||
+        (attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0)
+        return input;
+
+    HANDLE h = CreateFileW(input.c_str(), FILE_READ_ATTRIBUTES,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS,
+                           nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        ok = false;
+        return std::wstring();
+    }
+    std::wstring buf(1024, L'\0');
+    DWORD got = GetFinalPathNameByHandleW(
+        h, &buf[0], static_cast<DWORD>(buf.size()),
+        FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    if (got >= buf.size()) {
+        buf.assign(static_cast<size_t>(got) + 1, L'\0');
+        got = GetFinalPathNameByHandleW(
+            h, &buf[0], static_cast<DWORD>(buf.size()),
+            FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    }
+    CloseHandle(h);
+    if (got == 0 || got >= buf.size()) {
+        ok = false;
+        return std::wstring();
+    }
+    buf.resize(got);
+    std::wstring resolved = stripWin32ExtendedPrefix(std::move(buf));
+    if (resolved.empty()) {
+        ok = false;
+        return std::wstring();
+    }
+    return resolved;
+}
+
+#endif
+
 } // namespace
 
 static bool backupUnreadableConfig(const fs::path &source, fs::path &backup) {
@@ -158,6 +221,114 @@ void Config::refreshFileTime() {
 }
 
 // ---------------------------------------------------------------------------
+// INI escaping (V-32#3): keys can contain '=' (e.g. shortcut.script.my=tool)
+// and values can contain newlines or leading/trailing whitespace. Encode only
+// those characters with %XX so ordinary keys and Windows paths (C:\new, %s)
+// stay byte-identical. Decoding is single-pass and leaves unknown %XX alone.
+// ---------------------------------------------------------------------------
+static std::string encodeConfigKey(const std::string &key) {
+    std::string out;
+    out.reserve(key.size() + 8);
+    for (unsigned char c : key) {
+        if (c == '%') out += "%25";
+        else if (c == '=') out += "%3D";
+        else out.push_back(static_cast<char>(c));
+    }
+    return out;
+}
+
+static std::string decodeConfigKey(const std::string &key) {
+    std::string out;
+    out.reserve(key.size());
+    for (size_t i = 0; i < key.size();) {
+        if (key[i] == '%' && i + 2 < key.size()) {
+            const char h = key[i + 1], l = key[i + 2];
+            if (h == '3' && (l == 'D' || l == 'd')) {
+                out.push_back('=');
+                i += 3;
+                continue;
+            }
+            if (h == '2' && l == '5') {
+                out.push_back('%');
+                i += 3;
+                continue;
+            }
+        }
+        out.push_back(key[i]);
+        ++i;
+    }
+    return out;
+}
+
+static std::string encodeConfigValue(const std::string &value) {
+    size_t leadEnd = 0;
+    while (leadEnd < value.size() &&
+           (value[leadEnd] == ' ' || value[leadEnd] == '\t'))
+        ++leadEnd;
+    size_t trailStart = value.size();
+    while (trailStart > 0 &&
+           (value[trailStart - 1] == ' ' || value[trailStart - 1] == '\t'))
+        --trailStart;
+
+    std::string out;
+    out.reserve(value.size() + 8);
+    for (size_t i = 0; i < value.size(); ++i) {
+        const unsigned char c = static_cast<unsigned char>(value[i]);
+        if (c == '%') out += "%25";
+        else if (c == '\r') out += "%0D";
+        else if (c == '\n') out += "%0A";
+        else if ((c == ' ' || c == '\t') &&
+                 (i < leadEnd || i >= trailStart)) {
+            out += (c == ' ') ? "%20" : "%09";
+        } else {
+            out.push_back(static_cast<char>(c));
+        }
+    }
+    return out;
+}
+
+static std::string decodeConfigValue(const std::string &value) {
+    std::string v = value;
+    std::string lead, trail;
+    // Boundary whitespace is encoded only at the two ends. Interior %20/%09
+    // are left untouched so URL-encoded text keeps its meaning.
+    auto takeLead = [&](const char *token, char ch) {
+        while (v.size() >= 3 && v.compare(0, 3, token) == 0) {
+            lead.push_back(ch);
+            v.erase(0, 3);
+        }
+    };
+    auto takeTrail = [&](const char *token, char ch) {
+        while (v.size() >= 3 && v.compare(v.size() - 3, 3, token) == 0) {
+            trail.insert(trail.begin(), ch);
+            v.erase(v.size() - 3);
+        }
+    };
+    for (;;) {
+        const size_t before = v.size();
+        takeLead("%20", ' ');
+        takeLead("%09", '\t');
+        takeTrail("%20", ' ');
+        takeTrail("%09", '\t');
+        if (v.size() == before) break;
+    }
+
+    std::string mid;
+    mid.reserve(v.size());
+    for (size_t i = 0; i < v.size();) {
+        if (v[i] == '%' && i + 2 < v.size()) {
+            const char h = v[i + 1], l = v[i + 2];
+            if (h == '2' && l == '5') { mid.push_back('%'); i += 3; continue; }
+            if (h == '0' && l == 'A') { mid.push_back('\n'); i += 3; continue; }
+            if (h == '0' && l == 'D') { mid.push_back('\r'); i += 3; continue; }
+        }
+        mid.push_back(v[i]);
+        ++i;
+    }
+    return lead + mid + trail;
+}
+
+// ---------------------------------------------------------------------------
 // INI load / save (platform-agnostic, no Win32 dependency)
 // ---------------------------------------------------------------------------
 
@@ -184,13 +355,32 @@ bool Config::loadAll(std::vector<std::pair<std::string, std::string>> &entries) 
         in.seekg(0, std::ios::beg);
     }
 
+    // V-32#1: normalize CRLF and lone CR to LF before line splitting. A
+    // CR-only settings.ini used to become one giant line, fail the [Settings]
+    // section check and get backed up + reset to defaults.
+    std::string raw((std::istreambuf_iterator<char>(in)),
+                    std::istreambuf_iterator<char>());
+    if (in.bad()) return false;
+    std::string content;
+    content.reserve(raw.size());
+    for (size_t i = 0; i < raw.size(); ++i) {
+        const char c = raw[i];
+        if (c == '\r') {
+            if (i + 1 < raw.size() && raw[i + 1] == '\n') ++i;
+            content.push_back('\n');
+        } else {
+            content.push_back(c);
+        }
+    }
+    std::istringstream lines(content);
+
     std::vector<std::pair<std::string, std::string>> parsed;
     bool inSection = false;
     bool firstLine = true;
     bool meaningfulLine = false;
     bool sawSettingsSection = false;
     std::string line;
-    while (std::getline(in, line)) {
+    while (std::getline(lines, line)) {
         if (firstLine) {
             firstLine = false;
             if (line.size() >= 3 && (unsigned char)line[0] == 0xEF &&
@@ -271,9 +461,10 @@ bool Config::loadAll(std::vector<std::pair<std::string, std::string>> &entries) 
         if (key.empty()) {
             continue;
         }
-        parsed.emplace_back(std::move(key), std::move(value));
+        parsed.emplace_back(decodeConfigKey(key), decodeConfigValue(value));
     }
-    if (in.bad() || (!in.eof() && in.fail())) return false;
+    if (lines.bad() || (!lines.eof() && lines.fail())) return false;
+    if (in.bad()) return false;
 
     // A zero-byte/whitespace/comment-only file may be initialized normally.
     // Non-empty content with no valid [Settings] section at all is not an
@@ -457,7 +648,19 @@ bool Config::saveAllLocked() {
 #if defined(_WIN32)
     pid = (unsigned long)GetCurrentProcessId();
 #endif
-    fs::path tmpPath = m_iniPath;
+    // V-28: put the temp file next to the resolved target so ReplaceFileW
+    // stays on the same volume and a symlink at m_iniPath stays untouched.
+    fs::path targetPath = m_iniPath;
+#if defined(_WIN32)
+    bool resolveOk = true;
+    const std::wstring wResolved = resolveSaveTargetW(m_iniPath.wstring(), resolveOk);
+    if (!resolveOk) {
+        setLastSaveError("cannot resolve settings.ini reparse point");
+        return false;
+    }
+    targetPath = fs::path(wResolved);
+#endif
+    fs::path tmpPath = targetPath;
     tmpPath += ".tmp." + std::to_string(pid) + "." + std::to_string(seq);
     std::ofstream out(tmpPath, std::ios::binary | std::ios::trunc);
     if (!out.is_open()) {
@@ -468,7 +671,7 @@ bool Config::saveAllLocked() {
     for (const auto &kv : merged) {
         if (const char *desc = configKeyDesc(kv.first.c_str()))
             out << "# " << desc << "\n";
-        out << kv.first << "=" << kv.second << "\n";
+        out << encodeConfigKey(kv.first) << "=" << encodeConfigValue(kv.second) << "\n";
     }
     out.flush();
     bool writeOk = out.good();
@@ -486,24 +689,56 @@ bool Config::saveAllLocked() {
     bool replaced = false;
     unsigned long winError = 0;
 #if defined(_WIN32)
+    const std::wstring wTmp = tmpPath.wstring();
+    const std::wstring wTarget = targetPath.wstring();
     // Readers use ordinary ifstream shares, which can briefly block delete/
     // rename even though the writer transaction lock is held. Retry only
     // transient sharing/lock conflicts; never bypass them with a truncate.
     for (int attempt = 0; attempt < 20; ++attempt) {
-        if (MoveFileExW(tmpPath.wstring().c_str(), m_iniPath.wstring().c_str(),
-                        MOVEFILE_REPLACE_EXISTING)) {
-            replaced = true;
+        const DWORD attrs = GetFileAttributesW(wTarget.c_str());
+        if (attrs == INVALID_FILE_ATTRIBUTES) {
+            // Target does not exist: atomic creation. Without
+            // MOVEFILE_REPLACE_EXISTING a link appearing mid-race cannot be
+            // silently overwritten.
+            if (MoveFileExW(wTmp.c_str(), wTarget.c_str(),
+                            MOVEFILE_WRITE_THROUGH)) {
+                replaced = true;
+                break;
+            }
+            winError = ::GetLastError();
+        } else if (attrs & FILE_ATTRIBUTE_READONLY) {
+            // Keep the existing read-only failure contract.
+            winError = ERROR_ACCESS_DENIED;
             break;
+        } else {
+            const DWORD preserve = attrs & kConfigPreserveAttrs;
+            if (preserve) SetFileAttributesW(wTmp.c_str(), preserve);
+            // ReplaceFileW preserves the original DACL, creation time and
+            // streams while swapping the contents atomically.
+            if (ReplaceFileW(wTarget.c_str(), wTmp.c_str(), nullptr,
+                             0, nullptr, nullptr)) {
+                if (preserve) {
+                    const DWORD cur = GetFileAttributesW(wTarget.c_str());
+                    if (cur != INVALID_FILE_ATTRIBUTES &&
+                        (cur & preserve) != preserve)
+                        SetFileAttributesW(wTarget.c_str(), cur | preserve);
+                }
+                replaced = true;
+                break;
+            }
+            winError = ::GetLastError();
         }
-        winError = ::GetLastError();
         if ((winError != ERROR_SHARING_VIOLATION &&
-             winError != ERROR_LOCK_VIOLATION) || attempt == 19)
+             winError != ERROR_LOCK_VIOLATION &&
+             winError != ERROR_UNABLE_TO_REMOVE_REPLACED &&
+             winError != ERROR_UNABLE_TO_MOVE_REPLACEMENT &&
+             winError != ERROR_UNABLE_TO_MOVE_REPLACEMENT_2) || attempt == 19)
             break;
         ::Sleep(25);
     }
 #else
     ec.clear();
-    fs::rename(tmpPath, m_iniPath, ec);
+    fs::rename(tmpPath, targetPath, ec);
     if (!ec) replaced = true;
 #endif
     if (!replaced) {
@@ -707,8 +942,11 @@ void Config::initFromDisk(bool readOnlyProbe) {
             }
         }
     }
+    // V-32#2: duplicate keys must use the same last-wins semantics as the
+    // save merge and watcher merge (operator[]) instead of map::insert,
+    // which silently kept the FIRST value at startup.
     for (auto &kv : entries) {
-        m_entries.insert(std::move(kv));
+        m_entries[kv.first] = std::move(kv.second);
     }
 
     // Step 2: Ensure all known keys exist with valid values.
@@ -1109,12 +1347,15 @@ void Config::setWindowShadow(bool on) {
 
 int Config::getLongLineMarker() const {
     int v = readInt("long_line_marker", 0);
-    if (v < 0) v = 0;   // sanitize
+    if (v < 0) v = 0;      // sanitize (same range as validateKey at load)
+    if (v > 999) v = 999;
     return v;
 }
 
 void Config::setLongLineMarker(int col) {
-    writeInt("long_line_marker", col < 0 ? 0 : col);
+    if (col < 0) col = 0;
+    if (col > 999) col = 999;
+    writeInt("long_line_marker", col);
 }
 
 int Config::getDialogPad() const {
@@ -1591,18 +1832,9 @@ void Config::recentSave() {
     std::error_code ec;
     fs::rename(tmp, m_recentFilePath, ec);
     if (ec) {
-        // Replace refused (e.g. another process holds the target without
-        // FILE_SHARE_DELETE): fall back to an in-place write.
-        std::ofstream direct(m_recentFilePath,
-                            std::ios::binary | std::ios::trunc);
-        if (direct.is_open()) {
-            for (size_t i = 0; i < m_recentFiles.size(); ++i) {
-                direct << "File" << (int)(i + 1) << "="
-                       << m_recentFiles[i] << "\n";
-            }
-            direct.flush();
-            direct.close();
-        }
+        // Old #26: do NOT fall back to an in-place truncating rewrite, which
+        // exposes readers to a half-written list and contradicts the atomic
+        // replace contract above. Keep the previous file intact.
         std::error_code rmEc;
         fs::remove(tmp, rmEc);
     }
@@ -1683,7 +1915,11 @@ void Config::awakeChange(void *data) {
     if (callback) {
         // Red line 6: this runs as an Fl::awake callback inside the event
         // loop; an escaping exception would fastfail the whole process.
-        try { callback(); } catch (...) {}
+        try {
+            callback();
+        } catch (...) {
+            opLog("Config::awakeChange: swallowed exception in change callback");
+        }
     }
 }
 
@@ -1764,6 +2000,7 @@ void Config::watcherThreadFunc() {
         }
     } catch (...) {
         // Never let an exception escape a thread entry (red line 6).
+        opLog("Config::watcherThreadFunc: swallowed exception in file-change watcher");
     }
 }
 

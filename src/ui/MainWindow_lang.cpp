@@ -9,6 +9,7 @@
 #include "core/Config.h"
 #include "core/Theme.h"
 #include "core/I18n.h"
+#include "core/OpLog.h"
 #include "ui/Layout.h"
 #include "ui/GoTo.h"
 #include "ui/FindReplace.h"
@@ -26,6 +27,7 @@
 // blending with the title-bar strip.
 // all languages, making them a stable identifier.
 void MainWindow::cbSetLanguage(Fl_Widget *w, void *data) {
+    try {
     // For dynamic FL_SUBMENU_POINTER menus, data is the language code
     // (user_data_ of the menu item), not the MainWindow*.
     const char *code = static_cast<const char *>(data);
@@ -42,46 +44,55 @@ void MainWindow::cbSetLanguage(Fl_Widget *w, void *data) {
     self->m_pendingLangCode = code;
     Fl::remove_timeout(s_applyLangDeferred, self);
     Fl::add_timeout(0.0, s_applyLangDeferred, self);
+    } catch (...) {
+        opLog("MainWindow::cbSetLanguage: swallowed exception");
+    }
 }
 
 void MainWindow::s_applyLangDeferred(void *data) {
     MainWindow *self = static_cast<MainWindow *>(data);
     if (!self || !self->m_pendingLangCode) return;
-    const char *code = self->m_pendingLangCode;
-    self->m_pendingLangCode = nullptr;
-    if (!I18n::load(code)) {
-        // If the requested language file is missing, fall back to English
-        // so the UI stays usable rather than showing raw keys.
-        I18n::load("en");
-    }
-    self->m_cfg->setLang(code);
-    // Re-translate the menu bar so the new language takes effect
-    // immediately - without this, only the radio check mark moves and
-    // the labels stay in the previous language.
-    self->applyLanguageToMenu();
-    // The dynamic View > Theme submenu (FL_SUBMENU_POINTER) is invisible to
-    // applyLanguageToMenu(); its labels come from each theme file's name.<lang>.
-    self->refreshThemeMenuLabels();
-    // The side panel's synthetic rows ("no file open" / "empty folder" /
-    // "no headings") are rebuilt with the new I18n table; the tab labels are
-    // drawn live, but row labels were cached until the next rescan.
-    if (self->m_sidePanel) self->m_sidePanel->refreshLanguage();
-    self->updateStatusBar();
-    // Refresh the find/replace bar labels as well.
-    if (self->m_findBar) self->m_findBar->refreshLabels();
-    if (self->m_goToBar) self->m_goToBar->refreshLabels();
-    // m025: in-process tool windows keep their own label tables and
-    // shortcut registries - refresh them with the new language.
-    if (self->m_aiChat)  { self->m_aiChat->refreshLabels();  self->m_aiChat->applyShortcuts(); }
-    // Rebuild the script bar: script display names come from each
-    // script's ==Meta== block (@name.<current language>), which depends
-    // on the new language. The rebuild also refreshes the script
-    // shortcut registry.
-    self->rebuildScriptBar();
+    // Red line 6: timer callback - never let an exception escape.
+    try {
+        const char *code = self->m_pendingLangCode;
+        self->m_pendingLangCode = nullptr;
+        if (!self->m_alive || !self->m_alive->load()) return;
+        if (!I18n::load(code)) {
+            // If the requested language file is missing, fall back to English
+            // so the UI stays usable rather than showing raw keys.
+            I18n::load("en");
+        }
+        self->m_cfg->setLang(code);
+        // Re-translate the menu bar so the new language takes effect
+        // immediately - without this, only the radio check mark moves and
+        // the labels stay in the previous language.
+        self->applyLanguageToMenu();
+        // The dynamic View > Theme submenu (FL_SUBMENU_POINTER) is invisible to
+        // applyLanguageToMenu(); its labels come from each theme file's name.<lang>.
+        self->refreshThemeMenuLabels();
+        // The side panel's synthetic rows ("no file open" / "empty folder" /
+        // "no headings") are rebuilt with the new I18n table; the tab labels are
+        // drawn live, but row labels were cached until the next rescan.
+        if (self->m_sidePanel) self->m_sidePanel->refreshLanguage();
+        self->updateStatusBar();
+        // Refresh the find/replace bar labels as well.
+        if (self->m_findBar) self->m_findBar->refreshLabels();
+        if (self->m_goToBar) self->m_goToBar->refreshLabels();
+        // m025: in-process tool windows keep their own label tables and
+        // shortcut registries - refresh them with the new language.
+        if (self->m_aiChat)  { self->m_aiChat->refreshLabels();  self->m_aiChat->applyShortcuts(); }
+        // Rebuild the script bar: script display names come from each
+        // script's ==Meta== block (@name.<current language>), which depends
+        // on the new language. The rebuild also refreshes the script
+        // shortcut registry.
+        self->rebuildScriptBar();
 
-    // Sync theme too: some lang files may have been placed next to new
-    // theme files, so reapply colours for consistency.
-    self->applyThemeColors();
+        // Sync theme too: some lang files may have been placed next to new
+        // theme files, so reapply colours for consistency.
+        self->applyThemeColors();
+    } catch (...) {
+        opLog("s_applyLangDeferred: swallowed exception");
+    }
 }
 
 // Rebuild the Recent Files submenu from Config. Allocates a new
@@ -155,6 +166,7 @@ void MainWindow::refreshRecentMenu() {
 }
 
 void MainWindow::cbOpenRecent(Fl_Widget *w, void *data) {
+    try {
     // `w` is the Fl_Menu_Bar that fired the callback; its parent is the
     // MainWindow. `data` is the per-item user_data we stored in
     // refreshRecentMenu() - the recent-files index (cast through intptr_t).
@@ -168,17 +180,24 @@ void MainWindow::cbOpenRecent(Fl_Widget *w, void *data) {
     mw->m_cfg->recentGet((int)idx, path, sizeof(path));
     if (!path[0]) return;
     mw->openFile(path);
+    } catch (...) {
+        opLog("MainWindow::cbOpenRecent: swallowed exception");
+    }
 }
 
 // File > Clear Recent Files - wipe the recent-files list and the
 // backing "recent file.ini" on disk, then refresh the submenu so the
 // change is visible immediately.
 void MainWindow::cbClearRecent(Fl_Widget *w, void * /*data*/) {
+    try {
     Fl_Menu_Bar *mb = dynamic_cast<Fl_Menu_Bar *>(w);
     if (!mb) return;
     MainWindow *mw = dynamic_cast<MainWindow *>(mb->parent());
     if (!mw) return;
     mw->m_cfg->recentClear();
     mw->refreshRecentMenu();
+    } catch (...) {
+        opLog("MainWindow::cbClearRecent: swallowed exception");
+    }
 }
 

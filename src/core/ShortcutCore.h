@@ -37,7 +37,7 @@ bool shortcutParse(const std::string &text, ShortcutCombo *out);
 std::string shortcutToString(const ShortcutCombo &combo);
 
 // Display name for a single FLTK key code ("F1", "Esc", "Delete", "A").
-// Returns "?" for unknown keys.
+// Returns "" for keys that have no canonical name (cannot be serialized).
 const char *shortcutKeyName(int key);
 
 // Reverse of shortcutKeyName: "F1" -> FL_F+1, "A" -> 'a', "Plus" -> '+'.

@@ -29,6 +29,10 @@ int mmdr_mermaid_to_png(const char* mermaid_utf8, int width, int height, MmdrBit
  * width/height <= 0 uses the SVG's natural size. Returns 0/-1. */
 int mmdr_svg_to_png(const char* svg_utf8, int width, int height, MmdrBitmap* out);
 
+/* Render arbitrary SVG fitted proportionally inside (width, height) in one
+ * pass (V-02: avoids full-size allocation before downscaling). */
+int mmdr_svg_to_png_fit(const char* svg_utf8, int width, int height, MmdrBitmap* out);
+
 /* Release a bitmap returned by the functions above. Null/cleared
  * handles are no-ops. */
 void mmdr_bitmap_free(MmdrBitmap* bmp);

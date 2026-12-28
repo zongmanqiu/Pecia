@@ -270,6 +270,70 @@ static void test_lang_key_parity() {
 }
 
 // ---------------------------------------------------------------------------
+// 4b-2. Every shipped language value must fit inside the I18n loader's
+// internal cap (I18N_MAX_LEN). I18n::load() reads whole lines dynamically and
+// REJECTS an entry at/over the cap instead of truncating it (V-33 used to cut
+// hi/ja/ru translations at 255 bytes, sometimes mid-UTF-8). A rejected entry
+// would silently show its raw key, so fail the build here first.
+// ---------------------------------------------------------------------------
+static void test_lang_value_length() {
+    for (const char *code : kLangCodes) {
+        std::string rel = std::string("assets/lang/") + code + ".ini";
+        std::string txt = readFile(fs::path(g_mainDirW) / fs::path(rel));
+        CHECK(!txt.empty());
+        if (txt.size() >= 3 && (unsigned char)txt[0] == 0xEF &&
+            (unsigned char)txt[1] == 0xBB && (unsigned char)txt[2] == 0xBF)
+            txt.erase(0, 3);
+        std::istringstream ss(txt);
+        std::string line;
+        int bad = 0;
+        while (std::getline(ss, line)) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            std::string t = line;
+            size_t b = t.find_first_not_of(" \t");
+            if (b == std::string::npos) continue;
+            if (t[b] == '#' || t[b] == '[') continue;
+            size_t eq = t.find('=');
+            if (eq == std::string::npos) continue;
+            std::string key = t.substr(0, eq);
+            std::string val = t.substr(eq + 1);
+            auto trimStr = [](std::string &s) {
+                size_t sb = s.find_first_not_of(" \t\r\n");
+                size_t se = s.find_last_not_of(" \t\r\n");
+                s = (sb == std::string::npos) ? std::string()
+                                              : s.substr(sb, se - sb + 1);
+            };
+            trimStr(key);
+            trimStr(val);
+            // Unescape the literal "\n" exactly as I18n::load() does.
+            std::string unescaped;
+            unescaped.reserve(val.size());
+            for (size_t i = 0; i < val.size(); ++i) {
+                if (val[i] == '\\' && i + 1 < val.size() && val[i + 1] == 'n') {
+                    unescaped += '\n';
+                    ++i;
+                } else {
+                    unescaped += val[i];
+                }
+            }
+            if (unescaped.size() >= I18N_MAX_LEN) {
+                std::fprintf(stderr,
+                             "  %s: value for %s is %d bytes (cap %d) - I18n::load would reject it\n",
+                             rel.c_str(), key.c_str(),
+                             (int)unescaped.size(), I18N_MAX_LEN);
+                ++bad;
+            }
+            if (key.size() >= I18N_MAX_LEN) {
+                std::fprintf(stderr, "  %s: key is %d bytes (cap %d)\n",
+                             rel.c_str(), (int)key.size(), I18N_MAX_LEN);
+                ++bad;
+            }
+        }
+        CHECK_EQ(bad, 0);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 4c. Shipped theme files must name themselves in every UI language.
 // Theme names live in theme/<stem>.ini as `name.<lang>`, so a user-supplied
 // theme is translatable without touching the program's language packs.
@@ -496,7 +560,9 @@ static void test_source_hygiene()
     static const char *const dirs[] = { "src/core", "src/editor", "src/ui", "src/script",
                                         "src/mdview", "src/agent", "src/AIChat", "LuaTool" };
     int ansiBoxes = 0, foreignRegistrants = 0, nativeBoxes = 0;
+    int stderrOffenders = 0;
     std::string lastOffender;
+    std::string lastStderrOffender;
     for (const char *d : dirs) {
         std::error_code ec;
         for (const auto &ent : fs::recursive_directory_iterator(
@@ -520,6 +586,19 @@ static void test_source_hygiene()
                 ++nativeBoxes;
                 lastOffender = p.filename().string();
             }
+            // V-54: stderr is reserved for the documented whitelist (the
+            // --mcp-selftest output, the env-gated image-policy diagnostic,
+            // and I18n's fail-visible oversized-entry loader warning).
+            // Everything else must go through OpLog instead of polluting a
+            // host application's stderr log stream.
+            if (src.find("fprintf(stderr") != std::string::npos) {
+                const std::string fn = p.filename().string();
+                if (fn != "McpServer.cpp" && fn != "preprocess.cpp" &&
+                    fn != "I18n.cpp") {
+                    ++stderrOffenders;
+                    lastStderrOffender = fn;
+                }
+            }
             // WidgetRegistry can only filter NULL entries; liveness depends on
             // the registrant removing itself, which only DialogBase does.
             if (lineContainsCall(src, "WidgetRegistry::instance().add(") &&
@@ -532,9 +611,12 @@ static void test_source_hygiene()
     if (ansiBoxes) std::fprintf(stderr, "  MessageBoxA call in %s\n", lastOffender.c_str());
     if (nativeBoxes) std::fprintf(stderr, "  native MessageBoxW outside CrashReport in %s\n", lastOffender.c_str());
     if (foreignRegistrants) std::fprintf(stderr, "  foreign registry add in %s\n", lastOffender.c_str());
+    if (stderrOffenders) std::fprintf(stderr, "  non-whitelisted fprintf(stderr) in %s\n",
+                                      lastStderrOffender.c_str());
     CHECK_EQ(ansiBoxes, 0);
     CHECK_EQ(nativeBoxes, 0);
     CHECK_EQ(foreignRegistrants, 0);
+    CHECK_EQ(stderrOffenders, 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -650,6 +732,7 @@ int main() {
     test_hostops_documented();
     test_lang_entry_capacity();
     test_lang_key_parity();
+    test_lang_value_length();
     test_theme_name_translations();
     test_readme_thirdparty_dirs();
     test_manifest_files_exist();

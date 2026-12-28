@@ -9,12 +9,23 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <vector>
 #include <wchar.h>   // _wtoi64 (Content-Length parsing)
 
 #pragma comment(lib, "winhttp.lib")
 #pragma comment(lib, "shell32.lib")
 
 namespace {
+
+// V-43: hard cap for the update package download. Without a Content-Length a
+// server could keep the idle timeout refreshed forever and fill the disk.
+constexpr unsigned long long kMaxDownloadBytes = 1024ULL * 1024ULL * 1024ULL;
+
+// A 300 s WinHTTP receive timeout ignores the cancel flag for minutes while
+// WinHttpReadData blocks. Headers still allow 15 s for slow mirrors; the body
+// receive is bounded to 2 s so cancellation closes the request promptly.
+constexpr DWORD kUpdateHeaderTimeoutMs = 15000;
+constexpr DWORD kUpdateReceiveTimeoutMs = 2000;
 
 // UTF-8 -> wide (WinHTTP / file APIs expect wide strings). Same care as
 // AiApiClient: a naive std::wstring(s.begin(), s.end()) mangles non-ASCII.
@@ -249,19 +260,39 @@ bool followRedirect(const std::wstring &wloc, const std::string &currentUrl,
         return false;
     if (loc.empty()) return false;
 
+    const bool wasTls = tls;
+    bool parsed = false;
     if (pecia_update::detail::startsWithAsciiCi(loc, "http://") ||
         pecia_update::detail::startsWithAsciiCi(loc, "https://"))
-        return splitUrl(loc, host, path, tls, port);
-    if (loc.rfind("//", 0) == 0) {
-        const std::string scheme = tls ? "https:" : "http:";
-        return splitUrl(scheme + loc, host, path, tls, port);
+        parsed = splitUrl(loc, host, path, tls, port);
+    else if (loc.rfind("//", 0) == 0) {
+        const std::string scheme = wasTls ? "https:" : "http:";
+        parsed = splitUrl(scheme + loc, host, path, tls, port);
+    } else {
+        const std::string resolved = pecia_update::resolveRedirect(currentUrl, loc);
+        parsed = !resolved.empty() &&
+                 splitUrl(resolved, host, path, tls, port);
     }
-
-    const std::string resolved = pecia_update::resolveRedirect(currentUrl, loc);
-    if (resolved.empty() ||
-        !splitUrl(resolved, host, path, tls, port))
-        return false;
+    // V-41: manual redirect following must not weaken WinHTTP's default
+    // no-HTTPS->HTTP downgrade policy. The update trust root is TLS-only.
+    if (!parsed || (wasTls && !tls)) return false;
     return true;
+}
+
+// Host part for rebuilding a URL: IPv6 literals need brackets in authority.
+static std::string urlAuthorityHost(const std::string &host) {
+    if (host.find(':') != std::string::npos && host[0] != '[')
+        return "[" + host + "]";
+    return host;
+}
+
+// Port omission for rebuilding a URL: only omit the default port for the
+// CURRENT scheme. V-41: an explicit https://host:80 must keep ":80".
+static int urlPortForRebuild(bool tls, INTERNET_PORT port) {
+    const bool isDefault =
+        (tls && port == INTERNET_DEFAULT_HTTPS_PORT) ||
+        (!tls && port == INTERNET_DEFAULT_HTTP_PORT);
+    return isDefault ? -1 : static_cast<int>(port);
 }
 
 // GET `url`, body into `out`. Synchronous, blocking. Manually follows
@@ -308,13 +339,13 @@ bool httpGetBody(const std::string &url, int timeoutMs, std::string &out, std::s
                                    host, path, tls, port)) {
                     // Rebuild an absolute URL for the next hop.
                     std::string scheme = tls ? "https://" : "http://";
-                    int p = (tls && port == INTERNET_DEFAULT_HTTPS_PORT) ? -1
-                            : (port == INTERNET_DEFAULT_HTTP_PORT ? -1 : (int)port);
-                    cur = scheme + host + (p > 0 ? (":" + std::to_string(p)) : "") + path;
+                    int p = urlPortForRebuild(tls, port);
+                    cur = scheme + urlAuthorityHost(host) +
+                          (p > 0 ? (":" + std::to_string(p)) : "") + path;
                     WinHttpCloseHandle(hR); WinHttpCloseHandle(hC); WinHttpCloseHandle(hS);
                     continue;
                 }
-                err = "server redirected but no Location header";
+                err = "server redirected but the target was refused (missing Location or HTTPS downgrade)";
                 WinHttpCloseHandle(hR); WinHttpCloseHandle(hC); WinHttpCloseHandle(hS); return false;
             }
             if (status >= 400) {
@@ -374,24 +405,33 @@ bool httpDownload(const std::string &url, const std::wstring &savePathW,
                                           tls ? WINHTTP_FLAG_SECURE : 0);
         if (!hR) { err = "WinHttpOpenRequest failed"; WinHttpCloseHandle(hC); WinHttpCloseHandle(hS); return false; }
 
-        // Keep original network timeouts so slow but valid mirrors are not
-        // rejected just because cancellation support is present. The cancel
-        // flag is checked before the request and during the body read loop.
-        WinHttpSetTimeouts(hR, timeoutMs, timeoutMs, timeoutMs, timeoutMs);
+        auto closeAll = [&]() {
+            if (hR) { WinHttpCloseHandle(hR); hR = nullptr; }
+            if (hC) { WinHttpCloseHandle(hC); hC = nullptr; }
+            if (hS) { WinHttpCloseHandle(hS); hS = nullptr; }
+        };
+        WinHttpSetTimeouts(hR, kUpdateHeaderTimeoutMs, kUpdateHeaderTimeoutMs,
+                           kUpdateHeaderTimeoutMs, kUpdateHeaderTimeoutMs);
         if (cancelFlag && cancelFlag->load()) {
             err = "cancelled";
-            WinHttpCloseHandle(hR); WinHttpCloseHandle(hC); WinHttpCloseHandle(hS);
+            closeAll();
             DeleteFileW(savePathW.c_str());
             return false;
         }
 
         if (!WinHttpSendRequest(hR, WINHTTP_NO_ADDITIONAL_HEADERS, 0, nullptr, 0, 0, 0)) {
             err = "WinHttpSendRequest failed (timeout or network)";
-            WinHttpCloseHandle(hR); WinHttpCloseHandle(hC); WinHttpCloseHandle(hS); return false;
+            closeAll(); return false;
         }
         if (!WinHttpReceiveResponse(hR, nullptr)) {
             err = "WinHttpReceiveResponse failed";
-            WinHttpCloseHandle(hR); WinHttpCloseHandle(hC); WinHttpCloseHandle(hS); return false;
+            closeAll(); return false;
+        }
+        if (cancelFlag && cancelFlag->load()) {
+            err = "cancelled";
+            closeAll();
+            DeleteFileW(savePathW.c_str());
+            return false;
         }
         DWORD status = 0, sz = sizeof(status);
         if (WinHttpQueryHeaders(hR, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
@@ -403,27 +443,32 @@ bool httpDownload(const std::string &url, const std::wstring &savePathW,
                     followRedirect(headerString(loc, lsz), cur,
                                    host, path, tls, port)) {
                     std::string scheme = tls ? "https://" : "http://";
-                    int p = (tls && port == INTERNET_DEFAULT_HTTPS_PORT) ? -1
-                            : (port == INTERNET_DEFAULT_HTTP_PORT ? -1 : (int)port);
-                    cur = scheme + host + (p > 0 ? (":" + std::to_string(p)) : "") + path;
-                    WinHttpCloseHandle(hR); WinHttpCloseHandle(hC); WinHttpCloseHandle(hS);
+                    int p = urlPortForRebuild(tls, port);
+                    cur = scheme + urlAuthorityHost(host) +
+                          (p > 0 ? (":" + std::to_string(p)) : "") + path;
+                    closeAll();
                     continue;
                 }
-                err = "server redirected but no Location header";
-                WinHttpCloseHandle(hR); WinHttpCloseHandle(hC); WinHttpCloseHandle(hS); return false;
+                err = "server redirected but the target was refused (missing Location or HTTPS downgrade)";
+                closeAll(); return false;
             }
             if (status >= 400) {
                 // Never save an error page as the package.
                 err = "HTTP " + std::to_string(status);
-                WinHttpCloseHandle(hR); WinHttpCloseHandle(hC); WinHttpCloseHandle(hS); return false;
+                closeAll(); return false;
             }
         }
         HANDLE hf = CreateFileW(savePathW.c_str(), GENERIC_WRITE, 0, nullptr,
                                 CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (hf == INVALID_HANDLE_VALUE) {
             err = "cannot open save file (check write permission)";
-            WinHttpCloseHandle(hR); WinHttpCloseHandle(hC); WinHttpCloseHandle(hS); return false;
+            closeAll(); return false;
         }
+        const DWORD recvTimeout = timeoutMs > 0 &&
+            static_cast<DWORD>(timeoutMs) < kUpdateReceiveTimeoutMs
+                ? static_cast<DWORD>(timeoutMs) : kUpdateReceiveTimeoutMs;
+        WinHttpSetTimeouts(hR, kUpdateHeaderTimeoutMs, kUpdateHeaderTimeoutMs,
+                           kUpdateHeaderTimeoutMs, recvTimeout);
         // Total size (0 = unknown): lets the UI show a real percentage
         // instead of a spinner. Redirect targets (CDN) usually send it.
         long long total = 0;
@@ -446,6 +491,13 @@ bool httpDownload(const std::string &url, const std::wstring &savePathW,
             if (cancelFlag && cancelFlag->load()) {
                 good = false;
                 err = "cancelled";
+                closeAll();
+                break;
+            }
+            if (static_cast<unsigned long long>(received) > kMaxDownloadBytes ||
+                (total > 0 && static_cast<unsigned long long>(total) > kMaxDownloadBytes)) {
+                good = false;
+                err = "download exceeds size limit";
                 break;
             }
             // timeoutMs is an inactivity timeout for the body phase, not an
@@ -456,11 +508,18 @@ bool httpDownload(const std::string &url, const std::wstring &savePathW,
                 break;
             }
             DWORD chunk = 0;
-            // TRUE + 0 bytes = the body ended normally. FALSE = the link broke;
-            // the old loop treated that as success, so a half-downloaded zip
-            // reached the updater and the UI claimed "download complete".
+            // TRUE + 0 bytes = the body ended normally. FALSE = the link broke
+            // or the bounded receive slice elapsed; either way a half-downloaded
+            // zip must never reach the updater.
             if (!WinHttpReadData(hR, buf, sizeof(buf), &chunk)) {
-                if (cancelFlag && cancelFlag->load()) err = "cancelled";
+                if (cancelFlag && cancelFlag->load()) {
+                    good = false;
+                    err = "cancelled";
+                    closeAll();
+                } else if (GetLastError() == ERROR_WINHTTP_TIMEOUT &&
+                           GetTickCount64() - lastProgressTick <= static_cast<ULONGLONG>(timeoutMs)) {
+                    err = "download timed out (no data received)";
+                }
                 readOk = false;
                 break;
             }
@@ -472,16 +531,21 @@ bool httpDownload(const std::string &url, const std::wstring &savePathW,
             received += chunk;
             lastProgressTick = GetTickCount64();
             if (progress) progress(received, total);
+            if (static_cast<unsigned long long>(received) > kMaxDownloadBytes) {
+                good = false;
+                err = "download exceeds size limit";
+                break;
+            }
         }
         CloseHandle(hf);
-        WinHttpCloseHandle(hR); WinHttpCloseHandle(hC); WinHttpCloseHandle(hS);
+        closeAll();
         if (!good) {
-            err = "write failed";
+            if (err.empty()) err = "write failed";
             DeleteFileW(savePathW.c_str());
             return false;
         }
         if (!readOk) {
-            err = "download interrupted";
+            if (err.empty()) err = "download interrupted";
             DeleteFileW(savePathW.c_str());
             return false;
         }
@@ -644,15 +708,15 @@ bool writeUpdateBat(const std::string &exeDirUtf8, const std::string &zipPathUtf
 
     // cmd requires CRLF; keep every line terminated that way.
     auto L = [](const std::string &s) { return s + "\r\n"; };
-    // Literal directory text in a SET command must not expand %VAR% or be
-    // consumed by delayed expansion. %% yields one literal percent during
-    // batch parsing; ^! protects ! while delayed expansion is enabled.
+    // Literal directory text is assigned while delayed expansion is OFF:
+    // with it ON, cmd's parsing of '!' consumes a neighbouring '^', mangling
+    // paths such as "a^b!c%d" or a lone trailing '^'. "%%" still yields one
+    // literal percent during batch parsing.
     auto cmdLiteral = [](std::string value) {
         std::string out;
         out.reserve(value.size() + 8);
         for (char c : value) {
             if (c == '%') out += "%%";
-            else if (c == '!') out += "^!";
             else out += c;
         }
         return out;
@@ -660,17 +724,21 @@ bool writeUpdateBat(const std::string &exeDirUtf8, const std::string &zipPathUtf
     std::string b;
     b += L("@echo off");
     b += L("chcp 65001 >nul");
-    b += L("setlocal enabledelayedexpansion");
+    b += L("setlocal disabledelayedexpansion");
     b += L("set \"APP=" + cmdLiteral(app) + "\"");
     b += L("set \"APPD=" + cmdLiteral(appNoSlash) + "\"");
     b += L("set \"ZIP=" + cmdLiteral(zip) + "\"");
     b += L("set \"EXT=" + cmdLiteral(app + "pecia_update_tmp") + "\"");
     b += L("set \"LOG=" + cmdLiteral(app + "pecia_update.log") + "\"");
+    b += L("setlocal enabledelayedexpansion");
+    b += L("set \"OLDMAN=!APPD!\\pecia_update_old_builtin.txt\"");
     // Pass paths through the environment, not PowerShell single-quoted script
     // text: apostrophes and other special characters then need no command-
     // line/script quoting at all.
     b += L("set \"PECIA_ZIP=!ZIP!\"");
     b += L("set \"PECIA_EXT=!EXT!\"");
+    b += L("set \"PECIA_APPD=!APPD!\"");
+    b += L("set \"PECIA_OLDMAN=!OLDMAN!\"");
     b += L("set \"FAIL=0\"");
     b += L(">>\"!LOG!\" echo =============================================");
     b += L(">>\"!LOG!\" echo Pecia Updater %DATE% %TIME%");
@@ -685,6 +753,9 @@ bool writeUpdateBat(const std::string &exeDirUtf8, const std::string &zipPathUtf
     //    refused to die hung the updater forever.
     b += L("echo [1/6] Closing Pecia...");
     b += L(">>\"!LOG!\" echo [1/6] closing");
+    // V-43: give the normal std::exit(0) time to finish clean shutdown before
+    // the first Stop-Process sweep can force-kill a still-exiting process.
+    b += L("timeout /t 2 /nobreak >nul");
     b += L("set \"TRIES=0\"");
     b += L(":waitkill");
     b += L("set /a TRIES+=1");
@@ -703,10 +774,22 @@ bool writeUpdateBat(const std::string &exeDirUtf8, const std::string &zipPathUtf
     b += L("echo [2/6] Extracting...");
     b += L(">>\"!LOG!\" echo [2/6] extracting");
     b += L("if exist \"!EXT!\" rmdir /s /q \"!EXT!\" 2>nul");
+    // V-40: a stale EXT directory (locked leftovers) can carry an old
+    // Pecia.exe that would fool the payload check below. Fail now if it
+    // could not be removed.
+    b += L("if exist \"!EXT!\" (");
+    b += L("  >>\"!LOG!\" echo could not remove stale extract directory");
+    b += L("  set \"FAIL=1\"");
+    b += L(")");
+    b += L("if not \"!FAIL!\"==\"0\" goto update_failed");
     b += L("mkdir \"!EXT!\" 2>nul");
-    b += L("powershell -NoProfile -Command \"$zip=$env:PECIA_ZIP; $ext=$env:PECIA_EXT; Expand-Archive -LiteralPath $zip -DestinationPath $ext -Force\" >>\"!LOG!\" 2>&1");
-    b += L("if errorlevel 1 set \"FAIL=1\"");
-    b += L(">>\"!LOG!\" echo expand-error=!ERRORLEVEL!");
+    b += L("powershell -NoProfile -Command \"$ErrorActionPreference='Stop'; try { Expand-Archive -LiteralPath $env:PECIA_ZIP -DestinationPath $env:PECIA_EXT -Force; exit 0 } catch { Write-Output ('expand-error: ' + $_.Exception.Message); exit 1 }\" >>\"!LOG!\" 2>&1");
+    // V-40: capture the real exit code BEFORE any `if errorlevel` / echo
+    // changes it; the old log always printed expand-error=0.
+    b += L("set \"EXP_RC=!ERRORLEVEL!\"");
+    b += L(">>\"!LOG!\" echo expand-error=!EXP_RC!");
+    b += L("if not \"!EXP_RC!\"==\"0\" set \"FAIL=1\"");
+    b += L("if not \"!FAIL!\"==\"0\" goto update_failed");
 
     // locate the payload (zip may wrap everything in one or two folders)
     b += L("echo [3/6] Locating payload...");
@@ -734,6 +817,11 @@ bool writeUpdateBat(const std::string &exeDirUtf8, const std::string &zipPathUtf
     // 5b. overwrite the install directory
     b += L("echo [4/6] Copying files...");
     b += L(">>\"!LOG!\" echo [4/6] robocopy");
+    // V-42: keep the previous built-in script manifest outside SRC/EXT so
+    // robocopy cannot overwrite or copy it; after a successful update the
+    // diff (old - new) removes only files that were previously tracked as
+    // shipped built-ins. Never /purge: user scripts in script/ are untouched.
+    b += L("if exist \"!APPD!\\script\\.pecia_builtin_files.txt\" copy /y \"!APPD!\\script\\.pecia_builtin_files.txt\" \"!OLDMAN!\" >nul 2>&1");
     b += L("robocopy \"!SRC!\" \"!APPD!\" /e /njh /njs /ndl /nc /ns /np /is /it /r:5 /w:2 >>\"!LOG!\" 2>&1");
     b += L("set \"RC=!ERRORLEVEL!\"");
     b += L(">>\"!LOG!\" echo robocopy-exit=!RC!");
@@ -752,6 +840,16 @@ bool writeUpdateBat(const std::string &exeDirUtf8, const std::string &zipPathUtf
     // from, and the next attempt re-downloads 7 MB before failing the same way.
     b += L("echo [5/6] Cleaning up...");
     b += L("if \"!FAIL!\"==\"0\" (");
+    // V-42: remove built-in scripts that were in the old manifest but are no
+    // longer shipped. Paths are relative to script/; only files listed in the
+    // old manifest are candidates (user-added scripts are never touched).
+    b += L("  powershell -NoProfile -Command \"$old=$env:PECIA_OLDMAN; $sd=Join-Path $env:PECIA_APPD 'script'; $sdReal=(Resolve-Path -LiteralPath $sd).Path; $sdFull=$sdReal.TrimEnd('\\') + '\\'; $nf=Join-Path $sd '.pecia_builtin_files.txt'; if((Test-Path -LiteralPath $old) -and (Test-Path -LiteralPath $nf)){ $new=@{}; Get-Content -LiteralPath $nf | ForEach-Object { $r=$_.Trim(); if($r){ $new[$r.ToLowerInvariant()]=$true } }; Get-Content -LiteralPath $old | ForEach-Object { $r=$_.Trim(); if($r -and -not $new.ContainsKey($r.ToLowerInvariant())){ if($r.Contains('..') -or $r.Contains(':') -or [IO.Path]::IsPathRooted($r)){ Write-Output ('skip-unsafe-builtin: ' + $r); return }; $p=[IO.Path]::GetFullPath((Join-Path $sd ($r -replace '/','\\'))); if(-not $p.StartsWith($sdFull,[StringComparison]::OrdinalIgnoreCase)){ Write-Output ('skip-outside-script: ' + $r); return }; if(Test-Path -LiteralPath $p -PathType Leaf){ $real=(Resolve-Path -LiteralPath $p).Path; if(-not $real.StartsWith($sdFull,[StringComparison]::OrdinalIgnoreCase)){ Write-Output ('skip-outside-script: ' + $r); return }; Write-Output ('remove-stale-builtin: ' + $r); Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue } } }; exit 0 } else { exit 2 }\" >>\"!LOG!\" 2>&1");
+    b += L("  >>\"!LOG!\" echo stale-script-cleanup-exit=!ERRORLEVEL!");
+    // Historical standalone executables are no longer shipped (m025/m037);
+    // remove leftovers from old installs.
+    b += L("  if exist \"!APPD!\\PeciaLua.exe\" del /q \"!APPD!\\PeciaLua.exe\" 2>nul");
+    b += L("  if exist \"!APPD!\\PeciaAIChat.exe\" del /q \"!APPD!\\PeciaAIChat.exe\" 2>nul");
+    b += L("  if exist \"!OLDMAN!\" del /q \"!OLDMAN!\" 2>nul");
     b += L("  rmdir /s /q \"!EXT!\" 2>nul");
     b += L("  del /q \"!ZIP!\" 2>nul");
     b += L(") else (");
@@ -772,6 +870,7 @@ bool writeUpdateBat(const std::string &exeDirUtf8, const std::string &zipPathUtf
     b += L("exit /b !FAIL!");
     b += L(":update_failed");
     b += L(">>\"!LOG!\" echo update aborted before restart; FAIL=!FAIL!");
+    b += L("if exist \"!OLDMAN!\" del /q \"!OLDMAN!\" 2>nul");
     b += L("echo Update failed. Pecia was not restarted; see pecia_update.log.");
     b += L("del \"%~f0\"");
     b += L("exit /b 1");
@@ -787,7 +886,57 @@ bool writeUpdateBat(const std::string &exeDirUtf8, const std::string &zipPathUtf
     return (e == 0 && wrote == out.size());
 }
 
+bool launchUpdaterProcess(const std::string &batPathUtf8) {
+    const std::wstring wbat = utf8ToWide(batPathUtf8);
+    if (wbat.empty()) return false;
+
+    // Pass the bat path through an environment variable: cmd expands %VAR%
+    // once in the command line, and the expanded value is not re-expanded,
+    // so an install directory whose literal name contains %TEMP% still works
+    // (V-43). ShellExecuteW's implicit cmd /c expanded the path a second time.
+    std::vector<wchar_t> env;
+    {
+        LPWCH src = GetEnvironmentStringsW();
+        if (!src) return false;
+        const std::wstring prefix = L"PECIA_UPDATER_BAT=";
+        const std::wstring entry = prefix + wbat;
+        for (const wchar_t *p = src; *p; ) {
+            const size_t len = wcslen(p);
+            if (wcsncmp(p, prefix.c_str(), prefix.size()) != 0)
+                env.insert(env.end(), p, p + len + 1);
+            p += len + 1;
+        }
+        FreeEnvironmentStringsW(src);
+        env.insert(env.end(), entry.begin(), entry.end());
+        env.push_back(L'\0');
+        env.push_back(L'\0');
+    }
+
+    wchar_t comspec[32768];
+    const DWORD comspecCap = static_cast<DWORD>(sizeof(comspec) / sizeof(comspec[0]));
+    const DWORD n = GetEnvironmentVariableW(L"ComSpec", comspec, comspecCap);
+    const std::wstring app = (n > 0 && n < comspecCap) ? comspec : L"cmd.exe";
+    const std::wstring cmdline = L"\"" + app +
+        L"\" /d /s /c \"\"%PECIA_UPDATER_BAT%\"\"";
+    std::vector<wchar_t> mutableCmd(cmdline.begin(), cmdline.end());
+    mutableCmd.push_back(L'\0');
+
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi{};
+    const BOOL ok = CreateProcessW(
+        app.find(L'\\') != std::wstring::npos ? app.c_str() : nullptr,
+        mutableCmd.data(), nullptr, nullptr, FALSE,
+        CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
+        env.data(), nullptr, &si, &pi);
+    if (!ok) return false;
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return true;
+}
+
 void launchUpdater(const std::string &batPathUtf8) {
-    std::wstring wbat = utf8ToWide(batPathUtf8);
-    ShellExecuteW(nullptr, L"open", wbat.c_str(), nullptr, nullptr, SW_HIDE);
+    (void)launchUpdaterProcess(batPathUtf8);
 }

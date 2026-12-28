@@ -424,6 +424,54 @@ void test_preview_find()
     if (rects.size() == 1) CHECK_EQ((int)rects[0].width, 5 * 8);
 }
 
+// V-14: 预览查找的跨块分隔符、整词边界与非重叠计数。
+void test_preview_find_blocks_and_count()
+{
+    StubContainer container;
+    const char* html = "<html><body><p>foo</p><p>bar</p><p>aaaa</p></body></html>";
+    litehtml::document::ptr doc =
+        litehtml::document::createFromString(html, &container);
+    CHECK(doc != nullptr);
+    if (!doc) return;
+    doc->render(400);
+
+    pecia::TextSelection sel;
+    sel.build(doc.get(), &container);
+    CHECK(sel.valid());
+    if (!sel.valid()) return;
+
+    const pecia::TextSelection::Pos kNoAnchor;
+    pecia::TextSelection::Pos from, s, e;
+    int idx = -1, total = -1;
+    bool wrapped = false;
+
+    // 跨段拼接不能产生 "foobar" 假命中（块边界是换行，不是空）
+    CHECK(sel.find("foobar", false, false, true, kNoAnchor, true,
+                   s, e, &idx, &total, &wrapped));
+    CHECK_EQ(s.run, -1);
+    CHECK_EQ(total, 0);
+
+    // 整词：段首/段尾词不再被相邻段首尾粘住
+    CHECK(sel.find("foo", false, true, true, kNoAnchor, true,
+                   s, e, &idx, &total, &wrapped));
+    CHECK(s.run >= 0);
+    CHECK_EQ(total, 1);
+    CHECK(sel.find("bar", false, true, true, kNoAnchor, true,
+                   s, e, &idx, &total, &wrapped));
+    CHECK(s.run >= 0);
+    CHECK_EQ(total, 1);
+
+    // aa 在 aaaa 中按非重叠计数 = 2（与 Next 导航一致），不是 3
+    CHECK(sel.find("aa", false, false, true, kNoAnchor, true,
+                   s, e, &idx, &total, &wrapped));
+    CHECK_EQ(total, 2);
+    CHECK_EQ(idx, 1);
+    from = e;
+    CHECK(sel.find("aa", false, false, true, from, true,
+                   s, e, &idx, &total, &wrapped));
+    CHECK_EQ(idx, 2);
+}
+
 // 复制文本的块边界与 pre 空白。两个契约：
 //   1. 相邻块（<p>、<li> 等）之间必须补换行。不能靠「行间距 > 行高」判断，
 //      因为 preprocess 已把 p+p / li+li 的外边距清零，段间距恰好等于行距。
@@ -485,6 +533,7 @@ int main()
     test_block_and_pre_text();
     test_empty_document();
     test_preview_find();
+    test_preview_find_blocks_and_count();
 
     const int fails = test::failCount();
     std::fprintf(stderr, "%d checks, %d failures\n", test::checkCount(), fails);

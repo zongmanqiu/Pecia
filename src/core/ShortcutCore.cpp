@@ -89,7 +89,10 @@ const char *shortcutKeyName(int key) {
         buf[0] = (char)key;
         return buf;
     }
-    return "?";
+    // V-34: unknown keys must not serialize as "?" - that name round-tripped
+    // back as a literal question-mark binding. Return empty instead so the
+    // validator rejects the combo and the serializer refuses to emit it.
+    return "";
 }
 
 int shortcutKeyFromName(const char *name) {
@@ -178,8 +181,9 @@ bool shortcutParse(const std::string &text, ShortcutCombo *out) {
             out->mods = mods;
             return true;
         }
-        // Printable punctuation.
-        if (c >= 0x21 && c <= 0x7e && c != '+' && c != '&') {
+        // Printable punctuation. '&' is allowed here so the serializer's
+        // "Ctrl+&" round-trips (previously it serialized but failed to parse).
+        if (c >= 0x21 && c <= 0x7e && c != '+') {
             out->key = c;
             out->mods = mods;
             return true;
@@ -190,16 +194,20 @@ bool shortcutParse(const std::string &text, ShortcutCombo *out) {
 
 std::string shortcutToString(const ShortcutCombo &combo) {
     if (combo.empty()) return "";
+    const char *keyName = shortcutKeyName(combo.key);
+    if (!keyName || !*keyName) return "";   // unknown key: never emit "?"
     std::string s;
     if (combo.mods & FL_CTRL) s += "Ctrl+";
     if (combo.mods & FL_ALT) s += "Alt+";
     if (combo.mods & FL_SHIFT) s += "Shift+";
-    s += shortcutKeyName(combo.key);
+    s += keyName;
     return s;
 }
 
 const char *shortcutValidate(const ShortcutCombo &combo) {
     if (combo.empty()) return nullptr;
+    const char *keyName = shortcutKeyName(combo.key);
+    if (!keyName || !*keyName) return "This key cannot be assigned as a shortcut";
     const unsigned mods = combo.mods;
 
     // Ctrl+Alt+Del is reserved by the system (secure attention sequence).

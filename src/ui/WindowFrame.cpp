@@ -405,12 +405,19 @@ bool pointOverScrollbar(const Fl_Window *win, int wx, int wy) {
     if (!root) return false;
     int ox = 0, oy = 0;
     frameClientOrigin(win, &ox, &oy);
-    const int x0 = wx - ox, y0 = wy - oy;
+    // Callers pass WINDOW-relative PHYSICAL pixels (WM_NCHITTEST works in
+    // physical pixels), while Fl_Window/Fl_Widget geometry is in FLTK's
+    // logical units. Divide by the window's screen scale before hit-testing,
+    // otherwise every point is out of range at 125%/150% DPI and the
+    // scrollbar edge grip protection silently stops working.
+    float scale = Fl::screen_scale(const_cast<Fl_Window *>(win)->screen_num());
+    if (!(scale > 0.0f)) scale = 1.0f;
+    const int x0 = static_cast<int>((wx - ox) / scale);
+    const int y0 = static_cast<int>((wy - oy) / scale);
     if (x0 < 0 || y0 < 0 || x0 >= win->w() || y0 >= win->h()) return false;
 
-    // Descend to the topmost widget under the point. Children are laid out in
-    // PARENT-relative coordinates, so subtract as we go (the same trap that
-    // made bandColourAt miss from the second nesting level down).
+    // Descend to the topmost widget under the point. In FLTK 1.4 x()/y() are
+    // already WINDOW-relative (Fl_Widget.H:358-366), so keep x/y unchanged.
     const Fl_Widget *hit = nullptr;
     const Fl_Group  *g = root;
     int x = x0, y = y0;
@@ -427,8 +434,6 @@ bool pointOverScrollbar(const Fl_Window *win, int wx, int wy) {
         if (!next) break;
         auto *sub = dynamic_cast<const Fl_Group *>(next);
         if (!sub) { hit = next; break; }   // leaf: this is the answer
-        x -= next->x();
-        y -= next->y();
         g = sub;                           // group: keep looking inside it
     }
     return hit && dynamic_cast<const Fl_Scrollbar *>(hit) != nullptr;

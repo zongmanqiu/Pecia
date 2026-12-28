@@ -165,6 +165,15 @@ struct PmFixture {
 
 int main() {
     setvbuf(stdout, nullptr, _IONBF, 0);
+    // This test clears and overwrites the REAL clipboard without restoring it,
+    // and never deletes its %TEMP%\pm_test_* fixtures. Gate it behind an
+    // explicit opt-in so the default build gate does not destroy the user's
+    // clipboard. Return 77 (CTest SKIP_RETURN_CODE) rather than 0 so a skipped
+    // test is reported honestly as Skipped, never as a false Passed.
+    if (!std::getenv("PECIA_PASTE_MEDIA_GATE")) {
+        std::printf("PECIA-PASTE-MEDIA-SKIP: set PECIA_PASTE_MEDIA_GATE=1 to run the real-clipboard test\n");
+        return 77;
+    }
     // This test owns and clears the REAL clipboard. A CTest RUN_SERIAL label
     // cannot coordinate two independent CTest trees or manual test runs.
     HANDLE clipboardLock = CreateMutexW(nullptr, FALSE,

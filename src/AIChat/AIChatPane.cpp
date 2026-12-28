@@ -793,6 +793,10 @@ bool AIChatPane::appendChatFile(const char *role, const std::string &text,
     long long before = 0, after = 0;
     if (!ai_chat_log::appendBlockChecked(chatLogPath(), block, &before, &after)) {
         opLog("AIChatPane: log append/flush/close failed");
+        // The file may contain a half-written turn: force a full reload from
+        // disk and block requests built on stale history (same as cbClear).
+        m_logSize = -1;
+        m_historyReady = false;
         return false;
     }
     if (beforeSize) *beforeSize = before;

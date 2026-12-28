@@ -472,7 +472,8 @@ void Editor::drawCursorScrollMarker() {
                            mCursorAbsLineTextW  == text_area.w &&
                            mCursorAbsLineLineH  == mMaxsize &&
                            mCursorAbsLineWrap   == mContinuousWrap &&
-                           mCursorAbsLineWrapPix == mWrapMarginPix);
+                           mCursorAbsLineWrapPix == mWrapMarginPix &&
+                           mCursorAbsLineWidthGen == mPeciaWidthGeneration);
         absLine = cacheValid ? mCursorAbsLine : (count_lines(0, pos, true) + 1);
     }
 
@@ -483,6 +484,7 @@ void Editor::drawCursorScrollMarker() {
     mCursorAbsLineLineH  = mMaxsize;
     mCursorAbsLineWrap   = mContinuousWrap;
     mCursorAbsLineWrapPix = mWrapMarginPix;
+    mCursorAbsLineWidthGen = mPeciaWidthGeneration;
 
     double ratio = (static_cast<double>(absLine) - minv) / (maxv - minv);
     if (ratio < 0.0) ratio = 0.0;
@@ -976,9 +978,14 @@ bool Editor::urlRangeAt(int pos, int &start, int &end) {
     if (!buf || pos < 0) return false;
     int len = buf->length();
     if (pos > len) return false;
-    // Scan backward from pos for a http:// or https:// scheme.
+    // Scan backward from pos for a http:// or https:// scheme, bounded to
+    // the last 4 KB: on a minified single-line file the old unbounded loop
+    // walked hundreds of KB on every FL_MOVE. URLs longer than 4 KB simply
+    // do not get hover/Ctrl+Click detection (normal URLs are far shorter).
+    static const int kMaxUrlLookback = 4096;
     int s = pos;
     for (;;) {
+        if (pos - s >= kMaxUrlLookback) return false;
         bool isHttp = s + 7 <= len &&
             buf->byte_at(s)     == 'h' && buf->byte_at(s + 1) == 't' &&
             buf->byte_at(s + 2) == 't' && buf->byte_at(s + 3) == 'p' &&
@@ -1174,6 +1181,14 @@ void Editor::setLineHighlight(bool on) {
 }
 
 void Editor::refreshUrlHighlight(int pos, int nInserted, int nDeleted) {
+    if ((nInserted > 0 || nDeleted > 0) && !m_matchRanges.empty()) {
+        // Find All ranges are byte offsets into the pre-edit text; keeping
+        // them would paint 'D' over unrelated words. Drop them and rebuild
+        // the whole style buffer so no stale 'D' cells survive.
+        m_matchRanges.clear();
+        applyLineHighlight();
+        return;
+    }
     if (pos >= 0 && applyIncrementalStyleEdit(pos, nInserted, nDeleted)) return;
     ensureStyleBufferLength(pos, nInserted, nDeleted);
     updateUrlHighlight();
@@ -1252,6 +1267,15 @@ bool Editor::updateLineHighlight() {
 
 void Editor::syncLineHighlightBuffer(int pos, int nInserted, int nDeleted) {
     if (!buffer()) return;
+    if ((nInserted > 0 || nDeleted > 0) && !m_matchRanges.empty()) {
+        // Any content edit invalidates the Find All byte ranges (V-16). Drop
+        // them and do a full rebuild: applyIncrementalStyleEdit refuses to
+        // run while ranges are installed and would not erase stale 'D' cells
+        // outside the edited span anyway.
+        m_matchRanges.clear();
+        applyLineHighlight();
+        return;
+    }
     if (pos >= 0 && applyIncrementalStyleEdit(pos, nInserted, nDeleted)) return;
     ensureStyleBufferLength(pos, nInserted, nDeleted);
     if (!m_lineHighlightOn) return;
@@ -1351,14 +1375,17 @@ void Editor::drawLongLineMarker() {
     }
     int charW = s_markerCharW;
 
-    int lineX = text_area.x
-                + m_longLineMarker * charW
-                - mHorizOffset;
+    // long long: m_longLineMarker is user data and could still be large in an
+    // old config; column * charW must not overflow a signed int on the way to
+    // comparing against text_area (whose right edge is ~2^31 at most).
+    long long lineX = static_cast<long long>(text_area.x)
+                      + static_cast<long long>(m_longLineMarker) * charW
+                      - static_cast<long long>(mHorizOffset);
     if (lineX < text_area.x ||
-        lineX >= text_area.x + text_area.w) return;
+        lineX >= static_cast<long long>(text_area.x) + text_area.w) return;
 
     fl_color(m_theme ? m_theme->colors().background2 : fl_rgb_color(220, 220, 220));
-    fl_yxline(lineX, text_area.y,
+    fl_yxline(static_cast<int>(lineX), text_area.y,
               text_area.y + text_area.h - 1);
 }
 
@@ -1409,6 +1436,7 @@ void Editor::setShowSpaceSymbols(bool on) {
 
 void Editor::setLongLineMarker(int col) {
     if (col < 0) col = 0;
+    if (col > 999) col = 999;
     if (col == m_longLineMarker) return;
     m_longLineMarker = col;
     damage(FL_DAMAGE_ALL);
@@ -1603,6 +1631,12 @@ int Editor::handle(int event) {
                 // consumed because Fl_Text_Editor::handle_key writes to the
                 // buffer with no read-only check of its own.
                 if (state & (FL_CTRL | FL_ALT)) return 0;
+                // Bare function/navigation keys (F1-F24 etc.) are valid
+                // custom shortcuts (ShortcutCore::isBareSafe). Consuming them
+                // here would stop FL_KEYBOARD bubbling to MainWindow, so let
+                // the window dispatch any key it actually has bound. Write
+                // actions stay protected by their own isEditable() checks.
+                if (win && win->hasShortcutBinding(key, state)) return 0;
                 Fl::event_is_click(0);
                 return 1;
             }
@@ -1643,18 +1677,28 @@ int Editor::handle(int event) {
             setShiftTab(true);
 
             buf->undo_begin();   // the whole dedent = one undo step
+            int removedStart = -1;
+            int nRemoved = 0;
             for (int i = 0; i < n; ++i) {
                 int pos = insert_position();
                 if (pos <= 0) break;
                 int lineStart = buf->line_start(pos);
                 if (pos - 1 < lineStart) break;
                 if (buf->byte_at(pos - 1) != ' ') break;
+                if (removedStart < 0) removedStart = pos - 1;
                 buf->remove(pos - 1, pos);
                 insert_position(pos - 1);
+                ++nRemoved;
             }
             buf->undo_end();
 
             setShiftTab(false);
+            if (nRemoved > 0) {
+                // cbModify skipped every remove() in the dedent loop; sync
+                // once now so stale Find All ranges and styles are cleared.
+                if (m_lineHighlightOn) syncLineHighlightBuffer(removedStart, 0, nRemoved);
+                else refreshUrlHighlight(removedStart, 0, nRemoved);
+            }
             show_insert_position();
             set_changed();
             if (when() & FL_WHEN_CHANGED) do_callback(FL_REASON_CHANGED);

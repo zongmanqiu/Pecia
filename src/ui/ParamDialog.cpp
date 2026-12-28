@@ -15,6 +15,7 @@
 #include <FL/Fl_Choice.H>
 #include <FL/Fl_Input.H>
 #include <FL/Fl.H>
+#include <FL/Fl_Scroll.H>
 #include <FL/fl_draw.H>
 #include <algorithm>
 #include <cstring>
@@ -25,6 +26,25 @@ static const int ROW_H = 26;      // one label+input row
 static const int IN_W = 260;      // input field width
 static const int kMinW = 360;     // adaptive width clamps
 static const int kMaxW = 680;
+static const int SCREEN_MARGIN = 24;   // keep clear of the taskbar / screen edge
+
+namespace {
+// Vertical scroll viewport with the main window's flat 10px themed scrollbar.
+class ParamScroll : public Fl_Scroll {
+public:
+    ParamScroll(int X, int Y, int W, int H, const Theme *theme)
+        : Fl_Scroll(X, Y, W, H), m_theme(theme) {
+        scrollbar_size(SCROLLBAR_SIZE);
+        if (theme) styleToolScrollbar(&scrollbar, FL_VERT_SLIDER, theme->colors());
+    }
+    void draw() FL_OVERRIDE {
+        Fl_Scroll::draw();
+        if (m_theme) drawToolScrollbar(&scrollbar, false, m_theme->colors());
+    }
+private:
+    const Theme *m_theme;
+};
+}  // namespace
 
 // Symmetric top/bottom gaps, same config value as the Options dialog
 // (settings.ini dialog_pad), so the dialog never hugs its edges.
@@ -59,14 +79,37 @@ ParamDialog::ParamDialog(const char *title,
     int winW = 2 * MARGIN + maxLbl + GAP + IN_W;
     winW = std::max(kMinW, std::min(kMaxW, winW));
 
-    // Adaptive height: title bar + pad + rows + pad + button bar.
-    int contentH = rows * ROW_H + (rows > 1 ? (rows - 1) * GAP : 0);
-    int winH = TITLE_H + pad + contentH + pad + gBarH;
+    // Adaptive height, clamped to the work area so a script with many
+    // parameters cannot push the title bar or OK button off screen.
+    const int contentH = rows * ROW_H + (rows > 1 ? (rows - 1) * GAP : 0);
+    const int naturalH = TITLE_H + pad + contentH + pad + gBarH;
+    const int workH = [] {
+        int x = 0, y = 0, w = 0, h = 0;
+        Fl::screen_work_area(x, y, w, h);
+        return h;
+    }();
+    const int availH = (workH > 0 ? workH : Fl::h()) - 2 * SCREEN_MARGIN;
+    const int minWinH = TITLE_H + 2 * pad + ROW_H + gBarH;
+    const int winH = std::min(naturalH, std::max(minWinH, availH));
+    const int visibleContentH = winH - TITLE_H - 2 * pad - gBarH;
+    const bool scrollable = contentH > visibleContentH;
     size(winW, winH);
 
+    // Scroll only when the rows exceed the clamped height; ordinary dialogs
+    // keep the exact original geometry with no viewport or scrollbar.
+    const int y0 = TITLE_H + pad;
+    const int contentW = scrollable ? winW - SCROLLBAR_SIZE : winW;
+    const int lblW = contentW - 2 * MARGIN - IN_W - GAP;
+    ParamScroll *scroll = nullptr;
+    if (scrollable) {
+        scroll = new ParamScroll(0, y0, winW, visibleContentH, theme);
+        scroll->type(Fl_Scroll::VERTICAL);
+        scroll->box(FL_FLAT_BOX);
+        scroll->color(theme ? theme->colors().background1 : FL_WHITE);
+    }
+
     // Parameter rows: label + input (default pre-filled), top-down.
-    int lblW = winW - 2 * MARGIN - IN_W - GAP;
-    int y = TITLE_H + pad;
+    int y = y0;
     for (const LuaParam &prm : params) {
         std::string label = prm.description.empty() ? prm.name : prm.description;
 
@@ -158,12 +201,18 @@ ParamDialog::ParamDialog(const char *title,
 
         y += ROW_H + GAP;
     }
+    if (scroll) {
+        // Bottom spacer gives the scroll range the same pad gap as the
+        // non-scrolling layout when scrolled all the way down.
+        new Fl_Box(FL_NO_BOX, 0, y0 + contentH, 0, pad, nullptr);
+        scroll->end();
+    }
 
     // Bottom button bar (chrome, gBarH tall): OK only; the title bar X
     // doubles as cancel.
     Fl_Color chromeCol = theme ? theme->colors().background2 : FL_BACKGROUND2_COLOR;
     Fl_Color btnFg = theme ? theme->colors().text1 : FL_BLACK;
-    int btnBarY = TITLE_H + pad + contentH + pad;
+    int btnBarY = winH - gBarH;
     Fl_Group *btnBar = new Fl_Group(0, btnBarY, winW, gBarH);
     btnBar->box(FL_FLAT_BOX);
     btnBar->color(chromeCol);

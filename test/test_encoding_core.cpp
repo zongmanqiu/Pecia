@@ -56,6 +56,8 @@ static void test_utf8_invalid() {
     // garbage, or mid-stream truncation, is invalid.
     const unsigned char trunc[] = {0xE4, 0xB8};
     CHECK(isValidUtf8(trunc, 2));   // trailing truncation: OK (window cut)
+    // old #18: whole-file validation must reject a truncated trailing sequence.
+    CHECK(!isValidUtf8(trunc, 2, false));
     // But truncation followed by a non-continuation byte is invalid
     const unsigned char truncBad[] = {0xE4, 0xB8, 0x41};
     CHECK(!isValidUtf8(truncBad, 3));
@@ -131,11 +133,76 @@ static void test_detect_ansi_fallback() {
 // GB18030 is identified only by its 4-byte sequences (0x81-0xFE, 0x30-0x39,
 // 0x81-0xFE, 0x30-0x39); 2-byte-only content is indistinguishable from ANSI
 // and is handled by the system codepage on Chinese Windows, like Notepad.
+// V-31: BOM-less CJK UTF-16 (no NUL bytes) must be recognised, while a GBK
+// sample of the same text must stay ANSI (never mis-decoded as UTF-16).
+static void test_detect_utf16_no_bom_cjk() {
+    static const unsigned char u16le[] = {
+        0xD9,0x8F,0x2F,0x66,0x2D,0x4E,0x87,0x65,0x4B,0x6D,0xD5,0x8B,0x87,0x65,0x2C,0x67,
+        0x0C,0xFF,0x28,0x75,0x8E,0x4E,0x8C,0x9A,0xC1,0x8B,0x16,0x7F,0x01,0x78,0xC0,0x68,
+        0x4B,0x6D,0x02,0x30,0x0D,0x00,0x0A,0x00
+    };
+    static const unsigned char u16be[] = {
+        0x8F,0xD9,0x66,0x2F,0x4E,0x2D,0x65,0x87,0x6D,0x4B,0x8B,0xD5,0x65,0x87,0x67,0x2C,
+        0xFF,0x0C,0x75,0x28,0x4E,0x8E,0x9A,0x8C,0x8B,0xC1,0x7F,0x16,0x78,0x01,0x68,0xC0,
+        0x6D,0x4B,0x30,0x02,0x00,0x0D,0x00,0x0A
+    };
+    static const unsigned char gbk[] = {
+        0xD5,0xE2,0xCA,0xC7,0xD6,0xD0,0xCE,0xC4,0xB2,0xE2,0xCA,0xD4,0xCE,0xC4,0xB1,0xBE,
+        0xA3,0xAC,0xD3,0xC3,0xD3,0xDA,0xD1,0xE9,0xD6,0xA4,0xB1,0xE0,0xC2,0xEB,0xBC,0xEC,
+        0xB2,0xE2,0xA1,0xA3,0x0D,0x0A
+    };
+    CHECK(detectEncoding(u16le, (int)sizeof(u16le)) == Encoding::UTF16_LE);
+    CHECK(detectEncoding(u16be, (int)sizeof(u16be)) == Encoding::UTF16_BE);
+    CHECK(detectEncoding(gbk, (int)sizeof(gbk)) == Encoding::ANSI);
+
+    // ASCII-heavy UTF-16 BE without BOM (NULs at even offsets) must not be
+    // mistaken for UTF-8 with embedded NULs (V-31 second half).
+    unsigned char asciiBe[64];
+    for (int i = 0; i < 64; i += 2) { asciiBe[i] = 0; asciiBe[i + 1] = (unsigned char)('a' + (i / 2) % 26); }
+    CHECK(detectEncoding(asciiBe, 64) == Encoding::UTF16_BE);
+
+    // V-31 short GBK prefix ("ai.generate = 生", 16 bytes): too short for the
+    // BOM-less UTF-16 CJK heuristic, must stay ANSI (CP936) instead of
+    // UTF16_LE mojibake.
+    static const unsigned char shortGbk[] = {
+        'a', 'i', '.', 'g', 'e', 'n', 'e', 'r',
+        'a', 't', 'e', ' ', '=', ' ', 0xC9, 0xFA
+    };
+    CHECK(detectEncoding(shortGbk, (int)sizeof(shortGbk)) == Encoding::ANSI);
+}
+
 static void test_detect_gb18030_4byte() {
     const unsigned char seq[] = {0x81, 0x30, 0x81, 0x30};   // U+0080
     Encoding expected = isEncodingAvailable(Encoding::GB18030)
                             ? Encoding::GB18030 : Encoding::ANSI;
     CHECK(detectEncoding(seq, 4) == expected);
+}
+
+static void test_detect_gb18030_cn_emoji() {
+    // "中文😀" in GB18030 (test_document.cpp:217): 2-byte GBK pairs plus the
+    // 4-byte sequence 94 39 FC 36. Read as UTF-16 LE these bytes form
+    // 0xD0D6, 0xC4CE, 0x3994, 0x36FC (Hangul + CJK Ext A), which must not
+    // pass the BOM-less UTF-16 heuristic and shadow GB18030 detection.
+    static const unsigned char bytes[] = {
+        0xD6, 0xD0, 0xCE, 0xC4, 0x94, 0x39, 0xFC, 0x36
+    };
+    Encoding expected = isEncodingAvailable(Encoding::GB18030)
+                            ? Encoding::GB18030 : Encoding::ANSI;
+    CHECK(detectEncoding(bytes, (int)sizeof(bytes)) == expected);
+}
+
+// 20 x U+10000 in BOM-less GB18030 repeats 90 30 81 30. Read as UTF-16 LE
+// those pairs become 0x3090/0x3081 (kana), so the 4-byte GB18030 check must
+// run before the BOM-less UTF-16 heuristic.
+static void test_detect_gb18030_u10000_vs_utf16() {
+    unsigned char bytes[80];
+    for (int i = 0; i < 80; i += 4) {
+        bytes[i] = 0x90; bytes[i + 1] = 0x30;
+        bytes[i + 2] = 0x81; bytes[i + 3] = 0x30;
+    }
+    Encoding expected = isEncodingAvailable(Encoding::GB18030)
+                            ? Encoding::GB18030 : Encoding::ANSI;
+    CHECK(detectEncoding(bytes, (int)sizeof(bytes)) == expected);
 }
 
 static void test_available_encodings() {
@@ -508,7 +575,10 @@ static void run_all() {
     test_detect_utf16_no_bom();
     test_detect_plain_utf8();
     test_detect_ansi_fallback();
+    test_detect_utf16_no_bom_cjk();
     test_detect_gb18030_4byte();
+    test_detect_gb18030_cn_emoji();
+    test_detect_gb18030_u10000_vs_utf16();
     test_available_encodings();
     test_detect_truncated_utf8_prefix();
     test_eol_lf_to_crlf();

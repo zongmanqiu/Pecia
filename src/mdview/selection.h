@@ -66,6 +66,11 @@ public:
     // 直接设置选区（预览内查找命中时用）。a/b 顺序任意（矩形/取文都按文档序）。
     void set_range(const Pos& a, const Pos& b);
 
+    // 取出/恢复选区端点（V-07：远程图加载完成重排时保留用户正在拖的选区）。
+    // 端点语义是 run 下标 + run 内字节偏移；新文档文字未变时可原样恢复。
+    bool range(Pos& a, Pos& b) const;
+    bool restore_range(const Pos& a, const Pos& b);
+
     // 在**渲染后的文字**里查找（预览内查找）。预览只有渲染文本、没有源文件
     // 偏移，所以这条路不需要"预览 → 文档"的反向链路（AGENTS 红线 7 里仍
     // 属后续计划的那一项），命中天然落在用户看得见的位置。

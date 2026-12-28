@@ -43,6 +43,41 @@ std::wstring widen(const std::string& utf8)
     return w;
 }
 
+// RemoteFetchFn has no cancellation parameter, so localize_remote_images()
+// publishes the caller's flag to the synchronous fetch running on this thread.
+static thread_local const std::atomic<bool>* tlsFetchCancel = nullptr;
+
+struct FetchCancelGuard
+{
+    explicit FetchCancelGuard(const std::atomic<bool>* flag) : prev(tlsFetchCancel)
+    {
+        tlsFetchCancel = flag;
+    }
+    ~FetchCancelGuard() { tlsFetchCancel = prev; }
+    const std::atomic<bool>* prev;
+};
+
+// Bounded receive slice: WinHttpReadData otherwise blocks until the whole
+// 20 s receive timeout even after the caller has cancelled.
+constexpr DWORD kFetchReceiveSliceMs = 1000;
+constexpr DWORD kFetchIdleTimeoutMs = 20000;
+
+bool parseContentLength(const std::wstring& s, long long& out)
+{
+    if (s.empty()) return false;
+    long long v = 0;
+    for (wchar_t c : s) {
+        if (c < L'0' || c > L'9') return false;
+        const int d = c - L'0';
+        if (v > (static_cast<long long>(kMaxRemoteImageBytes) - d) / 10)
+            v = static_cast<long long>(kMaxRemoteImageBytes) + 1;
+        else
+            v = v * 10 + d;
+    }
+    out = v;
+    return true;
+}
+
 // FNV-1a over the raw URL. 只在"URL 推不出可用文件名"时用于兜底命名，
 // 不再参与缓存文件名（历史上缓存名 pecia_img_<hash>.img 必须与容器逐字节
 // 一致，如今容器与导出共用 remote_image_file_name()，不再需要这份约定）。
@@ -184,38 +219,98 @@ bool link_or_copy_file(const std::string& src, const std::string& dest)
 // "<image>.png" and render as a broken image forever).
 // Resolve a Location header against the current absolute URL. Returns false
 // only when the result is not something we can re-request.
+//
+// 旧 #23: 必须先把 base 拆成 scheme/authority/path/?query/#fragment，只在
+// path 段上做相对解析。直接在整条 base 上 find_last_of('/') 会让 query 里
+// 的 '/'（如 ?Signature=a/b 或 URL 编码参数）被当成目录分隔符，拼出
+// "https://host/dir/pic.png?Expires=1&Signature=/bnext.png" 这种四不像 URL。
+// RFC 3986 section 5.2.4 remove_dot_segments. Applied to the merged path so
+// Location "../ok.png" from /r1?q=2 resolves to /ok.png instead of /../ok.png.
+std::string remove_dot_segments(const std::string& path)
+{
+    std::string in = path;
+    std::string out;
+    while (!in.empty()) {
+        if (in.rfind("../", 0) == 0) in.erase(0, 3);
+        else if (in.rfind("./", 0) == 0) in.erase(0, 2);
+        else if (in.rfind("/./", 0) == 0) in.replace(0, 3, "/");
+        else if (in == "/.") in = "/";
+        else if (in.rfind("/../", 0) == 0 || in == "/..") {
+            if (in == "/..") in = "/";
+            else in.replace(0, 4, "/");
+            const size_t slash = out.find_last_of('/');
+            if (slash == std::string::npos) out.clear();
+            else out.resize(slash);
+        }
+        else if (in == "." || in == "..") in.clear();
+        else {
+            const size_t next = in.find('/', in[0] == '/' ? 1 : 0);
+            if (next == std::string::npos) { out += in; in.clear(); }
+            else { out.append(in, 0, next); in.erase(0, next); }
+        }
+    }
+    return out;
+}
+
 bool resolve_redirect(const std::string& base, const std::string& location,
                       std::string& out)
 {
     if (location.empty()) return false;
-    if (location.find("://") != std::string::npos) { out = location; return true; }
+    const pecia_url::UrlParts b = pecia_url::splitUrl(base);
+    if (!b.hasScheme || !b.hasAuthority) return false;
+    if (b.scheme != "http" && b.scheme != "https") return false;
+    const pecia_url::UrlParts r = pecia_url::splitUrl(location);
+
+    // A fragment is a client-side anchor, never part of a request target or
+    // the base for the next relative hop.
+    const size_t hash = location.find('#');
+    const std::string locNoFrag = location.substr(0, hash);
+
+    // Absolute URL: keep it verbatim (minus fragment), only for fetchable schemes.
+    if (r.hasScheme) {
+        if (r.scheme != "http" && r.scheme != "https") return false;
+        out = locNoFrag;
+        return true;
+    }
     // Protocol-relative: "//host/path" -> inherit the base's scheme.
-    if (location.compare(0, 2, "//") == 0) {
-        size_t sep = base.find("://");
-        if (sep == std::string::npos) return false;
-        out = base.substr(0, sep + 1) + location;
+    if (r.hasAuthority) {
+        out = b.scheme + ":" + locNoFrag;
         return true;
     }
-    // Absolute path: keep scheme://host[:port], swap the path.
-    size_t schemeEnd = base.find("://");
-    if (schemeEnd == std::string::npos) return false;
-    size_t hostEnd = base.find('/', schemeEnd + 3);
-    std::string origin = (hostEnd == std::string::npos) ? base : base.substr(0, hostEnd);
-    if (location[0] == '/') {
-        out = origin + location;
-        return true;
+
+    std::string path;
+    std::string query;
+    if (r.path.empty()) {
+        // "?q" or "#f": keep the base path; a bare "?q" replaces the query
+        // while a fragment-only reference keeps the base query.
+        path = b.path.empty() ? std::string("/") : b.path;
+        if (r.hasQuery) query = r.query;
+        else if (r.hasFragment) query = b.query;
+    } else if (r.path[0] == '/') {
+        // Absolute path: swap the path.
+        path = r.path;
+        query = r.query;
+    } else {
+        // Relative: replace the last path segment of the base path. The base
+        // query/fragment were already split off and never take part.
+        const size_t slash = b.path.find_last_of('/');
+        const std::string baseDir =
+            slash == std::string::npos ? std::string("/")
+                                       : b.path.substr(0, slash + 1);
+        path = baseDir + r.path;
+        query = r.query;
     }
-    // Relative: replace the last path segment.
-    if (hostEnd == std::string::npos) { out = origin + "/" + location; return true; }
-    size_t lastSlash = base.find_last_of('/');
-    out = base.substr(0, lastSlash + 1) + location;
+    path = remove_dot_segments(path);
+    if (path.empty() || path[0] != '/') path = "/" + path;
+    out = b.scheme + "://" + b.authority + path + query;
     return true;
 }
 
-// One GET attempt over WinHTTP, following redirects by hand: this SDK build
-// has no WINHTTP_OPTION_ENABLE_REDIRECTS, so WinHTTP stops at the 3xx. That
-// matters a lot here - gitee's raw endpoint answers 302 to a ~13-minute signed
-// URL on raw.giteeusercontent.com, and the signed body is the actual image.
+// One GET attempt over WinHTTP, following redirects by hand: WinHTTP follows
+// 3xx automatically unless WINHTTP_DISABLE_REDIRECTS is set explicitly (done
+// below via WINHTTP_OPTION_DISABLE_FEATURE). That matters a lot here - gitee's
+// raw endpoint answers 302 to a ~13-minute signed URL on
+// raw.giteeusercontent.com, and the signed body is the actual image.
 // Returns true only when a 2xx response with at least one byte was written.
 //
 // Why WinHTTP rather than URLDownloadToFileW: urlmon's downloader proved
@@ -226,7 +321,7 @@ bool resolve_redirect(const std::string& base, const std::string& location,
 // saved as "<image>.png" and render as a broken image forever).
 bool http_get_once(const std::string& url, const std::string& dest)
 {
-    std::string cur = url;
+    std::string cur = url.substr(0, url.find('#'));
     for (int hop = 0; hop <= 8; ++hop) {
         URL_COMPONENTS uc;
         ZeroMemory(&uc, sizeof(uc));
@@ -236,21 +331,27 @@ bool http_get_once(const std::string& url, const std::string& dest)
         uc.lpszHostName = &host[0];  uc.dwHostNameLength = 255;
         uc.lpszUrlPath  = &path[0];  uc.dwUrlPathLength  = 2047;
         if (!WinHttpCrackUrl(widen(cur).c_str(), 0, 0, &uc)) return false;
+        // V-08: ftp:// also cracks "successfully", but WinHTTP would then
+        // send a plain HTTP request with an empty path. Only HTTP(S) is valid.
+        if (uc.nScheme != INTERNET_SCHEME_HTTP &&
+            uc.nScheme != INTERNET_SCHEME_HTTPS)
+            return false;
         host.resize(wcslen(host.c_str()));
-        path.resize(wcslen(path.c_str()));
-        if (path.empty()) path = L"/";
+        // V-08: WinHttpCrackUrl puts "?query" into lpszExtraInfo (which was
+        // NULL here), so the old request dropped ?Expires=...&Signature=...
+        // and signed image hosts answered 403. Build the request target from
+        // the raw URL via the shared splitter: path + query kept, fragment
+        // removed (a "#frag" must never reach the server).
+        const std::wstring target = widen(pecia_url::pathAndQueryNoFragment(cur));
+        if (target.empty()) return false;
 
         // AUTOMATIC_PROXY honours both the system proxy and WinINET's import,
         // the same way core/Updater.cpp and core/AiApiClient.cpp already do it.
         HINTERNET hs = WinHttpOpen(L"Pecia/1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                                    WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
         if (!hs) return false;
-        // Bounded timeouts keep a black-holed network from holding a worker
-        // indefinitely when export localization runs off the UI thread.
-        WinHttpSetTimeouts(hs, 15000, 15000, 20000, 20000);
-
         HINTERNET hc = WinHttpConnect(hs, host.c_str(), uc.nPort, 0);
-        HINTERNET hq = hc ? WinHttpOpenRequest(hc, L"GET", path.c_str(), nullptr,
+        HINTERNET hq = hc ? WinHttpOpenRequest(hc, L"GET", target.c_str(), nullptr,
                                                WINHTTP_NO_REFERER,
                                                WINHTTP_DEFAULT_ACCEPT_TYPES,
                                                // 安全标志取决于 scheme，不是端口：
@@ -258,6 +359,21 @@ bool http_get_once(const std::string& url, const std::string& dest)
                                                uc.nScheme == INTERNET_SCHEME_HTTPS
                                                    ? WINHTTP_FLAG_SECURE : 0)
                           : nullptr;
+        // WinHTTP auto-follows 3xx by default; disable it on the request handle
+        // (same as AiApiClient.cpp) so every hop goes through resolve_redirect()
+        // (scheme allowlist, path-only relative resolution, bounded hop count,
+        // no fragment on the wire). Fail closed if the option cannot be set.
+        DWORD disabledFeatures = WINHTTP_DISABLE_REDIRECTS;
+        if (!hq || !WinHttpSetOption(hq, WINHTTP_OPTION_DISABLE_FEATURE,
+                                     &disabledFeatures, sizeof(disabledFeatures))) {
+            if (hq) WinHttpCloseHandle(hq);
+            if (hc) WinHttpCloseHandle(hc);
+            WinHttpCloseHandle(hs);
+            return false;
+        }
+        // Short receive slice lets the read loop notice cancellation within
+        // about a second; idle time is still capped by kFetchIdleTimeoutMs.
+        WinHttpSetTimeouts(hq, 15000, 15000, 15000, kFetchReceiveSliceMs);
         DWORD status = 0;
         bool gotResponse = hq &&
             WinHttpSendRequest(hq, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
@@ -289,17 +405,28 @@ bool http_get_once(const std::string& url, const std::string& dest)
                 }
             }
         } else if (gotResponse && status >= 200 && status < 300) {
-            // Reject an announced oversized body before creating the file.
-            // A missing/lying length is still bounded by the read loop below.
-            DWORD contentLength = 0;
-            DWORD clSize = sizeof(contentLength);
+            // Content-Length is promised by RELEASE_CHECKLIST: a short body
+            // must never be committed as a complete image.
+            bool hasLength = false;
+            bool badLength = false;
+            long long declared = 0;
+            wchar_t clen[64];
+            DWORD clsz = sizeof(clen);
+            if (WinHttpQueryHeaders(hq, WINHTTP_QUERY_CONTENT_LENGTH,
+                                    WINHTTP_HEADER_NAME_BY_INDEX, clen, &clsz,
+                                    WINHTTP_NO_HEADER_INDEX)) {
+                size_t n = clsz / sizeof(wchar_t);
+                while (n > 0 && clen[n - 1] == L'\0') --n;
+                if (parseContentLength(std::wstring(clen, n), declared))
+                    hasLength = true;
+                else
+                    badLength = true;
+            } else if (GetLastError() != ERROR_WINHTTP_HEADER_NOT_FOUND) {
+                badLength = true;
+            }
             const bool announcedTooLarge =
-                WinHttpQueryHeaders(hq,
-                    WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
-                    WINHTTP_HEADER_NAME_BY_INDEX, &contentLength, &clSize,
-                    WINHTTP_NO_HEADER_INDEX) &&
-                contentLength > kMaxRemoteImageBytes;
-            HANDLE f = announcedTooLarge ? INVALID_HANDLE_VALUE
+                hasLength && declared > static_cast<long long>(kMaxRemoteImageBytes);
+            HANDLE f = (badLength || announcedTooLarge) ? INVALID_HANDLE_VALUE
                 : CreateFileW(widen(dest).c_str(), GENERIC_WRITE, 0, nullptr,
                               CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
             if (f != INVALID_HANDLE_VALUE) {
@@ -307,8 +434,20 @@ bool http_get_once(const std::string& url, const std::string& dest)
                 DWORD got = 0;
                 unsigned long long total = 0;
                 bool readOk = true;
+                bool cancelled = false;
+                ULONGLONG lastDataTick = GetTickCount64();
                 for (;;) {
+                    if (tlsFetchCancel && tlsFetchCancel->load()) {
+                        cancelled = true;
+                        readOk = false;
+                        break;
+                    }
+                    if (GetTickCount64() - lastDataTick > kFetchIdleTimeoutMs) {
+                        readOk = false;
+                        break;
+                    }
                     if (!WinHttpReadData(hq, buf, sizeof(buf), &got)) {
+                        if (tlsFetchCancel && tlsFetchCancel->load()) cancelled = true;
                         readOk = false;   // transport error/truncation
                         break;
                     }
@@ -324,10 +463,17 @@ bool http_get_once(const std::string& url, const std::string& dest)
                         break;
                     }
                     total += written;
+                    lastDataTick = GetTickCount64();
+                }
+                if (cancelled) {
+                    WinHttpCloseHandle(hq);
+                    hq = nullptr;   // drop the blocked request immediately
                 }
                 if (!FlushFileBuffers(f)) readOk = false;
                 if (!CloseHandle(f)) readOk = false;
-                ok = readOk && total > 0;
+                const bool complete = !hasLength ||
+                    total == static_cast<unsigned long long>(declared);
+                ok = readOk && total > 0 && complete;
                 if (!ok) DeleteFileW(widen(dest).c_str());
             }
         }
@@ -560,8 +706,10 @@ bool default_remote_fetch_impl(const std::string& url, const std::string& dest)
     // remove it before the next try, and on final failure, so a broken image
     // never gets copied into the export.
     for (int attempt = 0; attempt < 3; ++attempt) {
+        if (tlsFetchCancel && tlsFetchCancel->load()) break;
         if (attempt > 0) Sleep(300 * attempt);
         DeleteFileW(widen(dest).c_str());
+        if (tlsFetchCancel && tlsFetchCancel->load()) break;
         if (http_get_once(url, dest) && file_has_bytes(dest)) return true;
     }
     DeleteFileW(widen(dest).c_str());
@@ -899,6 +1047,7 @@ void localize_remote_images(std::string& html, const std::string& build_dir,
                             const std::shared_ptr<RemoteImageNameAllocator>& allocator)
 {
     if (build_dir.empty()) return;
+    FetchCancelGuard cancelGuard(cancelled);
     std::vector<RemoteImgRef> refs = collect_img_refs(html);
     if (refs.empty()) return;
 

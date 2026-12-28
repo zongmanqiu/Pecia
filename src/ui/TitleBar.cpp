@@ -513,7 +513,11 @@ int TitleBar::handle(int event) {
         if (m_pressed != BTN_NONE) {
             int btn = m_pressed;
             m_pressed = BTN_NONE;
-            if (btn == m_hover) doAction(btn);
+            // Re-hit-test at the release point: dragging off a caption button
+            // or a tab's close X and releasing there must cancel the action.
+            const int up = hitTest(Fl::event_x(), Fl::event_y());
+            m_hover = up;
+            if (up == btn) doAction(btn);
             redraw();
             return 1;
         }

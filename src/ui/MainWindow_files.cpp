@@ -270,6 +270,13 @@ void MainWindow::autoPreviewCb(void *data) {
 
 void MainWindow::openFile(const char *path) {
     if (!path || !*path) return;
+    // Own a copy of the path immediately: callers may hand us a pointer into
+    // a container (the side panel passes SideRow::path) and this function
+    // pumps events / saves prompts / rebuilds the side panel, freeing or
+    // reallocating that storage mid-flight (V-06). pathCopy stays alive for
+    // the whole call, including afterFileOpened().
+    const std::string pathCopy(path);
+    path = pathCopy.c_str();
 
     // Reuse an existing tab if the file is already open
     int existing = findTabByPath(path);
@@ -488,6 +495,11 @@ bool MainWindow::addFileAsNewTab(const char *path) {
 
 // The tail every successful open shares.
 void MainWindow::afterFileOpened(const char *path) {
+    // Same as openFile: keep our own copy across the UI work below
+    // (syncSidePanel()/refreshPreview() may pump events that rebuild the
+    // caller's storage - V-06).
+    const std::string pathCopy = path ? path : "";
+    path = pathCopy.c_str();
     // Add to recent files
     m_cfg->recentAdd(path);
     notifyRecentDocs(path);
@@ -627,15 +639,19 @@ bool MainWindow::detachExtraTabsToNewWindows() {
         delete t.doc;
     }
 
-    if (!launchedAll) return false;
-
-    // Switch to the (now only) remaining tab.
+    // Switch to the (now only) remaining tab. The active tab itself is
+    // never removed, but each removed tab that sat before it shifts it
+    // left by one in m_tabsList (old #15: clamping alone used to land on
+    // the wrong tab when tabs below active were removed).
     int newActive = active;
-    // After removal, the active tab's index may have shifted. Recompute
-    // by clamping to the new size.
+    for (int idx : allRemove) {
+        if (idx < active) --newActive;
+    }
     if (newActive >= (int)m_tabsList.size()) newActive = (int)m_tabsList.size() - 1;
     if (newActive < 0) newActive = 0;
     switchToTab(newActive);
+
+    if (!launchedAll) return false;   // a detached window failed to launch
 #else
     // Non-Windows: no ShellExecuteA, just close extra tabs (best-effort).
     (void)active;
@@ -962,6 +978,19 @@ bool MainWindow::restoreCrashDrafts()
     bool reusedBlank = false;
     bool failed = false;
     for (const auto &entry : recoverable) {
+        // V-30: reject an embedded-NUL draft BEFORE taking ownership or
+        // creating/reusing a tab. Previously the draft was re-saved under our
+        // pid first, so the original file was overwritten by us; the NUL check
+        // then skipped the tab without assigning a draft id, leaving the
+        // claimed file on disk with no tab, so every restart prompted again
+        // and handed out another blank tab.
+        if (entry.second.text.find('\0') != std::string::npos) {
+            // Never turn a length-delimited binary draft into a clean text
+            // document that could later be saved over its original file.
+            // Leave the original draft file untouched on disk.
+            opLog("draft recovery skipped: embedded NUL in %s", entry.second.id.c_str());
+            continue;
+        }
         pecia::DraftRecord claimed = entry.second;
         claimed.ownerPid = GetCurrentProcessId();
         claimed.ownerCreatedTime = pecia::DraftStore::currentProcessCreationTime();
@@ -993,14 +1022,6 @@ bool MainWindow::restoreCrashDrafts()
             }
         }
         if (index < 0) continue;
-        if (entry.second.text.find('\0') != std::string::npos) {
-            // Never turn a length-delimited binary draft into a clean text
-            // document that could later be saved over its original file.
-            opLog("draft recovery skipped: embedded NUL in %s", entry.second.id.c_str());
-            // Leave the freshly created/blank tab harmless; its draft id was
-            // never assigned, and the original draft file remains untouched.
-            continue;
-        }
         Tab &tab = m_tabsList[index];
         tab.draftId = entry.second.id;
         doc->setEncoding(entry.second.encoding);
@@ -1106,8 +1127,11 @@ bool MainWindow::doSave(int tabIndex) {
     if (doc->filePath()[0]) {
         Encoding enc = doc->encoding();
         if (!resolveLossyEncoding(doc, enc)) return false;
-        if (enc != doc->encoding()) doc->setEncoding(enc);
-        bool ok = doc->saveFile();
+        // The encoding is committed inside saveFile(path, enc) only when the
+        // write succeeds; setting it before the write let a failed save leave
+        // the document on the new encoding, so the next Ctrl+S would rewrite
+        // the original file with it without confirmation (V-29).
+        bool ok = doc->saveFile(doc->filePath(), enc);
         if (ok) {
             updateTabLabel(tabIndex);
             updateTitle();
@@ -1285,8 +1309,9 @@ bool MainWindow::doSaveAs(int tabIndex) {
             pfd->Release();
             return false;
         }
-        doc->setEncoding(chosenEnc);
-        ok = doc->saveFile(chosen.c_str());
+        // Same rule as doSave: the chosen encoding is committed only after
+        // saveFile(chosen, chosenEnc) actually succeeds (V-29).
+        ok = doc->saveFile(chosen.c_str(), chosenEnc);
         if (ok) {
             std::string dirBuf = chosen;
             const char *p = fl_filename_name(dirBuf.c_str());

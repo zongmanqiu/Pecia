@@ -85,12 +85,39 @@ static void test_hash_mixes_dimensions_separately()
     CHECK_EQ(h(a), h(a2));               // 等价键必须哈希相等
 }
 
+static void test_capacity_bound()
+{
+    // V-44: 超条目上限时清空重建，缓存大小有界且新值仍可命中。
+    pecia::TextWidthCache c(4, 1u << 20);
+    for (int i = 0; i < 4; ++i)
+        c.store("k" + std::to_string(i), 1, 12, (float)i);
+    CHECK_EQ(c.size(), static_cast<size_t>(4));
+    c.store("k4", 1, 12, 4.0f);
+    CHECK(c.size() <= static_cast<size_t>(4));
+    CHECK(c.size() >= static_cast<size_t>(1));
+    float w = -1.0f;
+    CHECK(c.lookup("k4", 1, 12, w));
+    CHECK_EQ(w, 4.0f);
+
+    // 估算字节超上限同样回退到清空重建。
+    pecia::TextWidthCache b(100, 128);
+    b.store(std::string(10, 'a'), 1, 12, 1.0f);
+    CHECK_EQ(b.size(), static_cast<size_t>(1));
+    CHECK(b.approx_bytes() <= static_cast<size_t>(128));
+    b.store(std::string(10, 'b'), 1, 12, 2.0f);
+    CHECK(b.size() <= static_cast<size_t>(1));
+    CHECK(b.approx_bytes() <= static_cast<size_t>(128));
+    CHECK(b.lookup(std::string(10, 'b'), 1, 12, w));
+    CHECK_EQ(w, 2.0f);
+}
+
 int main()
 {
     test_miss_then_hit();
     test_each_key_dimension_matters();
     test_clear();
     test_hash_mixes_dimensions_separately();
+    test_capacity_bound();
 
     int fails = test::failCount();
     printf("%d checks, %d failures\n", test::checkCount(), fails);

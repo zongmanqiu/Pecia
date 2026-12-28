@@ -17,6 +17,7 @@ static void test_basic_param() {
     CHECK_EQ((int)p.params.size(), 1);
     CHECK(strcmp(p.params[0].name.c_str(), "prefix") == 0);
     CHECK(strcmp(p.params[0].defValue.c_str(), "") == 0);
+    CHECK(!p.params[0].hasDefault);   // "--!param prefix:" has no default
     CHECK(strcmp(p.params[0].description.c_str(), "前缀") == 0);
 }
 
@@ -176,6 +177,7 @@ static void test_colon_in_unquoted_default_value() {
     CHECK_EQ((int)empty.params.size(), 1);
     if (!empty.params.empty()) {
         CHECK(empty.params[0].defValue.empty());
+        CHECK(empty.params[0].hasDefault);   // V-39: explicit empty default
         CHECK(empty.params[0].description == "regex");
     }
 }
@@ -259,6 +261,35 @@ static void test_pui_extra_language_override() {
     CHECK(strcmp(ja.params[0].description.c_str(), "桁数") == 0);
 }
 
+static void test_bom_script_header() {
+    // Old #21: script.save writes a UTF-8 BOM. The parser must strip it so
+    // the header is still recognised (previously line 1 looked like code and
+    // ended the header scan, dropping every --!param / --!pui line).
+    std::string script = "\xEF\xBB\xBF"
+        "--!param width=4: digits\n"
+        "--!pui.title = T\n"
+        "print(params.width)\n";
+    LuaParamSet p = luaParseParams(script, "en");
+    CHECK_EQ((int)p.params.size(), 1);
+    CHECK(strcmp(p.params[0].name.c_str(), "width") == 0);
+    CHECK(strcmp(p.params[0].defValue.c_str(), "4") == 0);
+    CHECK(strcmp(p.title.c_str(), "T") == 0);
+}
+
+static void test_duplicate_param_dedup() {
+    // Duplicate --!param declarations must not produce two identically named
+    // controls in the parameter dialog. Keep the first declaration.
+    LuaParamSet p = luaParseParams(
+        "--!param a=1: first\n"
+        "--!param a=2: second\n"
+        "--!param b: B\n");
+    CHECK_EQ((int)p.params.size(), 2);
+    CHECK(strcmp(p.params[0].name.c_str(), "a") == 0);
+    CHECK(strcmp(p.params[0].defValue.c_str(), "1") == 0);
+    CHECK(strcmp(p.params[0].description.c_str(), "first") == 0);
+    CHECK(strcmp(p.params[1].name.c_str(), "b") == 0);
+}
+
 static void run_all() {
     test_no_params();
     test_basic_param();
@@ -278,6 +309,8 @@ static void run_all() {
     test_pui_bilingual_resolution();
     test_crlf_line_endings();
     test_pui_extra_language_override();
+    test_bom_script_header();
+    test_duplicate_param_dedup();
 }
 
 int main() {

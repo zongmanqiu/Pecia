@@ -55,11 +55,16 @@ public:
     // 查找改在预览的渲染文本上执行。MainWindow 在进入/退出仅预览时注册或
     // 清空这个回调；回调返回 false 表示预览不支持（如分块大文档），此时
     // 照旧查编辑区。*found 为是否命中，*index/*total 供「序号/总数」显示。
+    // 切换回调同时重算按钮可用态：进入/退出仅预览发生在编辑锁置位之后。
     using preview_find_cb_t = std::function<bool(const char *needle, bool caseSensitive,
                                                  bool wholeWord, bool forward,
                                                  bool wrap, bool *found,
                                                  int *index, int *total)>;
-    void setPreviewFinder(preview_find_cb_t cb) { m_previewFind = std::move(cb); }
+    void setPreviewFinder(preview_find_cb_t cb) {
+        m_previewFind = std::move(cb);
+        updateButtonStates();
+        redraw();
+    }
     void setCloseCallback(std::function<void()> cb) { m_onClose = std::move(cb); }
     void setHighlightCallback(std::function<void(bool)> cb) { m_onHighlightChange = std::move(cb); }
 

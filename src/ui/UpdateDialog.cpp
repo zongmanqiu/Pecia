@@ -46,7 +46,7 @@ const int kGaugeH  = 18;
 
 template <typename T>
 struct Job {
-    std::shared_ptr<bool> alive;
+    std::shared_ptr<std::atomic<bool>> alive;
     UpdateDialog        *self;
     T                    payload;
 };
@@ -197,7 +197,7 @@ UpdateDialog::UpdateDialog(const Theme *theme, int uiFontSize, Config *cfg,
 
 UpdateDialog::~UpdateDialog() {
     // Any worker still running sees this and drops its payload.
-    *m_alive = false;
+    m_alive->store(false);
     if (m_downloadCancel) m_downloadCancel->store(true);
     // ViewWidget holds a raw MyContainer*, so it must die before the
     // shared_ptr container releases. Detach it from the group first (else the
@@ -227,7 +227,7 @@ void UpdateDialog::cbClose(Fl_Widget *, void *data) {
 }
 
 void UpdateDialog::requestClose() {
-    *m_alive = false;      // drop any in-flight worker result
+    m_alive->store(false);      // drop any in-flight worker result
     if (m_downloadCancel) m_downloadCancel->store(true);
     hide();
 }
@@ -410,7 +410,7 @@ void UpdateDialog::startCheck() {
     setBusy(true);
     setStatus(I18n::get("update.page.checking"));
 
-    std::shared_ptr<bool> alive = m_alive;
+    std::shared_ptr<std::atomic<bool>> alive = m_alive;
     // The worker body has its own catch-all; this one covers std::thread /
     // detach failing to start at all (rule: callbacks must never throw into
     // the FLTK event loop).
@@ -422,9 +422,9 @@ void UpdateDialog::startCheck() {
                 Fl::awake([](void *d) {
                     auto *j = static_cast<Job<UpdateCheckResult> *>(d);
                     try {
-                        if (*j->alive) j->self->applyCheckResult(j->payload);
+                        if (j->alive->load()) j->self->applyCheckResult(j->payload);
                     } catch (...) {
-                        if (*j->alive) j->self->finishFailure(
+                        if (j->alive->load()) j->self->finishFailure(
                             I18n::get("update.page.exception"));
                     }
                     delete j;
@@ -435,7 +435,7 @@ void UpdateDialog::startCheck() {
                 Fl::awake([](void *d) {
                     auto *j = static_cast<Job<std::string> *>(d);
                     try {
-                        if (*j->alive) j->self->finishFailure(j->payload);
+                        if (j->alive->load()) j->self->finishFailure(j->payload);
                     } catch (...) {
                         opLog("UpdateDialog: failure callback exception");
                     }
@@ -511,7 +511,7 @@ void UpdateDialog::startDownload() {
     setTransferMode(true);
     setProgress(0.0, I18n::get("update.downloading"));
 
-    std::shared_ptr<bool> alive = m_alive;
+    std::shared_ptr<std::atomic<bool>> alive = m_alive;
     auto cancel = std::make_shared<std::atomic<bool>>(false);
     m_downloadCancel = cancel;
     auto work = [this, alive, cancel, url, zipPath, exeDir]() {
@@ -520,7 +520,7 @@ void UpdateDialog::startDownload() {
             Fl::awake([](void *d) {
                 auto *j = static_cast<Job<std::string> *>(d);
                 try {
-                    if (*j->alive) j->self->finishFailure(j->payload);
+                    if (j->alive->load()) j->self->finishFailure(j->payload);
                 } catch (...) {
                     opLog("UpdateDialog: download failure callback exception");
                 }
@@ -544,7 +544,7 @@ void UpdateDialog::startDownload() {
                 Fl::awake([](void *d) {
                     auto *j = static_cast<Job<std::pair<long long, long long>> *>(d);
                     try {
-                        if (*j->alive) {
+                        if (j->alive->load()) {
                             const long long got = j->payload.first, all = j->payload.second;
                             char buf[96];
                             if (all > 0)
@@ -568,11 +568,11 @@ void UpdateDialog::startDownload() {
                 return;
             }
             if (!downloadFile(url, zipPath, progress, cancel.get())) {
-                if (cancel->load() || !*alive) removePartial();
+                if (cancel->load() || !alive->load()) removePartial();
                 fail(I18n::get("update.page.updatefailed"));
                 return;
             }
-            if (cancel->load() || !*alive) {
+            if (cancel->load() || !alive->load()) {
                 removePartial();
                 return;
             }
@@ -582,7 +582,7 @@ void UpdateDialog::startDownload() {
                 fail(I18n::get("update.page.updatefailed"));
                 return;
             }
-            if (cancel->load() || !*alive) {
+            if (cancel->load() || !alive->load()) {
                 std::error_code ec;
                 std::filesystem::remove(std::filesystem::u8path(batPath), ec);
                 std::filesystem::remove(std::filesystem::u8path(zipPath), ec);
@@ -599,7 +599,7 @@ void UpdateDialog::startDownload() {
                 auto *j = static_cast<Job<LaunchPayload> *>(d);
                 UpdateDialog *self = j->self;
                 const LaunchPayload paths = j->payload;
-                const bool stillThere = *j->alive;
+                const bool stillThere = j->alive->load();
                 delete j;
                 if (!stillThere) return;   // user closed the window mid-download
                 try {
@@ -664,20 +664,10 @@ void UpdateDialog::launchDownloadedUpdate(const std::string &batPath,
         applyInstallability(true);
         return;
     }
-    // Updater's void launchUpdater() cannot report failure. Perform the same
-    // ShellExecuteW here with an explicit result; on failure keep Pecia alive
-    // and retain both BAT and ZIP so the user can retry without downloading.
-    std::wstring wbat;
-    int n = MultiByteToWideChar(CP_UTF8, 0, batPath.c_str(),
-                                static_cast<int>(batPath.size()), nullptr, 0);
-    if (n > 0) {
-        wbat.resize(static_cast<size_t>(n));
-        MultiByteToWideChar(CP_UTF8, 0, batPath.c_str(),
-                            static_cast<int>(batPath.size()), &wbat[0], n);
-    }
-    HINSTANCE rc = wbat.empty() ? nullptr
-        : ShellExecuteW(nullptr, L"open", wbat.c_str(), nullptr, nullptr, SW_HIDE);
-    if (reinterpret_cast<INT_PTR>(rc) > 32) {
+    // Updater's void launchUpdater() cannot report failure. Use the explicit
+    // CreateProcess-based launcher (V-43) and keep Pecia alive on failure,
+    // retaining both BAT and ZIP so the user can retry without downloading.
+    if (launchUpdaterProcess(batPath)) {
         requestClose();
         std::exit(0);
     }

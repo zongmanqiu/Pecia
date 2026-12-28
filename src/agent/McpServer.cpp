@@ -55,10 +55,35 @@ bool isSupportedVersion(const std::string &v)
 // inside a protocol frame (measured requirement, g5 checklist item 5).
 // The payload is written in chunks: a size_t narrowed to a DWORD would
 // truncate a frame larger than 4 GiB mid-JSON.
+// V-38: runStdioLoop redirects CRT fd 1 to NUL so Lua's io.write cannot
+// pollute the protocol stream. _dup2 also updates GetStdHandle(STD_OUTPUT_
+// HANDLE), so writeFrame must keep the original handle saved beforehand.
+#if defined(_WIN32)
+static HANDLE g_mcpProtocolOut = nullptr;
+static int g_mcpProtocolFd = -1;   // dup of CRT fd 1 before redirecting to NUL
+#endif
+
 void writeFrame(const std::string &payload)
 {
 #if defined(_WIN32)
-    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
+    // V-38: a GUI-subsystem process may have a valid CRT stdout (fwrite path)
+    // but no Win32 STD_OUTPUT_HANDLE. Prefer the saved CRT fd so the protocol
+    // stream survives the fd 1 -> NUL redirect.
+    if (g_mcpProtocolFd >= 0) {
+        const char *p = payload.data();
+        size_t done = 0;
+        while (done < payload.size()) {
+            size_t want = payload.size() - done;
+            if (want > (size_t)(1u << 20)) want = (size_t)(1u << 20);   // 1 MiB per write
+            const int n = _write(g_mcpProtocolFd, p + done,
+                                 static_cast<unsigned int>(want));
+            if (n <= 0) break;
+            done += (size_t)n;
+        }
+        return;
+    }
+    HANDLE h = g_mcpProtocolOut ? g_mcpProtocolOut
+                                : GetStdHandle(STD_OUTPUT_HANDLE);
     if (h && h != INVALID_HANDLE_VALUE) {
         const char *p = payload.data();
         size_t done = 0;
@@ -168,12 +193,13 @@ private:
     void stripInitialBom(std::string &line)
     {
         if (!firstLine_) return;
-        firstLine_ = false;
         if (line.size() >= 3 &&
             (unsigned char)line[0] == 0xEF &&
             (unsigned char)line[1] == 0xBB &&
-            (unsigned char)line[2] == 0xBF)
+            (unsigned char)line[2] == 0xBF) {
             line.erase(0, 3);
+            firstLine_ = false;
+        }
     }
 
     bool refill()
@@ -673,7 +699,9 @@ std::string handleLine(const std::string &line, std::string *idOut = nullptr)
             "before writing scripts. Loop: read -> doc.apply_edit or write a "
             "script then lua.validate then lua.run/script.run -> verify with "
             "doc.get_text/doc.info. lua.run executes on a scratch copy, so an "
-            "erroring run changes nothing; it returns {verdict,output,result,"
+            "erroring run does not commit scratch edits; pecia.doc_* direct host "
+            "writes already applied stay applied (applied=true even on error); "
+            "it returns {verdict,output,result,"
             "error,line,truncated,applied}. Runs are headless by default: win:* "
             "dialogs are captured into output instead of blocking, and a "
             "runaway loop is cut off as a timeout error. Buffer-writing and exec "
@@ -953,6 +981,11 @@ int runFixtureRound()
          "\"code\":-32602"},
         // parse error: -32700, connection alive
         {"{oops", "\"code\":-32700"},
+        // raw invalid UTF-8 inside a JSON string must be a parse error,
+        // not written verbatim into a document by doc.apply_edit
+        {std::string("{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"tools/call\","
+                     "\"params\":{\"name\":\"echo\",\"arguments\":{\"text\":\"a")
+            + "\xFF\xFE" + "b\"}}}", "\"code\":-32700"},
         {std::string("{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"ping\",\"x\":\"a") + char(3) + "b\"}",
          "\"code\":-32700"},
         // lone id without method (response-shaped junk with id) -> -32600
@@ -1087,6 +1120,46 @@ int runFixtureRound()
             ++fails; std::fprintf(stderr, "FAIL invalid utf-8 frame: %s\n", berr.c_str());
         } else if (back.find("s") && back.find("s")->getString().size() != 8) {
             ++fails; std::fprintf(stderr, "FAIL invalid utf-8 not replaced\n");
+        }
+        // raw invalid UTF-8 on the wire must be rejected by parseString
+        const char *const kBadUtf8[] = {
+            "{\"s\":\"a\xFF\xFE\"}",
+            "{\"s\":\"\xC0\xAF\"}",
+            "{\"s\":\"\x80\"}",
+            "{\"s\":\"\xED\xA0\x80\"}",
+            "{\"s\":\"\xE0\x80\xAF\"}",
+            "{\"s\":\"\xF4\x90\x80\x80\"}",
+            "{\"s\":\"\xE4\xB8\"}"
+        };
+        for (const char *raw : kBadUtf8) {
+            if (jsonParse(raw, v, e)) {
+                ++fails; std::fprintf(stderr, "FAIL raw invalid utf-8 accepted\n");
+            }
+        }
+        if (!jsonParse("{\"s\":\"\xE4\xB8\xAD\xE6\x96\x87\"}", v, e) ||
+            !v.find("s") || v.find("s")->getString() != "\xE4\xB8\xAD\xE6\x96\x87") {
+            ++fails; std::fprintf(stderr, "FAIL valid utf-8 rejected\n");
+        }
+    }
+
+    // A BOM after leading blank lines must still be stripped from the first
+    // real frame: stripInitialBom must not spend firstLine_ on an empty line.
+    {
+        const std::string want = R"({"jsonrpc":"2.0","id":20,"method":"ping"})";
+        const std::string src = "\r\n\n\xEF\xBB\xBF" + want + "\n";
+        size_t at = 0;
+        LineReader reader([&src, &at](char *dst, size_t n) -> size_t {
+            const size_t left = src.size() - at;
+            const size_t got = left < n ? left : n;
+            std::memcpy(dst, src.data() + at, got);
+            at += got;
+            return got;
+        });
+        std::string line;
+        if (reader.next(line) != LineReader::Status::Line || line != want ||
+            handleLine(line).find("\"result\":{}") == std::string::npos) {
+            ++fails;
+            std::fprintf(stderr, "FAIL leading blank lines + BOM: [%s]\n", line.c_str());
         }
     }
 
@@ -1753,6 +1826,30 @@ void runStdioLoop()
 #if defined(_WIN32)
         _setmode(_fileno(stdin), _O_BINARY);
         _setmode(_fileno(stdout), _O_BINARY);
+        // V-38: stdout carries ONLY protocol frames. writeFrame() writes with
+        // WriteFile(GetStdHandle(STD_OUTPUT_HANDLE)); that Win32 handle is a
+        // separate table from the CRT's FILE*/file-descriptor layer. Redirect
+        // the CRT descriptor 1 to NUL, leaving STD_OUTPUT_HANDLE untouched,
+        // so Lua's io.write / io.stdout:write and any third-party printf go
+        // to the bit bucket instead of interleaving non-JSON bytes into the
+        // NDJSON stream.
+        std::fflush(stdout);
+        if (g_mcpProtocolFd < 0) {
+            g_mcpProtocolFd = _dup(_fileno(stdout));
+            if (g_mcpProtocolFd >= 0) _setmode(g_mcpProtocolFd, _O_BINARY);
+            g_mcpProtocolOut = GetStdHandle(STD_OUTPUT_HANDLE);
+        }
+        {
+            const int nulFd = _open("NUL", _O_WRONLY | _O_BINARY);
+            if (nulFd >= 0) {
+                const int stdoutFd = _fileno(stdout);
+                if (_dup2(nulFd, stdoutFd) != 0)
+                    opLog("mcp: could not redirect CRT stdout to NUL");
+                if (nulFd != stdoutFd) _close(nulFd);
+            } else {
+                opLog("mcp: could not open NUL for stdout isolation");
+            }
+        }
 #endif
         std::string line;
         LineReader reader(readStdinChunk);
@@ -1767,7 +1864,7 @@ void runStdioLoop()
             }
         }
         dispatcher.wait();
-        std::fprintf(stderr, "mcp: stdin closed, endpoint exiting\n");
+        opLog("mcp: stdin closed, endpoint exiting");
     } catch (const std::exception &e) {
         opLog("mcp: endpoint stopped: %s", e.what());
     } catch (...) {

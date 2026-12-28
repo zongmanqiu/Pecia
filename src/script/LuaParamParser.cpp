@@ -44,6 +44,20 @@ LuaParamSet luaParseParams(const std::string &script, const std::string &langCod
                            const std::vector<std::string> &knownLangs) {
     LuaParamSet out;
 
+    // Old #21: strip a UTF-8 BOM once at the entry point. Scripts written by
+    // script.save start with EF BB BF; without this the BOM stayed at the
+    // front of line 1, the header scanner saw 0xEF (not whitespace, not '-')
+    // and treated it as the first code line -> `break` -> every @name /
+    // --!param / --!pui declaration in the header vanished. Doing it here
+    // covers the UI path, the MCP path and any future caller uniformly.
+    std::string src = script;
+    if (src.size() >= 3 &&
+        (unsigned char)src[0] == 0xEF &&
+        (unsigned char)src[1] == 0xBB &&
+        (unsigned char)src[2] == 0xBF) {
+        src.erase(0, 3);
+    }
+
     // Language codes whose `--!pui.<code>` suffix is a localization
     // override. Always seed with the two base languages (en/zh-CN) so a
     // caller that passes no list still resolves them; the app appends the
@@ -71,10 +85,10 @@ LuaParamSet luaParseParams(const std::string &script, const std::string &langCod
     // Header area = consecutive comment lines from the top (blank lines
     // allowed); the first real code line ends the scan. The hard cap only
     // guards against pathological files - large declaration sets fit.
-    while (lineNo < 256 && lineStart <= script.size()) {
-            size_t nl = script.find('\n', lineStart);
-            size_t lineEnd = (nl == std::string::npos) ? script.size() : nl;
-            std::string line = script.substr(lineStart, lineEnd - lineStart);
+    while (lineNo < 256 && lineStart <= src.size()) {
+            size_t nl = src.find('\n', lineStart);
+            size_t lineEnd = (nl == std::string::npos) ? src.size() : nl;
+            std::string line = src.substr(lineStart, lineEnd - lineStart);
             // Drop a trailing CR so CRLF files (e.g. edited on Windows)
             // don't leak '\r' into parameter defaults / choices / text.
             // Without this, "--!param width=4\r\n" parses width as "4\r"
@@ -88,7 +102,7 @@ LuaParamSet luaParseParams(const std::string &script, const std::string &langCod
                 // Blank line: keep scanning. Code line: header is over.
                 if (p < line.size()) break;
                 ++lineNo;
-                lineStart = (nl == std::string::npos) ? script.size() + 1 : nl + 1;
+                lineStart = (nl == std::string::npos) ? src.size() + 1 : nl + 1;
                 continue;
             }
             // 上面的分支已保证这是 "--" 行注释开头；跳过这两个短横线。
@@ -131,7 +145,7 @@ LuaParamSet luaParseParams(const std::string &script, const std::string &langCod
                         }
                     }
                     ++lineNo;
-                    lineStart = (nl == std::string::npos) ? script.size() + 1 : nl + 1;
+                    lineStart = (nl == std::string::npos) ? src.size() + 1 : nl + 1;
                     continue;
                 }
 
@@ -149,12 +163,21 @@ LuaParamSet luaParseParams(const std::string &script, const std::string &langCod
                     LuaParam prm;
                     if (!isLuaIdent(name)) {
                         ++lineNo;
-                        lineStart = (nl == std::string::npos) ? script.size() + 1 : nl + 1;
+                        lineStart = (nl == std::string::npos) ? src.size() + 1 : nl + 1;
                         continue;
                     }
                     prm.name = name;
+                    bool dup = false;
+                    for (const LuaParam &e : out.params)
+                        if (e.name == name) { dup = true; break; }
+                    if (dup) {
+                        ++lineNo;
+                        lineStart = (nl == std::string::npos) ? src.size() + 1 : nl + 1;
+                        continue;
+                    }
 
                     if (p < line.size() && line[p] == '=') {
+                        prm.hasDefault = true;
                         ++p;
                         const size_t dvStart = p;
                         // A colon belongs to the default unless it is the
@@ -244,7 +267,7 @@ LuaParamSet luaParseParams(const std::string &script, const std::string &langCod
                 }
 
             ++lineNo;
-            lineStart = (nl == std::string::npos) ? script.size() + 1 : nl + 1;
+            lineStart = (nl == std::string::npos) ? src.size() + 1 : nl + 1;
         }
     }
 

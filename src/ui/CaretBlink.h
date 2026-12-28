@@ -23,6 +23,8 @@
 #include <FL/Fl.H>
 #include <FL/Fl_Widget.H>
 
+#include "core/OpLog.h"
+
 #include <cstddef>
 #include <vector>
 
@@ -54,9 +56,9 @@ inline void onTick(void *) {
         for (Fl_Widget *w : widgets)
             if (w && w->visible_r() && Fl::focus() == w) w->redraw();
     } catch (...) {
-#if defined(_WIN32)
-        OutputDebugStringW(L"Pecia: CaretBlink::onTick unknown exception\n");
-#endif
+        // Record into the ops log (old #17): debugger output only was lost
+        // for anyone reproducing a bug from a log file.
+        opLog("CaretBlink::onTick: unknown exception");
     }
     // Keep the timer alive even after an exception; never let it escape into
     // FLTK's event loop (red line #6).

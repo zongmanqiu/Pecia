@@ -8,7 +8,18 @@
 #include "editor/Editor.h"
 #include "core/SettingsProvider.h"
 
+#include <FL/Fl.H>
+#include <FL/Fl_Input.H>
 #include <FL/Fl_Text_Buffer.H>
+#include <FL/Fl_Text_Editor.H>
+
+// Target CMakeLists is out of scope for this change set; include the two
+// production TUs directly so these assertions exercise FindReplace/SearchCore
+// rather than a reimplementation of their search semantics.
+#include "../src/core/SearchCore.cpp"
+#include "../src/ui/FindReplace.cpp"
+
+int gBarH = 32;   // normally defined by ui/Layout.cpp, not linked here
 
 #include <algorithm>
 #include <chrono>
@@ -321,6 +332,60 @@ static void test_style_buffer_tracks_every_edit_path()
     destroyEditor(ed);
 }
 
+struct ShiftTabModifyCapture {
+    Editor *ed = nullptr;
+};
+
+static void shiftTabModifyCallback(int pos, int nInserted, int nDeleted,
+                                   int, const char *, void *arg)
+{
+    auto *capture = static_cast<ShiftTabModifyCapture *>(arg);
+    // MainWindow::cbModify returns early during the Shift+Tab dedent loop.
+    if (capture->ed->isShiftTab()) return;
+    capture->ed->syncLineHighlightBuffer(pos, nInserted, nDeleted);
+}
+
+class ShiftTabTestEditor : public Editor {
+public:
+    using Editor::Editor;
+    using Editor::handle;
+};
+
+static void test_shift_tab_clears_stale_find_all_ranges()
+{
+    StyleTestSettings settings;
+    settings.tabWidth = 4;
+    auto *ed = new ShiftTabTestEditor(0, 0, 400, 200, &settings);
+    Fl_Text_Buffer *buf = new Fl_Text_Buffer(64);
+    buf->text("    cat category");
+    ed->buffer(buf);
+    ed->setLineHighlight(true);
+    MatchHighlight h;
+    CHECK(h.highlightAll(ed, "cat", 3, false));
+    CHECK(ed->hasMatchRanges());
+    CHECK_EQ(ed->debugStyleLength(), buf->length());
+
+    ShiftTabModifyCapture capture{ed};
+    buf->add_modify_callback(shiftTabModifyCallback, &capture);
+    const int savedKey = Fl::e_keysym;
+    const int savedState = Fl::e_state;
+    Fl::e_keysym = FL_Tab;
+    Fl::e_state = FL_SHIFT;
+    ed->insert_position(4);
+    const int handled = ed->handle(FL_KEYBOARD);
+    Fl::e_keysym = savedKey;
+    Fl::e_state = savedState;
+    buf->remove_modify_callback(shiftTabModifyCallback, &capture);
+
+    CHECK_EQ(handled, 1);
+    CHECK_EQ(buf->length(), 12);
+    CHECK(!ed->hasMatchRanges());
+    CHECK_EQ(ed->debugStyleLength(), buf->length());
+    const char *s = ed->debugStyleString();
+    for (int i = 0; i < buf->length(); ++i) CHECK(s[i] != 'D');
+    destroyEditor(ed);
+}
+
 static void test_cursor_style_work_is_localized()
 {
     Editor *ed = makeEditor(sizedText(2u << 20).c_str());
@@ -334,6 +399,77 @@ static void test_cursor_style_work_is_localized()
     std::fprintf(stderr, "cursor style work: fill=%llu copy=%llu scan=%llu\n",
                  work.filledBytes, work.copiedBytes, work.scannedBytes);
     CHECK(work.filledBytes + work.copiedBytes + work.scannedBytes <= 8 * 1024);
+    destroyEditor(ed);
+}
+
+static FindReplace *makeFindReplace(Editor *ed, const char *find,
+                                    const char *repl = "")
+{
+    auto *fr = new FindReplace(0, 0, 800, 64);
+    fr->setEditor(ed);
+    Fl_Input *inputs[2] = { nullptr, nullptr };
+    int n = 0;
+    for (int i = 0; i < fr->children() && n < 2; ++i) {
+        if (auto *in = dynamic_cast<Fl_Input *>(fr->child(i)))
+            if (!dynamic_cast<CenteredOutput *>(in))
+                inputs[n++] = in;
+    }
+    CHECK_EQ(n, 2);
+    inputs[0]->value(find);
+    inputs[1]->value(repl);
+    return fr;
+}
+
+// P1: replaceAll must use the same Unicode case folding as findNext /
+// countMatches / highlightAll (FLTK fl_tolower), not the ASCII-only raw scan.
+static void test_replace_all_matches_unicode_case_folding()
+{
+    {
+        Editor *ed = makeEditor("caf\xC3\x89 caf\xC3\xA9");
+        MatchHighlight h;
+        CHECK(h.highlightAll(ed, "caf\xC3\xA9", 5, false, false));
+        CHECK_EQ((int)h.ranges().size(), 2);
+        h.clear(ed);
+        FindReplace *fr = makeFindReplace(ed, "caf\xC3\xA9", "X");
+        fr->replaceAll();
+        CHECK_EQ(std::string(ed->buffer()->text()), std::string("X X"));
+        delete fr;
+        destroyEditor(ed);
+    }
+    {
+        Editor *ed = makeEditor("\xD0\x9F\xD0\xA0\xD0\x98\xD0\x92\xD0\x95\xD0\xA2"
+                                " \xD0\xBF\xD1\x80\xD0\xB8\xD0\xB2\xD0\xB5\xD1\x82");
+        const char *needle = "\xD0\xBF\xD1\x80\xD0\xB8\xD0\xB2\xD0\xB5\xD1\x82";
+        MatchHighlight h;
+        CHECK(h.highlightAll(ed, needle, (int)std::strlen(needle), false, false));
+        CHECK_EQ((int)h.ranges().size(), 2);
+        h.clear(ed);
+        FindReplace *fr = makeFindReplace(ed, needle, "X");
+        fr->replaceAll();
+        CHECK_EQ(std::string(ed->buffer()->text()), std::string("X X"));
+        delete fr;
+        destroyEditor(ed);
+    }
+}
+
+// P2: findPrev leaves cursor at the match start with the match selected;
+// the following findNext must advance from the selection end, not re-match it.
+static void test_prev_then_next_advances_past_current_match()
+{
+    Editor *ed = makeEditor("cat dog cat bird cat");
+    FindReplace *fr = makeFindReplace(ed, "cat");
+    ed->insert_position(5);
+    fr->findPrev();
+    int s = -1, e = -1;
+    CHECK(ed->buffer()->selection_position(&s, &e));
+    CHECK_EQ(s, 0);
+    CHECK_EQ(e, 3);
+    CHECK_EQ(ed->insert_position(), 0);
+    fr->findNext();
+    CHECK(ed->buffer()->selection_position(&s, &e));
+    CHECK_EQ(s, 8);
+    CHECK_EQ(e, 11);
+    delete fr;
     destroyEditor(ed);
 }
 
@@ -407,8 +543,11 @@ int main() {
     test_clear_restores_styles();
     test_incremental_edit_preserves_styles();
     test_style_buffer_tracks_every_edit_path();
+    test_shift_tab_clears_stale_find_all_ranges();
     test_cursor_style_work_is_localized();
     test_edit_style_work_is_localized();
+    test_replace_all_matches_unicode_case_folding();
+    test_prev_then_next_advances_past_current_match();
     int fails = test::failCount();
     std::fprintf(stderr, "%d checks, %d failures\n",
                  test::checkCount(), fails);

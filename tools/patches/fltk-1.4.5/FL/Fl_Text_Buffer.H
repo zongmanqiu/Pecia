@@ -884,6 +884,8 @@ protected:
   char mCanUndo;                  /**< if this buffer is used for attributes, it must
                                         not do any undo calls */
   int mUndoGrouping;              /**< PATCHED by Pecia: undo transaction nesting counter */
+  int mUndoGroupSeq;              /**< PATCHED by Pecia: monotonic undo transaction id sequence */
+  int mCurGroupId;                /**< PATCHED by Pecia: active transaction id (0 outside) */
   int mPreferredGapSize;          /**< the default allocation for the text gap is 1024
                                        bytes and should only be increased if frequent
                                        and large changes in buffer size are expected */

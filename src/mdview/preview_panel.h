@@ -81,6 +81,8 @@ public:
     // 主线程定时器驱动：取回后台渲染结果
     static void timerCb(void *data);
     void pump();
+    // 远程图片完成/失败后的去抖重排（保留滚动位置与选区）
+    static void remoteReflowTimerCb(void *data);
 
 private:
     void applyResult(const std::string &html, std::vector<PreviewHeading> headings,
@@ -118,6 +120,7 @@ private:
 
     std::thread m_worker;               // 常驻后台线程
     bool        m_pumpArmed = false;    // pump 定时器已挂起
+    bool        m_remoteReflowArmed = false;   // 远程图去抖重排定时器已挂起
 };
 
 // ----------------------------------------------------------------------------

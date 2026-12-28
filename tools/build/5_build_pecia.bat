@@ -5,7 +5,7 @@ REM ----------------------------------------------------------------------------
 REM Steps (the [n/7] labels match full.bat's overall pipeline):
 REM   [0/7] re-apply patches (3_patch.bat) so .thirdparty/ is up to date
 REM   [4/7] build the 2 Rust FFIs (delegates to 4_build_rust.bat)
-REM   [5/7] build FLTK if its lib is missing / older than our patches
+REM   [5/7] build FLTK if its lib is missing / older than any patch file (UTC ticks)
 REM   [6/7] configure + build Pecia (NMake, incremental) -> build/*.exe
 REM   [7/7] ctest - a real GATE: any failing test returns exit code 1
 REM
@@ -38,8 +38,8 @@ echo.
 REM ---- 0a. line endings: make the working tree match .gitattributes ----
 REM core.autocrlf only touches files git checks out/commits. Files written
 REM straight to disk (by an AI assistant or any editor) can carry the wrong
-EOL, which floods file-level diffs and hides real edits. Normalize before
-building. Non-fatal: a missing Python must never block compilation.
+REM EOL, which floods file-level diffs and hides real edits. Normalize before
+REM building. Non-fatal: a missing Python must never block compilation.
 where python >nul 2>&1
 if %ERRORLEVEL% equ 0 (
     python "%SCRIPT_DIR%normalize_eol.py" --fix --quiet >nul 2>&1
@@ -101,13 +101,13 @@ if "%PECIA_SKIP_PATCH%"=="1" (
 echo.
 
 REM ---- 2. Rust FFI: delegate to 4_build_rust.bat -----------------------------
-REM Step 4 owns the whole Rust side (cargo fetch + cargo build --release of both
-REM FFI crates). Delegating keeps the "how to build Rust" knowledge in one place
-REM instead of duplicating the timestamp/skip logic here.
+REM Step 4 owns the whole Rust side (patch sync + cargo fetch + cargo build).
+REM 3_patch.bat has already run above, so tell 4_build_rust.bat not to repeat it.
 if "%PECIA_SKIP_RUST%"=="1" (
     echo [4/7] Rust FFI - tiao guo ^(full.bat yi zhi xing^)
 ) else (
     set "PECIA_CHAINED=1"
+    set "PECIA_SKIP_PATCH=1"
     call "%SCRIPT_DIR%4_build_rust.bat"
     if !ERRORLEVEL! neq 0 (
         echo   [4/7] [ERROR] 4_build_rust.bat shi bai
@@ -118,12 +118,13 @@ if "%PECIA_SKIP_RUST%"=="1" (
 )
 echo.
 
-REM ---- 3. FLTK: rebuild if missing or patches are newer ----------------------
+REM ---- 3. FLTK: rebuild if missing or patches are newer (UTC ticks) ----------
 echo [5/7] jian cha FLTK...
 set "FLTK_SRC=%THIRDPARTY%\fltk-1.4.5"
 set "FLTK_BUILD=%FLTK_SRC%\build"
 set "FLTK_LIB=%FLTK_BUILD%\lib\fltk.lib"
 if not exist "%FLTK_LIB%" set "FLTK_LIB=%FLTK_BUILD%\lib\Release\fltk.lib"
+set "FLTK_PATCH_SRC=%PATCHES%\fltk-1.4.5"
 
 if not exist "%FLTK_SRC%" (
     echo   [ERROR] .thirdparty/fltk-1.4.5 bu cun zai - qing xian yun xing 2_download.bat
@@ -134,11 +135,12 @@ if not exist "%FLTK_SRC%" (
 if not exist "%FLTK_LIB%" (
     set "FLTK_NEED=1"
 ) else (
-    set "FLTK_NEED=0"
-    set "FLTK_TS="
-    for %%A in ("%FLTK_LIB%") do set "FLTK_TS=%%~tA"
-    for %%f in ("%PATCHES%\fltk-1.4.5\FL\*" "%PATCHES%\fltk-1.4.5\src\*") do (
-        if "%%~tf" gtr "!FLTK_TS!" set "FLTK_NEED=1"
+    REM Numeric UTC ticks comparison: FOR timestamp strings are locale-dependent (V-49),
+    REM so string gtr silently misses rebuilds under e.g. en-US M/d/yyyy.
+    REM Fail closed: if PowerShell fails to answer, treat the lib as stale.
+    set "FLTK_NEED=1"
+    for /f "usebackq delims=" %%T in (`powershell -NoProfile -ExecutionPolicy Bypass -Command "$lib=(Get-Item -LiteralPath $env:FLTK_LIB).LastWriteTimeUtc.Ticks; $newest=[long]0; foreach ($p in (Get-ChildItem -LiteralPath $env:FLTK_PATCH_SRC -Recurse -File)) { $t=$p.LastWriteTimeUtc.Ticks; if ($t -gt $newest) { $newest=$t } }; if ($newest -gt $lib) { '1' } else { '0' }"`) do (
+        if "%%T"=="0" set "FLTK_NEED=0"
     )
     REM 2026-10-23: check the OUTPUT, not only timestamps.
     REM   Fl_Menu.cxx calls peciaMenuShadowShown/Hidden and supplies an empty
@@ -276,9 +278,21 @@ REM that include a changed .h. Do NOT reintroduce the old "delete every object"
 REM guard here: it turned every header edit into a full rebuild.
 
 echo   bian yi Release...
-cmake --build .
-if !ERRORLEVEL! neq 0 (
+set "BUILD_LOG=%PROJECT_ROOT%\temp\pecia_build.log"
+if not exist "%PROJECT_ROOT%\temp" mkdir "%PROJECT_ROOT%\temp" 2>nul
+cmake --build . > "%BUILD_LOG%" 2>&1
+set "BUILD_RC=!ERRORLEVEL!"
+type "%BUILD_LOG%"
+if !BUILD_RC! neq 0 (
     echo   [ERROR] bian yi shi bai
+    if not "!PECIA_CHAINED!"=="1" if not "!PECIA_NO_PAUSE!"=="1" pause
+    exit /b 1
+)
+REM [6/7] link gate (V-51): /FORCE:MULTIPLE is limited to the two Rust
+REM staticlibs. Fail if any LNK4006 involves a first-party .obj or another lib.
+powershell -NoProfile -ExecutionPolicy Bypass -File "%SCRIPT_DIR%check_link_duplicates.ps1" -Log "!BUILD_LOG!"
+if !ERRORLEVEL! neq 0 (
+    echo   [ERROR] LNK4006 check failed - unexpected duplicate symbol definitions
     if not "!PECIA_CHAINED!"=="1" if not "!PECIA_NO_PAUSE!"=="1" pause
     exit /b 1
 )

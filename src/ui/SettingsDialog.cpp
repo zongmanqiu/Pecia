@@ -27,6 +27,7 @@
 #include <string>
 #include <vector>
 #include <cctype>
+#include <cstdlib>
 #include <shlobj.h>    // SHChangeNotify
 
 #if defined(_WIN32)
@@ -64,7 +65,35 @@ static const int kAssocExtCount = sizeof(kAssocExts) / sizeof(kAssocExts[0]);
 // userinfo, fragments and non-HTTP schemes are still rejected below before
 // the consent prompt.
 
-static bool aiEndpointNeedsHttpWarning(const std::string &url) {
+// Normalize whitespace the same way the save path does, so the HTTP warning,
+// the accepted-endpoint cache and the stored value all use one canonical URL.
+// Leading spaces previously bypassed the "http://" prefix check.
+static std::string trimAiEndpoint(const char *s) {
+    std::string v = s ? s : "";
+    size_t first = 0;
+    while (first < v.size() && (v[first] == ' ' || v[first] == '\t')) ++first;
+    size_t last = v.size();
+    while (last > first && (v[last - 1] == ' ' || v[last - 1] == '\t')) --last;
+    return v.substr(first, last - first);
+}
+
+// Bounded decimal parse for the integer fields. atoi() on an out-of-range
+// string is undefined behaviour (MSVC clamps to INT_MAX); that value then
+// reaches the long-line marker and makes its column * char-width painter
+// overflow. strtol saturates at LONG_MIN/LONG_MAX, both outside these ranges,
+// so the comparisons below turn every oversized input into the bound.
+static int parseBoundedInt(const char *s, int lo, int hi) {
+    if (!s || !*s) return lo;
+    char *end = nullptr;
+    const long v = std::strtol(s, &end, 10);
+    if (end == s) return lo;
+    if (v < lo) return lo;
+    if (v > hi) return hi;
+    return static_cast<int>(v);
+}
+
+static bool aiEndpointNeedsHttpWarning(const std::string &rawUrl) {
+    const std::string url = trimAiEndpoint(rawUrl.c_str());
     if (url.size() < 7) return false;
     std::string scheme = url.substr(0, 7);
     for (char &c : scheme)
@@ -954,7 +983,7 @@ void SettingsDialog::loadFrom(const Config &cfg) {
     cfg.getAiEndpoint(aiBuf, sizeof(aiBuf), "");
     m_aiEndpoint->value(aiBuf);
     m_aiHttpAcceptedEndpoint = aiEndpointNeedsHttpWarning(aiBuf)
-        ? aiBuf : "";
+        ? trimAiEndpoint(aiBuf) : "";
     cfg.getAiModel(aiBuf, sizeof(aiBuf), "");
     m_aiModel->value(aiBuf);
     cfg.getAiKey(aiBuf, sizeof(aiBuf), "");
@@ -966,8 +995,8 @@ void SettingsDialog::loadFrom(const Config &cfg) {
 }
 
 bool SettingsDialog::confirmAiHttpIfNeeded() {
-    const std::string ep = m_aiEndpoint && m_aiEndpoint->value()
-        ? m_aiEndpoint->value() : "";
+    const std::string ep = trimAiEndpoint(
+        m_aiEndpoint && m_aiEndpoint->value() ? m_aiEndpoint->value() : "");
     if (!aiEndpointNeedsHttpWarning(ep)) return true;
     if (m_aiHttpAcceptedEndpoint == ep) return true;
     if (ui::g_smokeMode) {
@@ -1150,8 +1179,10 @@ bool SettingsDialog::saveTo(Config &cfg) {
         changed = true;
     }
 
-    int ll = atoi(m_longLineInput->value());
-    if (ll < 0) ll = 0;
+    // Upper bound matches Config::validateKey("long_line_marker", 0, 0, 999):
+    // a larger value would be repaired on the next startup and can overflow
+    // the editor's column * char-width painter in the meantime.
+    int ll = parseBoundedInt(m_longLineInput->value(), 0, 999);
     if (cfg.getLongLineMarker() != ll) {
         cfg.setLongLineMarker(ll);
         changed = true;
@@ -1160,25 +1191,17 @@ bool SettingsDialog::saveTo(Config &cfg) {
     // m040: hand-typed endpoint/model/key are trimmed the way the old AI
     // dialog trimmed them - a trailing space in a URL is a silent 404.
     {
-        auto trim = [](const char *s) -> std::string {
-            std::string v = s ? s : "";
-            size_t i = 0;
-            while (i < v.size() && (v[i] == ' ' || v[i] == '\t')) ++i;
-            v = v.substr(i);
-            while (!v.empty() && (v.back() == ' ' || v.back() == '\t')) v.pop_back();
-            return v;
-        };
         char aiCur[512];
-        const std::string ep = trim(m_aiEndpoint->value());
+        const std::string ep = trimAiEndpoint(m_aiEndpoint->value());
         cfg.getAiEndpoint(aiCur, sizeof(aiCur), "");
         if (ep != aiCur) {
             cfg.setAiEndpoint(ep.c_str());
             changed = true;
         }
-        const std::string md = trim(m_aiModel->value());
+        const std::string md = trimAiEndpoint(m_aiModel->value());
         cfg.getAiModel(aiCur, sizeof(aiCur), "");
         if (md != aiCur) { cfg.setAiModel(md.c_str()); changed = true; }
-        const std::string ky = trim(m_aiKey->value());
+        const std::string ky = trimAiEndpoint(m_aiKey->value());
         cfg.getAiKey(aiCur, sizeof(aiCur), "");
         if (ky != aiCur) { cfg.setAiKey(ky.c_str()); changed = true; }
 
@@ -1186,7 +1209,9 @@ bool SettingsDialog::saveTo(Config &cfg) {
         // clamps to the minimum; a huge number clamps to the maximum. A
         // blank field stays blank-on-reload only if unchanged, so normalize
         // always (same policy as the tab-width normalization above).
-        int ctx = atoi(m_aiContext->value());
+        int ctx = parseBoundedInt(m_aiContext->value(),
+                                  Config::kMinAiContextTurns,
+                                  Config::kMaxAiContextTurns);
         int curCtx = cfg.getAiContextTurns();
         int clamped = ctx < Config::kMinAiContextTurns ? Config::kMinAiContextTurns
                     : ctx > Config::kMaxAiContextTurns ? Config::kMaxAiContextTurns
@@ -1540,6 +1565,21 @@ void SettingsDialog::openExtensionsForTest() {
 }
 
 void SettingsDialog::showPage(int i) {
+    // Keyboard focus must not stay on a control of a page that is about to
+    // be hidden: FLTK still delivers FL_KEYBOARD to it, so the user would
+    // silently edit a hidden setting that OK then persists. Move the focus
+    // to the switcher when it currently sits inside another page.
+    Fl_Widget *focused = Fl::focus();
+    bool onHiddenPage = false;
+    for (Fl_Widget *p = focused; p && !onHiddenPage; p = p->parent()) {
+        for (size_t k = 0; k < m_pages.size(); ++k) {
+            if (p == m_pages[k] && (int)k != i) {
+                onHiddenPage = true;
+                break;
+            }
+        }
+    }
+    if (onHiddenPage && m_nav) Fl::focus(m_nav);
     for (size_t k = 0; k < m_pages.size(); ++k) {
         Fl_Group *pg = m_pages[k];
         if (!pg) continue;

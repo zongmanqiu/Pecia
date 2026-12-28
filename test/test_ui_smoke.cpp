@@ -27,6 +27,7 @@
 #include "ui/SettingsDialog.h"
 #include "ui/SettingsNav.h"   // m040 S3: the page gate drives the switcher itself
 #include "ui/ConfirmDialog.h"
+#include "ui/ScriptDialogs.h"
 #include "ui/ParamDialog.h"
 #include "ui/FontDialog.h"
 #include "ui/ShortcutDialog.h"
@@ -319,6 +320,36 @@ void runOpenTest() {
 // would drive, but without showing/blocking the dialogs (UiSmokeAccess is a
 // test friend). Uses an isolated temp Config so the real settings.ini is never
 // touched.
+static void test_prompt_dialog_ok_shortcut() {
+    Config cfg;
+    cfg.setShortcut("win.button.ok", "Ctrl+Enter");
+    cfg.saveAll();
+    shortcutCore_resetDialogOkCache();
+    {
+        Theme theme;
+        PromptDialog dlg("prompt-ok", "label", "", &theme, 16);
+        Fl_Widget *w = &dlg;
+        Fl::e_keysym = FL_Enter;
+        Fl::e_state = FL_CTRL;
+        CHECK(w->handle(FL_KEYDOWN) == 1);
+        CHECK(dlg.ok());
+    }
+    cfg.setShortcut("win.button.ok", "");
+    cfg.saveAll();
+    shortcutCore_resetDialogOkCache();
+    {
+        Theme theme;
+        PromptDialog dlg("prompt-no-ok", "label", "", &theme, 16);
+        Fl_Widget *w = &dlg;
+        Fl::e_keysym = FL_Enter;
+        Fl::e_state = FL_CTRL;
+        CHECK(w->handle(FL_KEYDOWN) != 1);
+        CHECK(!dlg.ok());
+    }
+    Fl::e_keysym = 0;
+    Fl::e_state = 0;
+}
+
 void runDataFlowTest() {
     const std::filesystem::path configDir = testConfigDir();
     {
@@ -645,6 +676,7 @@ void runDataFlowTest() {
     // The CHECKs above are this section's assertions; no trailing placeholder.
     (void)0;
     }
+    test_prompt_dialog_ok_shortcut();
     removeTestDir(configDir);
 }
 

@@ -27,16 +27,12 @@ I18n::Entry I18n::s_entries[I18N_MAX_ENTRIES];
 int        I18n::s_count = 0;
 char       I18n::s_code[16] = "en";
 
-// Trim leading/trailing whitespace in place. Returns the new start pointer.
-static char *trim(char *s) {
-    while (*s && (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n')) ++s;
-    if (*s == 0) return s;
-    char *end = s + strlen(s) - 1;
-    while (end > s && (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n')) {
-        *end = 0;
-        --end;
-    }
-    return s;
+// Trim leading/trailing whitespace. Returns a copy without the outer run.
+static std::string trim(const std::string &s) {
+    const size_t b = s.find_first_not_of(" \t\r\n");
+    if (b == std::string::npos) return std::string();
+    const size_t e = s.find_last_not_of(" \t\r\n");
+    return s.substr(b, e - b + 1);
 }
 
 // Validate the small conversion subset used by language files. Positional
@@ -248,55 +244,84 @@ bool I18n::load(const char *code) {
     clear();
     fl_strlcpy(s_code, code, sizeof(s_code));
 
-    char line[I18N_MAX_LEN + 64];
-    bool firstLine = true;
-    while (fgets(line, sizeof(line), fp)) {
-        // Strip a UTF-8 BOM if present (some editors add one; the BOM
-        // bytes would otherwise corrupt the first key's lookup).
-        if (firstLine) {
-            unsigned char *u = (unsigned char *)line;
-            if (u[0] == 0xEF && u[1] == 0xBB && u[2] == 0xBF)
-                memmove(line, line + 3, strlen(line + 3) + 1);
-            firstLine = false;
-        }
+    // V-33: read the whole file and parse whole lines / values as
+    // std::string. The old fixed fgets() line buffer (320 bytes) split long
+    // translations in two, and the fixed 256-byte value buffer silently cut
+    // them at 255 bytes - even in the middle of a UTF-8 sequence (hi/ja/ru
+    // "confirm.largefile.msg", "draft.recover.msg", ...).
+    std::string text;
+    {
+        char chunk[4096];
+        size_t got = 0;
+        while ((got = fread(chunk, 1, sizeof(chunk), fp)) > 0)
+            text.append(chunk, got);
+    }
+    fclose(fp);
+
+    // Strip a UTF-8 BOM if present (some editors add one; the BOM bytes
+    // would otherwise corrupt the first key's lookup).
+    if (text.size() >= 3 && static_cast<unsigned char>(text[0]) == 0xEF &&
+        static_cast<unsigned char>(text[1]) == 0xBB &&
+        static_cast<unsigned char>(text[2]) == 0xBF) {
+        text.erase(0, 3);
+    }
+
+    size_t pos = 0;
+    while (pos <= text.size()) {
+        const size_t nl = text.find('\n', pos);
+        std::string line = (nl == std::string::npos)
+                               ? text.substr(pos)
+                               : text.substr(pos, nl - pos);
+        if (nl == std::string::npos) pos = text.size() + 1;
+        else pos = nl + 1;
+
         // Skip comments and section markers
-        char *p = trim(line);
-        if (*p == 0 || *p == '#' || *p == '[') continue;
+        const std::string p = trim(line);
+        if (p.empty() || p[0] == '#' || p[0] == '[') continue;
 
         // Split at first '='
-        char *eq = strchr(p, '=');
-        if (!eq) continue;
-        *eq = 0;
-        char *key = trim(p);
-        char *val = trim(eq + 1);
+        const size_t eq = p.find('=');
+        if (eq == std::string::npos) continue;
+        const std::string key = trim(p.substr(0, eq));
+        const std::string valRaw = trim(p.substr(eq + 1));
 
         // Unescape the literal 2-char sequence \n into a real newline so
         // multi-line dialog messages can be stored in one key=value line.
         // No other escape sequences are interpreted.
-        {
-            char *src = val, *dst = val;
-            while (*src) {
-                if (src[0] == '\\' && src[1] == 'n') { *dst++ = '\n'; src += 2; }
-                else *dst++ = *src++;
+        std::string val;
+        val.reserve(valRaw.size());
+        for (size_t i = 0; i < valRaw.size(); ++i) {
+            if (valRaw[i] == '\\' && i + 1 < valRaw.size() && valRaw[i + 1] == 'n') {
+                val += '\n';
+                ++i;
+            } else {
+                val += valRaw[i];
             }
-            *dst = 0;
         }
 
-        if (!validTranslationFormats(val)) continue;
+        if (key.size() >= I18N_MAX_LEN || val.size() >= I18N_MAX_LEN) {
+            // Fail visible rather than cutting a translation in half (and
+            // possibly mid UTF-8). test_docs rejects shipped packs that hit
+            // this branch.
+            fprintf(stderr, "I18n::load: skipping oversized entry '%s' in %s.ini\n",
+                    key.c_str(), code);
+            continue;
+        }
+
+        if (!validTranslationFormats(val.c_str())) continue;
         if (s_count >= I18N_MAX_ENTRIES) break;
-        fl_strlcpy(s_entries[s_count].key,   key, I18N_MAX_LEN);
-        fl_strlcpy(s_entries[s_count].value, val, I18N_MAX_LEN);
+        s_entries[s_count].key = key;
+        s_entries[s_count].value = val;
         ++s_count;
     }
-    fclose(fp);
     return true;
 }
 
 const char *I18n::get(const char *key) {
     if (!key) return "";
     for (int i = 0; i < s_count; ++i) {
-        if (strcmp(s_entries[i].key, key) == 0)
-            return s_entries[i].value;
+        if (s_entries[i].key == key)
+            return s_entries[i].value.c_str();
     }
     // Return the key itself as a fallback so missing strings are obvious
     return key;
@@ -399,13 +424,17 @@ const char *I18n::detectSystemLang() {
 const char *I18n::getOr(const char *key, const char *fallback) {
     if (!key) return fallback ? fallback : "";
     for (int i = 0; i < s_count; ++i) {
-        if (strcmp(s_entries[i].key, key) == 0)
-            return s_entries[i].value;
+        if (s_entries[i].key == key)
+            return s_entries[i].value.c_str();
     }
     return fallback ? fallback : "";
 }
 
 void I18n::clear() {
+    for (int i = 0; i < s_count; ++i) {
+        s_entries[i].key.clear();
+        s_entries[i].value.clear();
+    }
     s_count = 0;
     s_code[0] = 0;
 }

@@ -93,15 +93,25 @@ int main() {
         return 1;
     }
     const std::wstring exe(exeBuf, exeLen);
-    const std::wstring dir = exe.substr(0, exe.find_last_of(L"\\"));
-    const std::wstring log = dir + L"\\ai_log_concurrency_gate.log";
+    wchar_t tempDir[MAX_PATH] = {};
+    const DWORD tempLen = GetTempPathW(MAX_PATH, tempDir);
+    const std::wstring dir = (tempLen > 0 && tempLen < MAX_PATH)
+        ? std::wstring(tempDir)
+        : std::wstring(L"C:\\Windows\\Temp\\");
+    const std::wstring log = dir + L"pecia_ai_log_concurrency_" +
+                             std::to_wstring(GetCurrentProcessId()) + L".log";
+    const auto cleanupLog = [&log]() {
+        DeleteFileW(log.c_str());
+        DeleteFileW((log + L".lock").c_str());
+        DeleteFileW((log + L".claim").c_str());
+    };
 
     constexpr int kWorkers = 6;
     constexpr int kPerWorker = 120;
     constexpr int kRounds = 4;
 
     for (int round = 0; round < kRounds; ++round) {
-        DeleteFileW(log.c_str());
+        cleanupLog();
 
         // Phase 1: concurrent appends.
         std::vector<HANDLE> procs;
@@ -176,7 +186,7 @@ int main() {
         CHECK_EQ(winners, 1);
     }
 
-    DeleteFileW(log.c_str());
+    cleanupLog();
     const int fails = test::failCount();
     std::fprintf(stderr, "%d checks, %d failures\n", test::checkCount(), fails);
     return fails ? 1 : 0;

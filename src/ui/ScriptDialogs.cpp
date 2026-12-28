@@ -5,6 +5,8 @@
 #include "ui/Layout.h"
 #include "ui/SmokeTest.h"
 #include "core/Theme.h"
+#include "core/I18n.h"
+#include "core/ShortcutCore.h"
 
 #include <FL/Fl.H>
 #include <FL/Fl_Box.H>
@@ -52,7 +54,10 @@ PromptDialog::PromptDialog(const char *title, const char *label,
     lbl->labelsize(fs);
     y += labelH + GAP;
 
-    m_input = new Fl_Input(MARGIN, y, 420 - 2 * MARGIN, ROW_H);
+    // Unified project input class (BlinkInput + ImeInPlace + themed tone),
+    // not a bare Fl_Input: gives the caret blink, the in-place IME
+    // composition and the theme cursor colour (old #14).
+    m_input = new ThemedInput(MARGIN, y, 420 - 2 * MARGIN, ROW_H, tc);
     m_input->value(dflt ? dflt : "");
     m_input->textsize(fs);
     m_input->color(tc.background1);
@@ -64,9 +69,11 @@ PromptDialog::PromptDialog(const char *title, const char *label,
     Fl_Group *bar = new Fl_Group(0, barY, 420, gBarH);
     bar->box(FL_FLAT_BOX);
     bar->color(tc.background2);
-    m_cancelBtn = new HoverButton(0, barY + (gBarH - BTN_H) / 2, 0, BTN_H, "Cancel");
+    m_cancelBtn = new HoverButton(0, barY + (gBarH - BTN_H) / 2, 0, BTN_H,
+                                  I18n::get("dlg.cancel"));
     m_cancelBtn->callback(cbCancel, this);
-    m_okBtn = new HoverButton(0, barY + (gBarH - BTN_H) / 2, 0, BTN_H, "OK");
+    m_okBtn = new HoverButton(0, barY + (gBarH - BTN_H) / 2, 0, BTN_H,
+                              I18n::get("dlg.ok"));
     m_okBtn->callback(cbOk, this);
     fitButtonRow({ m_okBtn, m_cancelBtn }, 420, barY + gBarH / 2, MARGIN, GAP);
     bar->end();
@@ -98,7 +105,10 @@ void PromptDialog::cbCancel(Fl_Widget *, void *d)
 int PromptDialog::handle(int event)
 {
     if (event == FL_KEYDOWN || event == FL_SHORTCUT) {
-        if (Fl::event_key() == FL_Enter) { cbOk(nullptr, this); return 1; }
+        if (dialogOkShortcutMatches(Fl::event_key(), Fl::event_state())) {
+            cbOk(nullptr, this);
+            return 1;
+        }
         if (Fl::event_key() == FL_Escape) { cbCancel(nullptr, this); return 1; }
     }
     return DialogBase::handle(event);
@@ -199,7 +209,8 @@ PickDialog::PickDialog(const char *title, const char *label,
     Fl_Group *bar = new Fl_Group(0, barY, 420, gBarH);
     bar->box(FL_FLAT_BOX);
     bar->color(tc.background2);
-    m_cancelBtn = new HoverButton(0, barY + (gBarH - BTN_H) / 2, 0, BTN_H, "Cancel");
+    m_cancelBtn = new HoverButton(0, barY + (gBarH - BTN_H) / 2, 0, BTN_H,
+                                  I18n::get("dlg.cancel"));
     m_cancelBtn->callback(cbCancel, this);
     fitButtonRow({ m_cancelBtn }, 420, barY + gBarH / 2, MARGIN, GAP);
     bar->end();

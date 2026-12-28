@@ -33,6 +33,7 @@
 #include <string.h>   // _strnicmp：协议白名单（与编辑区 Ctrl+Click 同一判断）
 #include <algorithm>   // std::all_of：PID 目录名数字校验
 #include <cerrno>
+#include <memory>
 #include <utility>
 
 // --------------------------------------------------------------------------
@@ -480,8 +481,12 @@ void MainWindow::togglePreview()
 
 void MainWindow::cbTogglePreview(Fl_Widget *w, void *data)
 {
+    try {
     auto *win = static_cast<MainWindow *>(data ? data : w->window());
     if (win) win->togglePreview();
+    } catch (...) {
+        opLog("MainWindow::cbTogglePreview: swallowed exception");
+    }
 }
 
 // Markdown > Preview Only：预览吃满整个内容区（编辑区隐藏）。
@@ -590,8 +595,12 @@ bool MainWindow::previewFindText(const char *needle, bool caseSensitive,
 
 void MainWindow::cbTogglePreviewOnly(Fl_Widget *w, void *data)
 {
+    try {
     auto *win = static_cast<MainWindow *>(data ? data : w->window());
     if (win) win->togglePreviewOnly();
+    } catch (...) {
+        opLog("MainWindow::cbTogglePreviewOnly: swallowed exception");
+    }
 }
 
 // 关闭预览的延迟销毁：事件队列清空后再删除面板（避免 FLTK 悬垂指针崩溃）
@@ -633,6 +642,7 @@ void MainWindow::destroyPreviewCb(void *data)
 
 void MainWindow::cbRefreshPreview(Fl_Widget *w, void *data)
 {
+    try {
     auto *win = static_cast<MainWindow *>(data ? data : w->window());
     if (!win) return;
     // "Refresh" 是预览与左侧面板共用的唯一手动入口（菜单 Markdown > Refresh /
@@ -645,6 +655,9 @@ void MainWindow::cbRefreshPreview(Fl_Widget *w, void *data)
             win->refreshOutline();
     }
     win->refreshPreview(true);   // 手动刷新：无条件重渲染
+    } catch (...) {
+        opLog("MainWindow::cbRefreshPreview: swallowed exception");
+    }
 }
 
 // "当前标签可能换人/换内容"的时机统一做一次预览状态归一化：
@@ -712,6 +725,7 @@ void MainWindow::syncAutoRefreshMenu()
 
 void MainWindow::cbSetAutoRefresh(Fl_Widget *w, void *data)
 {
+    try {
     auto *win = static_cast<MainWindow *>(data ? data : w->window());
     if (!win || !win->m_menu) return;
     // 档位值无法从 user_data 取：copy(g_menu, this) 会把所有有回调菜单项的
@@ -731,6 +745,9 @@ void MainWindow::cbSetAutoRefresh(Fl_Widget *w, void *data)
     }
     if (ms < 0) return;
     win->setAutoRefresh(ms);
+    } catch (...) {
+        opLog("MainWindow::cbSetAutoRefresh: swallowed exception");
+    }
 }
 
 // --------------------------------------------------------------------------
@@ -877,6 +894,7 @@ void MainWindow::scrollPreview(int dy)
 // --------------------------------------------------------------------------
 void MainWindow::cbToggleScrollSync(Fl_Widget *w, void *data)
 {
+    try {
     auto *win = static_cast<MainWindow *>(data ? data : w->window());
     if (!win) return;
     win->m_scrollSyncEnabled = !win->m_scrollSyncEnabled;
@@ -891,6 +909,9 @@ void MainWindow::cbToggleScrollSync(Fl_Widget *w, void *data)
         else item->clear();
     }
     if (win->m_menu) win->m_menu->redraw();
+    } catch (...) {
+        opLog("MainWindow::cbToggleScrollSync: swallowed exception");
+    }
 }
 
 void MainWindow::startScrollSync()
@@ -1025,23 +1046,32 @@ void MainWindow::finishStandaloneExportCb(void *data)
 {
     auto *task = static_cast<StandaloneExportDone *>(data);
     if (!task) return;
-    if (!task->alive->load() || !task->window) {
-        if (task->done) task->done(false, 0);
-        delete task;
-        return;
+    const std::unique_ptr<StandaloneExportDone> owner(task);
+    // Red line 6: Fl::awake callback - never let an exception escape.
+    bool notified = false;
+    try {
+        if (!task->alive->load() || !task->window) {
+            if (task->done) { notified = true; task->done(false, 0); }
+            return;
+        }
+        MainWindow *self = task->window;
+        self->m_exportCancel.reset();
+        bool ok = false;
+        int remaining = 0;
+        if (!task->cancelled) {
+            sanitizeBrowserHtml(task->html);
+            remaining = count_remote_image_srcs(task->html);
+            ok = writeHtmlFileAtomic(task->html, task->outDir + "\\index.html");
+            if (!ok) reportStandaloneWriteError(task->outDir + "\\index.html");
+        }
+        if (task->done) { notified = true; task->done(ok, remaining); }
+    } catch (...) {
+        opLog("finishStandaloneExportCb: swallowed exception");
+        if (!notified) {
+            try { if (task->done) task->done(false, 0); }
+            catch (...) { opLog("finishStandaloneExportCb: done callback failed"); }
+        }
     }
-    MainWindow *self = task->window;
-    self->m_exportCancel.reset();
-    bool ok = false;
-    int remaining = 0;
-    if (!task->cancelled) {
-        sanitizeBrowserHtml(task->html);
-        remaining = count_remote_image_srcs(task->html);
-        ok = writeHtmlFileAtomic(task->html, task->outDir + "\\index.html");
-        if (!ok) reportStandaloneWriteError(task->outDir + "\\index.html");
-    }
-    if (task->done) task->done(ok, remaining);
-    delete task;
 }
 
 // 基准【字体名】（如 "Consolas"），不是字号。md_to_html 的 base_font 形参只
@@ -1150,8 +1180,12 @@ void MainWindow::openPreviewInBrowser()
 
 void MainWindow::cbOpenPreviewInBrowser(Fl_Widget *w, void *data)
 {
+    try {
     auto *win = static_cast<MainWindow *>(data ? data : w->window());
     if (win) win->openPreviewInBrowser();
+    } catch (...) {
+        opLog("MainWindow::cbOpenPreviewInBrowser: swallowed exception");
+    }
 }
 
 // 另存为 HTML：与"在浏览器打开"共用同一条渲染链路，区别只在落点。
@@ -1271,8 +1305,12 @@ void MainWindow::exportHtmlToFile()
 
 void MainWindow::cbExportHtml(Fl_Widget *w, void *data)
 {
+    try {
     auto *win = static_cast<MainWindow *>(data ? data : w->window());
     if (win) win->exportHtmlToFile();
+    } catch (...) {
+        opLog("MainWindow::cbExportHtml: swallowed exception");
+    }
 }
 
 // 在 layoutTabs() 末尾调用：按预览模式排布两栏（编辑区 | 分隔条 | 预览）。
@@ -1382,8 +1420,12 @@ void MainWindow::layoutPreviewPanes(int contentTop, int contentH, int tabsH)
 // 开关一致）；面板开着但在文件树 Tab 时仍先切到大纲，不收起。
 void MainWindow::cbShowOutlineInPanel(Fl_Widget * /*w*/, void *data)
 {
+    try {
     auto *win = static_cast<MainWindow *>(data);
     if (win) win->showOutlineInSidePanel();
+    } catch (...) {
+        opLog("MainWindow::cbShowOutlineInPanel: swallowed exception");
+    }
 }
 
 void MainWindow::showOutlineInSidePanel()

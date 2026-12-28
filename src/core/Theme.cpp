@@ -18,23 +18,63 @@
 #endif
 
 
-// Parse a color value: "#RRGGBB" or "R,G,B".
+static bool hexNibble(char c, unsigned &v) {
+    if (c >= '0' && c <= '9') { v = (unsigned)(c - '0'); return true; }
+    if (c >= 'a' && c <= 'f') { v = (unsigned)(c - 'a' + 10); return true; }
+    if (c >= 'A' && c <= 'F') { v = (unsigned)(c - 'A' + 10); return true; }
+    return false;
+}
+
+// Parse a color value: "#RRGGBB" / "#RGB" or "R,G,B" (strict: 0..255 only).
 static bool parseColor(const char *str, Fl_Color &out) {
     if (!str || !*str) return false;
     if (str[0] == '#') {
-        unsigned r = 0, g = 0, b = 0;
-        if (sscanf(str + 1, "%02x%02x%02x", &r, &g, &b) == 3) {
+        const char *hex = str + 1;
+        const size_t len = strlen(hex);
+        if (len != 3 && len != 6) return false;
+        unsigned vals[6];
+        for (size_t i = 0; i < len; ++i) {
+            if (!hexNibble(hex[i], vals[i])) return false;
+        }
+        if (len == 3) {
+            const unsigned r = vals[0] * 16 + vals[0];
+            const unsigned g = vals[1] * 16 + vals[1];
+            const unsigned b = vals[2] * 16 + vals[2];
             out = fl_rgb_color((uchar)r, (uchar)g, (uchar)b);
             return true;
         }
-        return false;
-    }
-    int r = 0, g = 0, b = 0;
-    if (sscanf(str, "%d,%d,%d", &r, &g, &b) == 3) {
+        const unsigned r = vals[0] * 16 + vals[1];
+        const unsigned g = vals[2] * 16 + vals[3];
+        const unsigned b = vals[4] * 16 + vals[5];
         out = fl_rgb_color((uchar)r, (uchar)g, (uchar)b);
         return true;
     }
-    return false;
+    const char *p = str;
+    auto skipSpace = [&]() {
+        while (*p == ' ' || *p == '\t') ++p;
+    };
+    auto parseComp = [&](int &v) -> bool {
+        skipSpace();
+        if (*p < '0' || *p > '9') return false;
+        int val = 0;
+        while (*p >= '0' && *p <= '9') {
+            val = val * 10 + (*p - '0');
+            if (val > 255) return false;
+            ++p;
+        }
+        v = val;
+        return true;
+    };
+    int r = 0, g = 0, b = 0;
+    if (!parseComp(r)) return false;
+    skipSpace(); if (*p != ',') return false; ++p;
+    if (!parseComp(g)) return false;
+    skipSpace(); if (*p != ',') return false; ++p;
+    if (!parseComp(b)) return false;
+    skipSpace();
+    if (*p != '\0') return false;
+    out = fl_rgb_color((uchar)r, (uchar)g, (uchar)b);
+    return true;
 }
 
 // Built-in light defaults: used as the initial object and as the fallback
@@ -165,7 +205,10 @@ std::string Theme::displayName(const char *lang) const {
 }
 
 void Theme::load(const Config &cfg) {
-    char name[16];
+    // V-34: match the filename length allowed by scanExtraThemes/settings
+    // (a 16-byte buffer truncated any custom theme stem to 15 chars and
+    // silently fell back to light).
+    char name[128];
     cfg.readStr("theme.name", name, sizeof(name), THEME_PRESET_LIGHT);
     // Accept any theme name; if no matching theme file exists, light.ini is
     // the fallback (via lightDefaults or by re-resolving below).

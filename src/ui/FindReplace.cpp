@@ -19,6 +19,7 @@
 
 #include "core/I18n.h"
 #include "core/SearchCore.h"
+#include "core/OpLog.h"
 #include "ui/Layout.h"
 
 // Fl_Input subclass that does NOT consume Ctrl+H / Ctrl+F / Ctrl+G
@@ -36,6 +37,45 @@ namespace {
 // no local fl_width()+padding formulas.
 int hbFit(Fl_Button *b) {
     return static_cast<HoverButton *>(b)->fitWidth();
+}
+
+// Non-overlapping replaceAll using Fl_Text_Buffer::search_forward so case
+// folding matches findNext / countMatches / highlightAll for Unicode needles
+// (the raw memchr path only folds ASCII). `text` is a byte-exact copy of
+// `buf`, so document NUL bytes are preserved when writing the result back.
+int replaceAllFltk(Fl_Text_Buffer *buf, std::string &text,
+                   const char *needle, int needleLen,
+                   const char *repl, int replLen,
+                   bool matchCase, bool wholeWord) {
+    std::string out;
+    out.reserve(text.size());
+    int chunkStart = 0;
+    int pos = 0;
+    int count = 0;
+    while (pos < buf->length()) {
+        int found = -1;
+        if (buf->search_forward(pos, needle, &found, matchCase ? 1 : 0) == 0)
+            break;
+        if (wholeWord) {
+            const bool leftOk = (found == 0) || !isWordChar(buf->byte_at(found - 1));
+            const int rightPos = found + needleLen;
+            const bool rightOk = (rightPos >= buf->length()) ||
+                                 !isWordChar(buf->byte_at(rightPos));
+            if (!leftOk || !rightOk) {
+                pos = buf->next_char(found);
+                continue;
+            }
+        }
+        out.append(text.data() + chunkStart,
+                   static_cast<size_t>(found - chunkStart));
+        if (replLen > 0) out.append(repl, static_cast<size_t>(replLen));
+        pos = found + needleLen;
+        chunkStart = pos;
+        ++count;
+    }
+    out.append(text.data() + chunkStart, text.size() - static_cast<size_t>(chunkStart));
+    text.swap(out);
+    return count;
 }
 
 }  // namespace
@@ -138,6 +178,10 @@ FindReplace::FindReplace(int x, int y, int w, int h)
                                 findInputFullW, FIELD_H);
     m_findInput->textsize(12);
     m_findInput->box(FL_BORDER_BOX);
+    // 旧 #12: 深色主题下 Fl_Input 默认黑字会把输入内容藏进深色底；构造时
+    // 就明确设好文字色与光标色，setTheme() 再随主题同步。
+    m_findInput->textcolor(m_theme ? m_theme->colors().text1 : FL_BLACK);
+    m_findInput->cursor_color(m_theme ? m_theme->colors().text1 : FL_BLACK);
     m_findInput->selection_color(m_theme ? m_theme->colors().highlight2 : FL_SELECTION_COLOR);
     m_findInput->callback(cbFindNext, this);
     m_findInput->when(FL_WHEN_ENTER_KEY_CHANGED);
@@ -234,6 +278,8 @@ FindReplace::FindReplace(int x, int y, int w, int h)
                                    replaceInputW + labelW, FIELD_H);
     m_replaceInput->textsize(12);
     m_replaceInput->box(FL_BORDER_BOX);
+    m_replaceInput->textcolor(m_theme ? m_theme->colors().text1 : FL_BLACK);
+    m_replaceInput->cursor_color(m_theme ? m_theme->colors().text1 : FL_BLACK);
     cx += replaceInputW + labelW + GAP;
 
     const char* lblReplace = I18n::get("find.replace");
@@ -350,8 +396,11 @@ void FindReplace::layout(int w) {
     int closeW = 20;
     m_btnClose->resize(x() + w - closeW - GAP, m_btnClose->y(), closeW, m_btnClose->h());
 
-    // Max available width for left content (excluding close button)
-    int maxLeftW = w - closeW - GAP * 2;
+    // Absolute right edge for the left content. cx/chkStartX below start at
+    // x() + GAP, so their width checks must compare against an absolute bound;
+    // the old relative `w - ...` threshold hid every checkbox early whenever
+    // x() was nonzero (e.g. with the side panel open).
+    const int rightBound = m_btnClose->x() - GAP;
 
     fl_font(FL_HELVETICA, m_fontSize);
     const int labelW = labelOffset(m_fontSize);
@@ -388,7 +437,7 @@ void FindReplace::layout(int w) {
     int chkStartX = cx;
     int chkTotal = wCase + wWhole + wWrap + GAP * 2;
 
-    if (chkStartX + chkTotal <= maxLeftW - 40) {
+    if (chkStartX + chkTotal <= rightBound - 40) {
         m_chkCase->show();
         m_chkCase->resize(cx, m_chkCase->y(), wCase, m_chkCase->h());
         cx += wCase + GAP;
@@ -400,7 +449,7 @@ void FindReplace::layout(int w) {
         m_chkWrap->show();
         m_chkWrap->resize(cx, m_chkWrap->y(), wWrap, m_chkWrap->h());
         cx += wWrap + GAP;
-    } else if (chkStartX + wCase + wWhole + GAP <= maxLeftW - 40) {
+    } else if (chkStartX + wCase + wWhole + GAP <= rightBound - 40) {
         m_chkCase->show();
         m_chkCase->resize(cx, m_chkCase->y(), wCase, m_chkCase->h());
         cx += wCase + GAP;
@@ -410,7 +459,7 @@ void FindReplace::layout(int w) {
         cx += wWhole + GAP;
 
         m_chkWrap->hide();
-    } else if (chkStartX + wCase + GAP <= maxLeftW - 40) {
+    } else if (chkStartX + wCase + GAP <= rightBound - 40) {
         m_chkCase->show();
         m_chkCase->resize(cx, m_chkCase->y(), wCase, m_chkCase->h());
         cx += wCase + GAP;
@@ -424,7 +473,7 @@ void FindReplace::layout(int w) {
     }
 
     m_countStartX = cx;
-    int countRight = m_btnClose->x() - GAP;
+    int countRight = rightBound;
     int cw = countRight - cx;
     if (cw < 0) cw = 0;
     m_matchCount->resize(cx, m_matchCount->y(), cw, m_matchCount->h());
@@ -438,14 +487,14 @@ void FindReplace::layout(int w) {
     int wReplace = hbFit(m_btnReplace);
     int wReplaceAll = hbFit(m_btnReplaceAll);
 
-    if (cx + wReplace + wReplaceAll + GAP <= maxLeftW) {
+    if (cx + wReplace + wReplaceAll + GAP <= rightBound) {
         m_btnReplace->show();
         m_btnReplace->resize(cx, m_btnReplace->y(), wReplace, m_btnReplace->h());
         cx += wReplace + GAP;
 
         m_btnReplaceAll->show();
         m_btnReplaceAll->resize(cx, m_btnReplaceAll->y(), wReplaceAll, m_btnReplaceAll->h());
-    } else if (cx + wReplace <= maxLeftW) {
+    } else if (cx + wReplace <= rightBound) {
         m_btnReplace->show();
         m_btnReplace->resize(cx, m_btnReplace->y(), wReplace, m_btnReplace->h());
         m_btnReplaceAll->hide();
@@ -609,11 +658,20 @@ bool FindReplace::wholeWord() const {
 
 // Whole-word boundary check shared by forward/backward searches: the
 // bytes immediately before and after the match must not be word chars.
+// V-09: read only the two boundary bytes (byte_at is bounds-checked and
+// returns '\0' past the end) instead of copying the whole buffer with
+// buf->text() for every rejected candidate. The old code did a full
+// malloc+memcpy+free of the file per candidate, so a 10 MiB buffer with
+// Whole Word froze the UI for tens of seconds. Same semantics as the free
+// ::wholeWordOk() in core/SearchCore (no UTF-8 decoding: byte boundaries).
 bool FindReplace::wholeWordOk(Fl_Text_Buffer *buf, int found, int needleLen) {
-    const char *t = buf->text();
-    bool ok = ::wholeWordOk(t, buf->length(), found, needleLen);
-    free((void *)t);
-    return ok;
+    if (!buf || found < 0 || needleLen < 0) return false;
+    const int len = buf->length();
+    if (found > len) return false;
+    const bool leftOk = (found == 0) || !isWordChar(buf->byte_at(found - 1));
+    const int rightPos = found + needleLen;
+    const bool rightOk = (rightPos >= len) || !isWordChar(buf->byte_at(rightPos));
+    return leftOk && rightOk;
 }
 
 int FindReplace::searchForward(Fl_Text_Buffer *buf, int start,
@@ -795,6 +853,8 @@ void FindReplace::startIndexScan() {
 void FindReplace::countChunkCb(void *data) {
     FindReplace *self = static_cast<FindReplace *>(data);
     if (!self) return;
+    // Red line 6: timer callback - never let an exception escape.
+    try {
     // cancelCount() clears m_countChunkActive and removes the queued timeout;
     // FLTK is single-threaded, so a running callback cannot race with it. The
     // buffer identity is the only other state that can be stale here.
@@ -910,6 +970,10 @@ void FindReplace::countChunkCb(void *data) {
     }
     self->m_countChunkActive = true;
     Fl::add_timeout(0.0, countChunkCb, self);
+    } catch (...) {
+        self->m_countChunkActive = false;
+        opLog("FindReplace::countChunkCb: swallowed exception");
+    }
 }
 
 void FindReplace::highlightAllMatches() {
@@ -986,6 +1050,12 @@ void FindReplace::findNext() {
     if (!needle || !*needle) return;
 
     int start = m_editor->insert_position();
+    int selStart = 0, selEnd = 0;
+    // findPrev leaves the caret at the match start with the match selected;
+    // searching from insert_position() would land on the same match again.
+    if (buf->selection_position(&selStart, &selEnd) && selEnd > selStart &&
+        start == selStart)
+        start = selEnd;
     int found = -1;
     const int matchCase = caseSensitive() ? 1 : 0;
     int matchLen = (int)strlen(needle);
@@ -1099,8 +1169,16 @@ void FindReplace::findPrev() {
     const char *needle = m_findInput->value();
     if (!needle || !*needle) return;
 
-    int start = m_editor->insert_position();
-    if (start > 0) --start;
+    // V-14: 反向查找严格从当前选区之前开始。findNext 把插入点放在命中
+    // 末尾（P+L），原先 insert_position()-1 在 L>=2 时仍落在当前命中内部，
+    // 按 Prev 会原地返回同一个命中。有选区时以选区起点为界，无选区时以
+    // 光标为界；FLTK search_backward 把 startPos 当候选起点（含），所以传
+    // boundary-1；rawSearchBackward 的 fromPos 是不含的右界，直接传 boundary。
+    const int insertPos = m_editor->insert_position();
+    int selStart = 0, selEnd = 0;
+    const bool hasSel = buf->selection_position(&selStart, &selEnd) && selEnd > selStart;
+    const int boundary = hasSel ? selStart : insertPos;     // 只接受 pos < boundary
+    const int backStart = boundary > 0 ? boundary - 1 : -1; // FLTK 候选起点（含）
     int found = -1;
     const int matchCase = caseSensitive() ? 1 : 0;
     int matchLen = (int)strlen(needle);
@@ -1110,17 +1188,17 @@ void FindReplace::findPrev() {
         if ((unsigned char)needle[k] & 0x80) { ascii = false; break; }
 
     if (big && ascii) {
-        // Fast memchr-based backward search (single pass, last match before
-        // the cursor).
+        // Fast memchr-based backward search (single pass, last match strictly
+        // before the cursor / current match start).
         char *raw = buf->text();
-        found = rawSearchBackward(raw, buf->length(), start + 1, needle, matchLen,
+        found = rawSearchBackward(raw, buf->length(), boundary, needle, matchLen,
                                   caseSensitive(), wholeWord());
         if (found < 0 && m_chkWrap->value())
             found = rawSearchBackward(raw, buf->length(), buf->length(), needle, matchLen,
                                       caseSensitive(), wholeWord());
         free(raw);
     } else {
-        if (searchBackward(buf, start, needle, matchLen, matchCase, &found) == 0) {
+        if (searchBackward(buf, backStart, needle, matchLen, matchCase, &found) == 0) {
             if (m_chkWrap->value())
                 searchBackward(buf, buf->length(), needle, matchLen, matchCase, &found);
         }
@@ -1143,7 +1221,7 @@ void FindReplace::findPrev() {
     // Large buffers: same jump-detection as findNext - the index is only
     // adjusted when this search continued from the previous match (the
     // found match must lie BEFORE it; a backward wrap resets to the last).
-    updateMatchIndex(buf, needle, matchLen, matchCase, found, oldLast, start, false);
+    updateMatchIndex(buf, needle, matchLen, matchCase, found, oldLast, backStart, false);
 
     // Notify the editor that the cursor moved so it can update
     // the current-line highlight (highlight1) for the new position.
@@ -1156,14 +1234,38 @@ void FindReplace::replaceOne() {
     // Read-only documents (e.g. >100 MB large files) reject replacements.
     if (editorReadOnly()) return;
     Fl_Text_Buffer *buf = m_editor->buffer();
+    if (!buf) return;
+    const char *needle = m_findInput->value();
     const char *repl = m_replaceInput->value();
     if (!repl) repl = "";
-
-    int start, end;
-    if (!buf->selection_position(&start, &end)) {
-        findNext();
-        if (!buf->selection_position(&start, &end)) return;
+    if (!needle || !*needle) {
+        // Empty find field: there is no match to replace, so an arbitrary
+        // selection must stay untouched.
+        fl_beep();
+        return;
     }
+    const int needleLen = (int)strlen(needle);
+    const int matchCase = caseSensitive() ? 1 : 0;
+
+    int start = 0, end = 0;
+    bool selectionMatches = false;
+    if (buf->selection_position(&start, &end) && end - start == needleLen) {
+        int foundPos = -1;
+        // Same search semantics as findNext; the match must start exactly at
+        // the selection start and satisfy whole-word if enabled.
+        if (buf->search_forward(start, needle, &foundPos, matchCase) != 0 &&
+            foundPos == start &&
+            (!wholeWord() || wholeWordOk(buf, start, needleLen))) {
+            selectionMatches = true;
+        }
+    }
+    if (!selectionMatches) {
+        // The selection (if any) is not the current match: only locate and
+        // select the next match, never replace unrelated selected text.
+        findNext();
+        return;
+    }
+
     // One undo step per replace click; also prevents merging with the
     // surrounding typed text (position-contiguous merge would otherwise
     // swallow consecutive replaces into one event).
@@ -1193,15 +1295,22 @@ void FindReplace::replaceAll() {
 
     // Work on a plain copy; the document buffer is touched exactly once
     // (single undo transaction + single modify callback, so undo/redo and
-    // UI refresh stay O(1)). replaceAllForward keeps the same semantics
-    // as the old per-replace loop (ASCII case folding + whole-word via
-    // SearchCore) and handles NUL bytes in the document.
+    // UI refresh stay O(1)). Only the big ASCII fast path uses SearchCore's
+    // raw scan; other cases use FLTK's Unicode case folding via replaceAllFltk.
+    bool big = buf->length() > kLargeFindHighlightLimitBytes;
+    bool ascii = true;
+    for (int k = 0; k < needleLen; ++k)
+        if ((unsigned char)needle[k] & 0x80) { ascii = false; break; }
+
     char *full = buf->text();
     std::string text(full, buf->length());
     ::free(full);
 
-    int count = replaceAllForward(text, needle, needleLen, repl, replLen,
-                                  matchCase != 0, whole);
+    int count = (big && ascii)
+        ? replaceAllForward(text, needle, needleLen, repl, replLen,
+                            matchCase != 0, whole)
+        : replaceAllFltk(buf, text, needle, needleLen, repl, replLen,
+                         matchCase != 0, whole);
 
     if (count > 0) {
         buf->undo_begin();
@@ -1230,8 +1339,15 @@ void FindReplace::cbFindAll(Fl_Widget * /*w*/, void *data) {
     FindReplace *self = static_cast<FindReplace *>(data);
     if (!self || !self->m_editor) return;
     if (self->m_highlight->active()) {
+        // An edit clears the editor's stale ranges (V-16) while the flag here
+        // still says active. In that case treat the click as a fresh Find All
+        // instead of toggling off an invisible highlight.
+        Editor *ed = dynamic_cast<Editor *>(self->m_editor);
+        if (!ed || ed->hasMatchRanges()) {
+            self->clearMatchHighlight();
+            return;
+        }
         self->clearMatchHighlight();
-        return;
     }
 
     const char *needle = self->m_findInput->value();
@@ -1296,8 +1412,8 @@ void FindReplace::setTheme(const Theme *theme) {
             m_matchCount->textcolor(m_theme->colors().text1);
             m_matchCount->labelcolor(m_theme->colors().text1);
         }
-        if (m_findInput) { m_findInput->color(m_theme->colors().background1); m_findInput->box(FL_BORDER_BOX); m_findInput->cursor_color(m_theme->colors().text1); m_findInput->selection_color(m_theme->colors().highlight2); }
-        if (m_replaceInput) { m_replaceInput->color(m_theme->colors().background1); m_replaceInput->box(FL_BORDER_BOX); m_replaceInput->cursor_color(m_theme->colors().text1); m_replaceInput->selection_color(m_theme->colors().highlight2); }
+        if (m_findInput) { m_findInput->color(m_theme->colors().background1); m_findInput->textcolor(m_theme->colors().text1); m_findInput->box(FL_BORDER_BOX); m_findInput->cursor_color(m_theme->colors().text1); m_findInput->selection_color(m_theme->colors().highlight2); }
+        if (m_replaceInput) { m_replaceInput->color(m_theme->colors().background1); m_replaceInput->textcolor(m_theme->colors().text1); m_replaceInput->box(FL_BORDER_BOX); m_replaceInput->cursor_color(m_theme->colors().text1); m_replaceInput->selection_color(m_theme->colors().highlight2); }
     }
     redraw();
 }
@@ -1315,55 +1431,11 @@ void FindReplace::setFontSize(int sz) {
     if (m_replaceInput) m_replaceInput->textsize(sz);
     if (m_matchCount) m_matchCount->textsize(sz);
 
-    // Direct resize: recalculate widths at current font size
-    fl_font(FL_HELVETICA, m_fontSize);
-    const int CHK_PAD = m_fontSize + 14;
-    int cx = x() + GAP;
-
-    m_findInput->resize(cx, m_findInput->y(), 120, m_findInput->h());
-    cx += m_findInput->w() + GAP;
-
-    // Next, Prev, All
-    int wNext = hbFit(m_btnNext);
-    int wPrev = hbFit(m_btnPrev);
-    int wFindAll = hbFit(m_btnFindAll);
-    m_btnNext->resize(cx, m_btnNext->y(), wNext, m_btnNext->h()); cx += wNext + GAP;
-    m_btnPrev->resize(cx, m_btnPrev->y(), wPrev, m_btnPrev->h()); cx += wPrev + GAP;
-    m_btnFindAll->resize(cx, m_btnFindAll->y(), wFindAll, m_btnFindAll->h()); cx += wFindAll + GAP;
-
-    // Checkboxes (Match Case, Whole Word, Wrap)
-    int wCase = (int)fl_width(I18n::get("find.matchcase")) + CHK_PAD;
-    int wWhole = (int)fl_width(I18n::get("find.wholeword")) + CHK_PAD;
-    int wWrap = (int)fl_width(I18n::get("find.wrap")) + CHK_PAD;
-    // remaining width for everything
-    int leftForChk = m_btnClose->x() - GAP - cx;
-    if (wCase + wWhole + wWrap < leftForChk) {
-        m_chkCase->show();    m_chkCase->resize(cx, m_chkCase->y(), wCase, m_chkCase->h());   cx += wCase + 2;
-        m_chkWholeWord->show(); m_chkWholeWord->resize(cx, m_chkWholeWord->y(), wWhole, m_chkWholeWord->h()); cx += wWhole + 2;
-        m_chkWrap->show();    m_chkWrap->resize(cx, m_chkWrap->y(), wWrap, m_chkWrap->h());   cx += wWrap;
-    } else if (wCase + wWhole < leftForChk) {
-        m_chkCase->show();    m_chkCase->resize(cx, m_chkCase->y(), wCase, m_chkCase->h());   cx += wCase + 2;
-        m_chkWholeWord->show(); m_chkWholeWord->resize(cx, m_chkWholeWord->y(), wWhole, m_chkWholeWord->h()); cx += wWhole + 2;
-        m_chkWrap->hide();
-    } else if (wCase < leftForChk) {
-        m_chkCase->show();    m_chkCase->resize(cx, m_chkCase->y(), wCase, m_chkCase->h());   cx += wCase;
-        m_chkWholeWord->hide(); m_chkWrap->hide();
-    } else {
-        m_chkCase->hide(); m_chkWholeWord->hide(); m_chkWrap->hide();
-    }
-
-    // Line 2: Replace row
-    cx = x() + GAP;
-    m_replaceInput->resize(cx, m_replaceInput->y(), 120, m_replaceInput->h());
-    cx += m_replaceInput->w() + GAP;
-    int wReplace = hbFit(m_btnReplace);
-    int wReplaceAll = hbFit(m_btnReplaceAll);
-    m_btnReplace->resize(cx, m_btnReplace->y(), wReplace, m_btnReplace->h());   cx += wReplace + GAP;
-    m_btnReplaceAll->resize(cx, m_btnReplaceAll->y(), wReplaceAll, m_btnReplaceAll->h()); cx += wReplaceAll;
-
-    // Match count
-    m_matchCount->resize(cx, m_matchCount->y(), m_btnClose->x() - GAP - cx, m_matchCount->h());
-
+    // One layout rule only: layout(w) recomputes labels/buttons/checkboxes
+    // and the match count from the new font size. The old hand-written copy
+    // here placed the count at the second row's cursor and could produce a
+    // negative width when the bar was narrow.
+    layout(w());
     redraw();
 }
 

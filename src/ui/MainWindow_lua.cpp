@@ -315,10 +315,14 @@ void MainWindow::quoteToAiChat(const std::string &text) {
 // View > AI Chat toggles only its own column; the preview column keeps
 // whatever state the user left it in.
 void MainWindow::cbAIChat(Fl_Widget * /*w*/, void *data) {
+    try {
     MainWindow *self = static_cast<MainWindow *>(data);
     if (!self) return;
     if (self->m_aiChatDocked) self->closeAiZone();
     else self->openAiChatZone();
+    } catch (...) {
+        opLog("MainWindow::cbAIChat: swallowed exception");
+    }
 }
 
 // Scripts toolbar callback - runs the selected .lua file. `w` is the
@@ -336,20 +340,20 @@ void MainWindow::cbAIChat(Fl_Widget * /*w*/, void *data) {
 // fully closed, is safe.
 struct DeferredRunScript {
     MainWindow *self;
-    char       *relPath;   // strdup'd, freed by the timeout callback
+    std::string relPath;
     std::shared_ptr<std::atomic<bool>> alive;   // cleared by ~MainWindow
 };
 
 static void runScriptDeferred(void *data) {
     const std::unique_ptr<DeferredRunScript> d(static_cast<DeferredRunScript *>(data));
-    if (!d || !d->self || !d->relPath) return;
+    if (!d || !d->self || d->relPath.empty()) return;
     // The menu that armed this can be followed by the window closing before
     // the next tick: the token is the only thing that says so.
     if (!d->alive || !d->alive->load()) return;
     // Red line 6: timer callback. An escaping exception is fastfail
     // 0xC0000409 and bypasses the crash handler, so nothing gets logged.
     try {
-        std::string rel(d->relPath);
+        std::string rel = d->relPath;
 
         std::string path = scriptManagerPath(rel);
         if (path.empty()) return;
@@ -370,6 +374,10 @@ static void runScriptDeferred(void *data) {
 
         std::string out, err;
         const bool ok = d->self->executeLuaScript(script, &out, &err);
+        // executeLuaScript can pump the event loop (ui.wait), so the window
+        // may be gone by the time it returns; re-check the token before
+        // touching d->self again (old #10: UAF on close-during-script).
+        if (!d->alive || !d->alive->load()) return;
         // The console output pane is gone: without this the human sees nothing
         // at all when a script bar run fails.
         d->self->reportScriptOutcome(ok, out, err);
@@ -381,6 +389,7 @@ static void runScriptDeferred(void *data) {
 }
 
 void MainWindow::cbRunScript(Fl_Widget *w, void *data) {
+    try {
     MainWindow *self = nullptr;
     if (Fl_Menu_Bar *mb = dynamic_cast<Fl_Menu_Bar *>(w)) {
         self = dynamic_cast<MainWindow *>(mb->parent());
@@ -395,8 +404,11 @@ void MainWindow::cbRunScript(Fl_Widget *w, void *data) {
     auto *d = new DeferredRunScript();
     d->self = self;
     d->alive = self->m_alive;
-    d->relPath = _strdup(rel);
+    d->relPath = rel;
     Fl::add_timeout(0.0, runScriptDeferred, d);
+    } catch (...) {
+        opLog("MainWindow::cbRunScript: swallowed exception");
+    }
 }
 
 bool MainWindow::executeLuaScript(const std::string &script,

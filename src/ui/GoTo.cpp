@@ -107,7 +107,7 @@ void GoTo::setTheme(const Theme *theme) {
     if (m_theme) {
         color(m_theme->colors().background3);
         if (m_lineLabel) m_lineLabel->labelcolor(m_theme->colors().text2);
-        if (m_lineInput) { m_lineInput->color(m_theme->colors().background1); m_lineInput->box(FL_BORDER_BOX); m_lineInput->cursor_color(m_theme->colors().text1); m_lineInput->selection_color(m_theme->colors().highlight2); }
+        if (m_lineInput) { m_lineInput->color(m_theme->colors().background1); m_lineInput->textcolor(m_theme->colors().text1); m_lineInput->box(FL_BORDER_BOX); m_lineInput->cursor_color(m_theme->colors().text1); m_lineInput->selection_color(m_theme->colors().highlight2); }
         if (m_btnGo) { m_btnGo->color(m_theme->colors().background3); m_btnGo->selection_color(m_theme->colors().highlight1); if (auto *hb = dynamic_cast<HoverButton *>(m_btnGo)) hb->setPressColor(m_theme->colors().highlight2); m_btnGo->labelcolor(m_theme->colors().text1); m_btnGo->labelsize(m_fontSize); }
         if (m_btnClose) { m_btnClose->color(m_theme->colors().background3); m_btnClose->selection_color(m_theme->colors().highlight1); if (auto *hb = dynamic_cast<HoverButton *>(m_btnClose)) hb->setPressColor(m_theme->colors().highlight2); m_btnClose->labelcolor(m_theme->colors().text1); m_btnClose->labelsize(m_fontSize); }
     }

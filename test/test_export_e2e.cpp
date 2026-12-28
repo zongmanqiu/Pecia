@@ -9,18 +9,24 @@
 // 真正决定产物质量的是这两步调用。
 #include "mdview/image_export.h"
 #include "mdview/preprocess.h"
+#include "mdview/url_entities.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <set>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
 
 namespace fs = std::filesystem;
@@ -746,6 +752,54 @@ int imgExt = 0;
               "围栏内容未被替换为公式图片");
     }
 
+    // ---- P1 回归：未闭合的 $$ 不得借围栏内的 $$ 闭合 ----
+    {
+        const std::string mdP1 =
+            "$$ start\n\n"
+            "```\n"
+            "/end $$\n"
+            "```\n\n"
+            "# Heading\n\n"
+            "# Another\n";
+        std::vector<PreviewHeading> outline, rendered;
+        extractOutlineHeadings(mdP1, outline);
+        const fs::path p1Dir = runRoot / L"p1_out";
+        fs::remove_all(p1Dir, ec);
+        fs::create_directories(p1Dir, ec);
+        const std::string htmlP1 =
+            md_to_html(mdP1, p1Dir.string(), std::string(), &rendered,
+                       std::string(), false, nullptr, false);
+        std::printf("P1: outline=%zu rendered=%zu\n", outline.size(), rendered.size());
+        check(outline.size() == 2 && rendered.size() == outline.size(),
+              "P1: 围栏内的 $$ 不闭合公式，大纲与渲染标题数一致");
+        check(htmlP1.find("<h1 id=\"toc-0\">Heading</h1>") != std::string::npos &&
+              htmlP1.find("<h1 id=\"toc-1\">Another</h1>") != std::string::npos,
+              "P1: 围栏后的标题仍渲染为 h1");
+        check(htmlP1.find("/end $$") != std::string::npos,
+              "P1: 围栏内 $$ 字面量原样保留");
+    }
+
+    // ---- P2 回归：~~~ 围栏内的 $$ 不得被替换成公式图片 ----
+    {
+        const std::string mdP2 =
+            "~~~text\n"
+            "$$a+b$$\n"
+            "~~~\n\n"
+            "# After Tilde\n";
+        std::vector<PreviewHeading> headingsP2;
+        const fs::path p2Dir = runRoot / L"p2_out";
+        fs::remove_all(p2Dir, ec);
+        fs::create_directories(p2Dir, ec);
+        const std::string htmlP2 =
+            md_to_html(mdP2, p2Dir.string(), std::string(), &headingsP2,
+                       std::string(), false, nullptr, false);
+        check(htmlP2.find("$$a+b$$") != std::string::npos,
+              "P2: ~~~ 围栏中的 $$ 原样保留（不被公式提取）");
+        check(htmlP2.find("<h1 id=\"toc-0\">After Tilde</h1>") != std::string::npos &&
+              headingsP2.size() == 1,
+              "P2: ~~~ 围栏后的标题正常渲染");
+    }
+
     // ---- 回归门禁：javascript: 中性化必须大小写无关 ----
     // 根因（审计 B9）：扫描锚 find('j') 只匹小写，ieq 的大小写声明落空；
     // 导出页（file:// + JS 可执行）里 JavaScript: 变体可直接运行。
@@ -1110,6 +1164,260 @@ int imgExt = 0;
         check(is_openable_image_name("active.svg") &&
               !is_external_openable_image_name("active.svg"),
               "SVG 可在内嵌预览，但不得交给外部默认程序");
+    }
+
+    // ---- V-13 / 旧 #1 回归门禁 ----
+    {
+        std::error_code vec;
+        const fs::path v13Build = runRoot / "v13_build";
+        fs::create_directories(v13Build, vec);
+
+        // [TOC] 只屏蔽正文占位，代码块/行内代码里的字面量必须保留
+        const std::string mdCode =
+            "```\n[TOC]\n```\n\n[TOC]\n\n`[TOC]`\n\n<!-- TOC -->\n\nKeep\n";
+        const std::string htmlCode = md_to_html(mdCode, v13Build.string(), std::string(),
+                                                nullptr, std::string(), false, nullptr, false);
+        auto countSub = [](const std::string& h, const std::string& n) {
+            size_t c = 0, q = 0;
+            while ((q = h.find(n, q)) != std::string::npos) { ++c; q += n.size(); }
+            return c;
+        };
+        const int tocLeft = (int)countSub(htmlCode, "[TOC]");
+        check(tocLeft == 2, "V-13: 仅围栏/行内代码里的 [TOC] 保留，正文占位被屏蔽");
+        check(htmlCode.find("<!-- TOC -->") == std::string::npos,
+              "V-13: 正文 <!-- TOC --> 占位仍被屏蔽");
+        check(htmlCode.find("Keep") != std::string::npos, "V-13: 正文保留");
+
+        // mermaid 块紧跟 --- 不得被吞成 setext 标题
+        const std::string mdMermaid =
+            "```mermaid\ngraph TD; A-->B;\n```\n---\n\n## Real\n";
+        std::vector<PreviewHeading> hm;
+        const std::string htmlM = md_to_html(mdMermaid, v13Build.string(), std::string(),
+                                             &hm, std::string(), false, nullptr, false);
+        check(hm.size() == 1 && hm[0].level == 2 && hm[0].text == "Real",
+              "V-13: mermaid 块不因后随 --- 被吞成 h2 标题");
+        check(htmlM.find("<hr>") != std::string::npos, "V-13: --- 分隔线保留");
+        bool hmClean = true;
+        for (const auto& h : hm)
+            if (h.text.find('\xFF') != std::string::npos) hmClean = false;
+        check(hmClean, "V-13: TOC 标题不得含占位符字节");
+
+        // 块级 $$ 公式紧跟 --- 同样保持独立段落
+        const std::string mdFormula = "$$\nx+y\n$$\n---\n\n## After\n";
+        std::vector<PreviewHeading> hf;
+        const std::string htmlF = md_to_html(mdFormula, v13Build.string(), std::string(),
+                                             &hf, std::string(), false, nullptr, false);
+        check(hf.size() == 1 && hf[0].level == 2 && hf[0].text == "After",
+              "V-13: 块级公式不因后随 --- 被吞成 h2 标题");
+        check(htmlF.find("<hr>") != std::string::npos, "V-13: 公式后的 --- 分隔线保留");
+
+        // 旧 #1: @import 删除把断开的 <scr + ipt> 拼回 <script> 也必须被固定点循环再剥掉
+        std::string fixedPoint =
+            "<style><scr@import url(https://example.invalid/x.css);ipt>alert(1)</script></style>"
+            "<p>keep</p>";
+        sanitizeBrowserHtml(fixedPoint);
+        check(lowerAscii(fixedPoint).find("<script") == std::string::npos,
+              "旧 #1: @import 删除拼回 <script> 必须被固定点净化清除");
+        check(fixedPoint.find("keep") != std::string::npos,
+              "旧 #1: 净化固定点不得吞掉正文");
+    }
+
+    // ---- V-12: 标题来源/编号统一（纯图片、原生 HTML <hN>、# [TOC]、属性解析） ----
+    {
+        std::error_code vec;
+        const fs::path v12Build = runRoot / "v12_build";
+        fs::create_directories(v12Build, vec);
+        const std::string mdH =
+            "# ![alt text](https://example.invalid/pic.png)\n"
+            "\n"
+            "<h2 title=\"a>b\" data-id=\"custom\">Raw HTML heading</h2>\n"
+            "\n"
+            "## Markdown heading\n"
+            "\n"
+            "# [TOC]\n"
+            "\n"
+            "### Tail\n";
+        std::vector<PreviewHeading> out, ref;
+        extractOutlineHeadings(mdH, out);
+        const std::string htmlH =
+            md_to_html(mdH, v12Build.string(), std::string(), &ref,
+                       std::string(), false, nullptr, false);
+        check(out.size() == 3, "V-12: 大纲标题数 = 3（纯图片计入/raw HTML 不计/空 [TOC] 跳过）");
+        check(ref.size() == out.size(), "V-12: md_to_html 与大纲标题数一致");
+        bool idsSame = ref.size() == out.size();
+        for (size_t i = 0; idsSame && i < ref.size(); ++i)
+            if (ref[i].id != out[i].id || ref[i].level != out[i].level) idsSame = false;
+        check(idsSame, "V-12: 两条路径 toc-N 编号/级别一致");
+        check(out.size() > 0 && out[0].text == "alt text" && out[0].id == "toc-0",
+              "V-12: 纯图片标题保留 alt 文本并编号 toc-0");
+        check(out.size() > 2 && out[2].text == "Tail" && out[2].id == "toc-2",
+              "V-12: # [TOC] 空标题两边都跳过，后续编号不错位");
+        check(htmlH.find("<h2 title=\"a>b\" data-id=\"custom\">Raw HTML heading</h2>") !=
+                  std::string::npos,
+              "V-12: 原生 HTML <hN> 原样保留（不注入 id、不切坏引号内 '>'）");
+        check(htmlH.find("data-id=\"toc-") == std::string::npos,
+              "V-12: data-id 不得被当成 id 改写");
+        check(htmlH.find("<h2 id=\"toc-1\">Markdown heading</h2>") != std::string::npos,
+              "V-12: Markdown 标题注入 toc-1（未受前面 raw HTML h2 影响）");
+        check(htmlH.find("id=\"toc-0\"") != std::string::npos,
+              "V-12: 纯图片 Markdown 标题也注入 toc-0");
+    }
+
+    // ---- 回归门禁：WinHTTP 自动跟随 3xx 导致手工跳转/fragment 剥离失效 ----
+    // 根因：WinHTTP 默认自动跟随 302/307/308，手工 hop 循环与 resolve_redirect
+    // 根本没机会执行；自动跟随时 Location 里的 #frag_marker 甚至被当作请求目标
+    // 发给服务器，带签名的 query 随之失效。修复用 WINHTTP_DISABLE_REDIRECTS
+    // 关掉自动跟随（见 core/AiApiClient.cpp），每跳自行剥掉 fragment。
+    {
+        const std::string tricky =
+            "http://127.0.0.1:14388/start?sig=a/b#frag_marker";
+        const pecia_url::UrlParts p = pecia_url::splitUrl(tricky);
+        check(pecia_url::pathAndQueryNoFragment(tricky) == "/start?sig=a/b" &&
+              p.query == "?sig=a/b" && p.fragment == "#frag_marker",
+              "请求目标拆分：保留含 '/' 的 query、剥掉 #fragment");
+
+        struct LoopbackRedirect {
+            SOCKET la = INVALID_SOCKET, lb = INVALID_SOCKET;
+            int portA = 0, portB = 0;
+            std::atomic<bool> stop{false};
+            std::mutex mu;
+            std::string reqA, reqB;
+            std::thread ta, tb;
+            bool wsaOk = false;
+
+            static SOCKET listenOnLoopback(int& port)
+            {
+                SOCKET s = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+                if (s == INVALID_SOCKET) return INVALID_SOCKET;
+                sockaddr_in addr{};
+                addr.sin_family = AF_INET;
+                addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                addr.sin_port = 0;
+                if (::bind(s, reinterpret_cast<sockaddr*>(&addr),
+                           static_cast<int>(sizeof(addr))) != 0 ||
+                    ::listen(s, 4) != 0) {
+                    ::closesocket(s);
+                    return INVALID_SOCKET;
+                }
+                int len = static_cast<int>(sizeof(addr));
+                if (::getsockname(s, reinterpret_cast<sockaddr*>(&addr), &len) != 0) {
+                    ::closesocket(s);
+                    return INVALID_SOCKET;
+                }
+                port = ntohs(addr.sin_port);
+                return s;
+            }
+
+            void serve(SOCKET listener, bool isA, std::string& slot)
+            {
+                while (!stop.load()) {
+                    fd_set fds;
+                    FD_ZERO(&fds);
+                    FD_SET(listener, &fds);
+                    timeval tv{0, 200000};
+                    if (::select(0, &fds, nullptr, nullptr, &tv) <= 0) continue;
+                    SOCKET c = ::accept(listener, nullptr, nullptr);
+                    if (c == INVALID_SOCKET) continue;
+                    char buf[4096];
+                    const int n = ::recv(c, buf, sizeof(buf) - 1, 0);
+                    std::string req;
+                    if (n > 0) {
+                        buf[n] = '\0';
+                        const size_t eol = std::string(buf).find("\r\n");
+                        req = std::string(buf, eol == std::string::npos
+                                                   ? static_cast<size_t>(n) : eol);
+                    }
+                    {
+                        std::lock_guard<std::mutex> g(mu);
+                        slot = req;
+                    }
+                    std::string resp;
+                    if (isA) {
+                        char loc[256];
+                        std::snprintf(loc, sizeof(loc),
+                            "HTTP/1.1 302 Found\r\n"
+                            "Location: http://127.0.0.1:%d/target_unique?x=1&sig=a/b#frag_marker\r\n"
+                            "Content-Length: 0\r\nConnection: close\r\n\r\n", portB);
+                        resp = loc;
+                    } else if (req == "GET /target_unique?x=1&sig=a/b HTTP/1.1") {
+                        const std::string body = "PNG_LOOPBACK_REDIRECT_BODY";
+                        resp = "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\n"
+                               "Content-Length: " + std::to_string(body.size()) +
+                               "\r\nConnection: close\r\n\r\n" + body;
+                    } else {
+                        resp = "HTTP/1.1 404 Not Found\r\n"
+                               "Content-Length: 0\r\nConnection: close\r\n\r\n";
+                    }
+                    ::send(c, resp.data(), static_cast<int>(resp.size()), 0);
+                    ::closesocket(c);
+                }
+            }
+
+            bool start()
+            {
+                WSADATA wsa;
+                if (::WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return false;
+                wsaOk = true;
+                la = listenOnLoopback(portA);
+                lb = listenOnLoopback(portB);
+                if (la == INVALID_SOCKET || lb == INVALID_SOCKET) return false;
+                ta = std::thread([this] { serve(la, true, reqA); });
+                tb = std::thread([this] { serve(lb, false, reqB); });
+                return true;
+            }
+
+            std::string req(const std::string& slot)
+            {
+                std::lock_guard<std::mutex> g(mu);
+                return slot;
+            }
+
+            ~LoopbackRedirect()
+            {
+                stop.store(true);
+                for (SOCKET l : {la, lb}) {
+                    if (l == INVALID_SOCKET) continue;
+                    SOCKET c = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+                    if (c != INVALID_SOCKET) {
+                        sockaddr_in addr{};
+                        addr.sin_family = AF_INET;
+                        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                        int len = static_cast<int>(sizeof(addr));
+                        if (::getsockname(l, reinterpret_cast<sockaddr*>(&addr), &len) == 0)
+                            ::connect(c, reinterpret_cast<sockaddr*>(&addr),
+                                      static_cast<int>(sizeof(addr)));
+                        ::closesocket(c);
+                    }
+                }
+                if (ta.joinable()) ta.join();
+                if (tb.joinable()) tb.join();
+                if (la != INVALID_SOCKET) ::closesocket(la);
+                if (lb != INVALID_SOCKET) ::closesocket(lb);
+                if (wsaOk) ::WSACleanup();
+            }
+        };
+
+        LoopbackRedirect srv;
+        const bool loopbackOk = srv.start();
+        check(loopbackOk, "双端口 loopback 服务器启动（3xx 手工跳转前置）");
+        if (loopbackOk) {
+            const std::string url =
+                "http://127.0.0.1:" + std::to_string(srv.portA) +
+                "/start?sig=a/b#frag_marker";
+            const fs::path dest = runRoot / "redirect_loopback.png";
+            const RemoteFetchFn fetch = default_remote_fetch();
+            const bool ok = fetch && fetch(url, dest.string());
+            const std::string gotA = srv.req(srv.reqA);
+            const std::string gotB = srv.req(srv.reqB);
+            std::printf("  302 A 请求行 = %s\n  B 请求行 = %s\n",
+                        gotA.c_str(), gotB.c_str());
+            check(gotA == "GET /start?sig=a/b HTTP/1.1",
+                  "首跳请求行不含 #frag_marker、query 完整");
+            check(gotB == "GET /target_unique?x=1&sig=a/b HTTP/1.1",
+                  "手工跳转后的请求行剥掉 Location 的 #frag_marker 且保留 ?x=1&sig=a/b");
+            check(ok && readAll(dest) == "PNG_LOOPBACK_REDIRECT_BODY",
+                  "302 手工跳转后最终图片落盘且字节正确");
+        }
     }
 
     std::printf("\n%d checks, %d failed\n", checks, fails);

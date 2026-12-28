@@ -991,6 +991,14 @@ public:
     std::string m_pendingTheme;
     static void s_applyThemeDeferred(void *data);
 
+    // Old #11: settings.ini changes arrive through Config::awakeChange while
+    // a pulldown menu may still be in its modal FLTK loop. Rebuilding menu
+    // labels / the script bar there invalidates item text pointers that the
+    // open menu is holding. Coalesce watcher notifications and run
+    // syncFromConfig once no menu/modal grab is active.
+    bool m_configSyncScheduled = false;
+    static void s_configSyncDeferred(void *data);
+
     // Deferred line-number width refresh (named callback so it can be
     // removed in the destructor; an anonymous lambda timeout would fire on
     // a destroyed 'this' if the window closes within the 0.0s window).

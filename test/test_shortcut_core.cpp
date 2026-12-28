@@ -85,6 +85,21 @@ static void test_parse_special_keys() {
     CHECK(shortcutParse("Ctrl+0", &c));
     CHECK(c.key == '0');
     CHECK(shortcutToString(c) == "Ctrl+0");
+    // V-34: '&' must round-trip; unknown keys must neither serialize as "?"
+    // nor pass validation.
+    ShortcutCombo amp;
+    amp.key = '&';
+    amp.mods = FL_CTRL;
+    CHECK(shortcutToString(amp) == "Ctrl+&");
+    CHECK(shortcutParse("Ctrl+&", &c));
+    CHECK(c.key == '&');
+    CHECK(c.mods == FL_CTRL);
+    CHECK(shortcutValidate(amp) == nullptr);
+    ShortcutCombo unknown;
+    unknown.key = 0x1F;
+    unknown.mods = FL_CTRL;
+    CHECK(shortcutToString(unknown).empty());
+    CHECK(shortcutValidate(unknown) != nullptr);
 }
 
 static void test_parse_invalid() {

@@ -453,6 +453,17 @@ static void test_parse_meta_tolerance() {
     CHECK(m.names.size() == 1);
 }
 
+static void test_parse_meta_bom() {
+    // Old #21: script.save writes a UTF-8 BOM; the meta block must still
+    // open so @name is not lost.
+    ScriptMeta m = scriptParseMeta(
+        "\xEF\xBB\xBF-- ==Meta==\n-- @name BOM Name\n-- ==/Meta==\n");
+    CHECK(m.valid);
+    CHECK(m.names.find("en") != m.names.end());
+    if (m.names.find("en") != m.names.end())
+        CHECK(m.names["en"] == "BOM Name");
+}
+
 static void test_display_name_uses_supplied_catalog() {
     const std::string root = g_tmpRoot + "/display_catalog";
     mkDir("display_catalog");
@@ -486,6 +497,7 @@ int main() {
     test_parse_meta_full();
     test_parse_meta_invalid();
     test_parse_meta_tolerance();
+    test_parse_meta_bom();
     test_display_name_uses_supplied_catalog();
     teardown();
     if (test::failCount() == 0) {

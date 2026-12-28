@@ -222,11 +222,15 @@ void MainWindow::registerHostOps()
         if (GetCurrentThreadId() == uiTid) {
             // Same UI thread: run it inline. The answer has to be there
             // before the caller returns (the script bar waits for it).
-            HostHandlerScope scope;
-            fn(arg);
+            {
+                HostHandlerScope scope;
+                fn(arg);
+            }
             // A packet may have arrived from another thread while this
             // handler ran. Let the EVENT LOOP drain it - draining it here
             // would nest that packet inside the script that just called us.
+            // scope must be destroyed before the check (old #9): while it is
+            // alive g_inHostHandler >= 1, so the condition was always false.
             if (g_inHostHandler == 0) wakeForPendingQueue();
             return;
         }
@@ -788,7 +792,7 @@ void MainWindow::registerHostOps()
     }});
 
     reg.add({"lua.run",
-             "Run a Lua script against the ACTIVE document. Executes on a scratch copy: a failed run changes nothing. Returns {verdict: pass|error, output, result, error, truncated, applied}. headless (default true) captures win:message/question/input/select as text so no modal can stall the UI thread.",
+             "Run a Lua script against the ACTIVE document. Executes on a scratch copy: a failed run does not commit scratch edits, but pecia.doc_* direct host writes that already succeeded stay applied (then applied is true even on error/timeout; read the document back). Returns {verdict: pass|error, output, result, error, truncated, applied}. headless (default true) captures win:message/question/input/select as text so no modal can stall the UI thread.",
              {{"code", "string", "script text"},
               {"sel_start", "int?", "byte offset of the selection start"},
               {"sel_end", "int?", "byte offset of the selection end (exclusive)"},
@@ -950,8 +954,8 @@ void MainWindow::registerHostOps()
                 }
             }
             if (!given) {
-                if (!p.defValue.empty() || !p.choices.empty()) {
-                    v = p.defValue;             // dropdowns default to first
+                if (p.hasDefault || !p.choices.empty()) {
+                    v = p.defValue;             // explicit empty default stays ""
                     if (v.empty() && !p.choices.empty()) v = p.choices.front();
                 } else {
                     return OpOutcome::fail("bad_arg: param missing: " + p.name);

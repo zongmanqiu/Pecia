@@ -299,14 +299,24 @@ bool metaStartsWith(const std::string &s, const char *p) {
 
 ScriptMeta scriptParseMeta(const std::string &headerText) {
     ScriptMeta meta;
+    // Old #21: scripts saved by script.save carry a UTF-8 BOM. Without this
+    // the first line became "\xEF\xBB\xBF-- ==Meta==", which is not a Lua
+    // comment, so the meta block never opened and @name was lost.
+    std::string text = headerText;
+    if (text.size() >= 3 &&
+        (unsigned char)text[0] == 0xEF &&
+        (unsigned char)text[1] == 0xBB &&
+        (unsigned char)text[2] == 0xBF) {
+        text.erase(0, 3);
+    }
     bool inBlock = false;
     size_t pos = 0;
-    while (pos < headerText.size()) {
-        size_t nl = headerText.find('\n', pos);
+    while (pos < text.size()) {
+        size_t nl = text.find('\n', pos);
         std::string line = nl == std::string::npos
-                               ? headerText.substr(pos)
-                               : headerText.substr(pos, nl - pos);
-        pos = nl == std::string::npos ? headerText.size() : nl + 1;
+                               ? text.substr(pos)
+                               : text.substr(pos, nl - pos);
+        pos = nl == std::string::npos ? text.size() : nl + 1;
 
         std::string t = metaTrim(line);
         // Only Lua line comments count; anything else inside the block
@@ -357,8 +367,17 @@ static ScriptMeta scriptLoadMetaFile(const std::string &full) {
     std::string header;
     char buf[512];
     for (int i = 0; i < kScriptMetaMaxLines && fgets(buf, sizeof(buf), fp); ++i) {
-        header += buf;
-        std::string t = metaTrim(buf);
+        const char *lineText = buf;
+        // Old #21: skip the UTF-8 BOM on line 1 so the first comment line is
+        // still recognised as a comment and does not end the header scan.
+        if (i == 0 && strlen(buf) >= 3 &&
+            (unsigned char)buf[0] == 0xEF &&
+            (unsigned char)buf[1] == 0xBB &&
+            (unsigned char)buf[2] == 0xBF) {
+            lineText = buf + 3;
+        }
+        header += lineText;
+        std::string t = metaTrim(lineText);
         if (!t.empty() && !metaStartsWith(t, "--"))
             break;   // first code line ends the header area
     }

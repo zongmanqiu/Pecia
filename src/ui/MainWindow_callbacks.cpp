@@ -72,8 +72,12 @@ static std::wstring widen(const std::string &utf8) {
 
 //   - In multi-tab mode: creates a new tab, leaving existing ones alone.
 void MainWindow::cbNew(Fl_Widget * /*w*/, void *data) {
+    try {
     MainWindow *self = static_cast<MainWindow *>(data);
     if (self) self->newFile();
+    } catch (...) {
+        opLog("MainWindow::cbNew: swallowed exception");
+    }
 }
 
 // File > New Window - launch a fresh, independent Pecia process so the
@@ -81,6 +85,7 @@ void MainWindow::cbNew(Fl_Widget * /*w*/, void *data) {
 // current window's tabs. We pass the current window position via
 // PECIA_POS environment variable so the new window cascades.
 void MainWindow::cbNewWindow(Fl_Widget * /*w*/, void *data) {
+    try {
     MainWindow *self = static_cast<MainWindow *>(data);
 #if defined(_WIN32)
     wchar_t exePathW[MAX_PATH] = L"";
@@ -103,9 +108,13 @@ void MainWindow::cbNewWindow(Fl_Widget * /*w*/, void *data) {
     char *argv[] = { __argv[0], nullptr };
     execv(__argv[0], argv);
 #endif
+    } catch (...) {
+        opLog("MainWindow::cbNewWindow: swallowed exception");
+    }
 }
 
 void MainWindow::cbOpen(Fl_Widget * /*w*/, void *data) {
+    try {
     MainWindow *self = static_cast<MainWindow *>(data);
     if (!self) return;
 
@@ -186,26 +195,42 @@ void MainWindow::cbOpen(Fl_Widget * /*w*/, void *data) {
     psiResult->Release();
     pfd->Release();
     self->scheduleTrimSoon();   // 对话框关闭：回收其加载的 DLL 工作集
+    } catch (...) {
+        opLog("MainWindow::cbOpen: swallowed exception");
+    }
 }
 
 void MainWindow::cbSave(Fl_Widget * /*w*/, void *data) {
+    try {
     MainWindow *self = static_cast<MainWindow *>(data);
     if (self) self->doSave(self->activeTabIndex());
     if (self) self->scheduleTrimSoon();
+    } catch (...) {
+        opLog("MainWindow::cbSave: swallowed exception");
+    }
 }
 
 void MainWindow::cbSaveAs(Fl_Widget * /*w*/, void *data) {
+    try {
     MainWindow *self = static_cast<MainWindow *>(data);
     if (self) self->doSaveAs(self->activeTabIndex());
     if (self) self->scheduleTrimSoon();
+    } catch (...) {
+        opLog("MainWindow::cbSaveAs: swallowed exception");
+    }
 }
 
 void MainWindow::cbClose(Fl_Widget * /*w*/, void *data) {
+    try {
     MainWindow *self = static_cast<MainWindow *>(data);
     if (self) self->closeCurrentTab();
+    } catch (...) {
+        opLog("MainWindow::cbClose: swallowed exception");
+    }
 }
 
 void MainWindow::cbExit(Fl_Widget * /*w*/, void *data) {
+    try {
     MainWindow *self = static_cast<MainWindow *>(data);
     if (!self) return;
     // Close all tabs (prompting for each unsaved one). When only one tab
@@ -222,9 +247,13 @@ void MainWindow::cbExit(Fl_Widget * /*w*/, void *data) {
         if (!self->closeCurrentTab()) return;   // user cancelled (last tab)
     }
     Fl::hide_all_windows();
+    } catch (...) {
+        opLog("MainWindow::cbExit: swallowed exception");
+    }
 }
 
 void MainWindow::cbUndo(Fl_Widget * /*w*/, void *data) {
+    try {
     MainWindow *self = static_cast<MainWindow *>(data);
     if (!self || !self->activeTab() || !self->activeTab()->doc->isEditable()) return;
     opLog("undo: begin len=%d", self->activeTab()->editor->buffer()->length());
@@ -232,21 +261,33 @@ void MainWindow::cbUndo(Fl_Widget * /*w*/, void *data) {
     opLog("undo: end len=%d canUndo=%d",
           self->activeTab()->editor->buffer()->length(),
           self->activeTab()->editor->buffer()->can_undo());
+    } catch (...) {
+        opLog("MainWindow::cbUndo: swallowed exception");
+    }
 }
 
 void MainWindow::cbRedo(Fl_Widget * /*w*/, void *data) {
+    try {
     MainWindow *self = static_cast<MainWindow *>(data);
     if (!self || !self->activeTab() || !self->activeTab()->doc->isEditable()) return;
     Fl_Text_Editor::kf_redo(0, self->activeTab()->editor);
+    } catch (...) {
+        opLog("MainWindow::cbRedo: swallowed exception");
+    }
 }
 
 void MainWindow::cbCut(Fl_Widget * /*w*/, void *data) {
+    try {
     MainWindow *self = static_cast<MainWindow *>(data);
     if (!self || !self->activeTab() || !self->activeTab()->doc->isEditable()) return;
     Fl_Text_Editor::kf_cut(0, self->activeTab()->editor);
+    } catch (...) {
+        opLog("MainWindow::cbCut: swallowed exception");
+    }
 }
 
 void MainWindow::cbCopy(Fl_Widget * /*w*/, void *data) {
+    try {
     MainWindow *self = static_cast<MainWindow *>(data);
     if (!self || !self->activeTab()) return;
     // 预览选区优先：预览是只读视图，复制的是渲染出来的文字。仅在"焦点在
@@ -260,9 +301,13 @@ void MainWindow::cbCopy(Fl_Widget * /*w*/, void *data) {
         }
     }
     Fl_Text_Editor::kf_copy(0, self->activeTab()->editor);
+    } catch (...) {
+        opLog("MainWindow::cbCopy: swallowed exception");
+    }
 }
 
 void MainWindow::cbPaste(Fl_Widget * /*w*/, void *data) {
+    try {
     MainWindow *self = static_cast<MainWindow *>(data);
     if (!self || !self->activeTab() || !self->activeTab()->doc->isEditable()) return;
     Editor *ed = self->activeTab()->editor;
@@ -270,9 +315,13 @@ void MainWindow::cbPaste(Fl_Widget * /*w*/, void *data) {
     // 由 Editor::pasteMedia 自己判断）。有文本时它立刻返回 false，走默认粘贴。
     if (ed && ed->pasteMedia()) return;
     Fl_Text_Editor::kf_paste(0, ed);
+    } catch (...) {
+        opLog("MainWindow::cbPaste: swallowed exception");
+    }
 }
 
 void MainWindow::cbDelete(Fl_Widget * /*w*/, void *data) {
+    try {
     MainWindow *self = static_cast<MainWindow *>(data);
     if (!self || !self->activeTab() || !self->activeTab()->doc->isEditable()) return;
     Fl_Text_Buffer *buf = self->activeTab()->doc->buffer();
@@ -285,9 +334,13 @@ void MainWindow::cbDelete(Fl_Widget * /*w*/, void *data) {
     } else {
         Fl_Text_Editor::kf_delete(0, self->activeTab()->editor);
     }
+    } catch (...) {
+        opLog("MainWindow::cbDelete: swallowed exception");
+    }
 }
 
 void MainWindow::cbSelectAll(Fl_Widget * /*w*/, void *data) {
+    try {
     MainWindow *self = static_cast<MainWindow *>(data);
     if (!self || !self->activeTab()) return;
     // 与 cbCopy 同一条路由：焦点在预览 / 仅预览 → 选预览里的文字，
@@ -302,6 +355,9 @@ void MainWindow::cbSelectAll(Fl_Widget * /*w*/, void *data) {
     Fl_Text_Buffer *buf = self->activeTab()->doc->buffer();
     buf->select(0, buf->length());
     self->activeTab()->editor->redraw();
+    } catch (...) {
+        opLog("MainWindow::cbSelectAll: swallowed exception");
+    }
 }
 
 // 当前时间/日期（记事本同款，F5）。有选区时替换选区，否则插在光标处；
@@ -412,6 +468,7 @@ static std::string url_encode(const std::string &s)
 
 // 按配置的搜索引擎 URL 模板搜索选中内容（%s = 选中内容）
 void MainWindow::cbSearchSelection(Fl_Widget * /*w*/, void *data) {
+    try {
     MainWindow *self = static_cast<MainWindow *>(data);
     if (!self || !self->activeTab()) return;
     std::string sel = selected_trimmed(self->activeTab()->doc->buffer());
@@ -426,6 +483,9 @@ void MainWindow::cbSearchSelection(Fl_Widget * /*w*/, void *data) {
     else
         url += enc;   // 模板不含 %s：追加到末尾
     ShellExecuteW(nullptr, L"open", widen(url).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    } catch (...) {
+        opLog("MainWindow::cbSearchSelection: swallowed exception");
+    }
 }
 
 // 选中内容"引用到 AI"：把选区放进 AI 输入框待发送，**不自动发请求、不清空
@@ -433,6 +493,7 @@ void MainWindow::cbSearchSelection(Fl_Widget * /*w*/, void *data) {
 // 默认（报告 P0）。 AI 栏按需打开（幂等），输入框追加在已有文字之后；用户写
 // 好指令自己点发送。与"搜索选中内容"的区别：这里不加工内容、不选搜索引擎。
 void MainWindow::cbSendToAi(Fl_Widget * /*w*/, void *data) {
+    try {
     MainWindow *self = static_cast<MainWindow *>(data);
     if (!self) return;
     Tab *tab = self->activeTab();
@@ -440,6 +501,9 @@ void MainWindow::cbSendToAi(Fl_Widget * /*w*/, void *data) {
     std::string sel = selected_trimmed(tab->doc->buffer());
     if (sel.empty()) return;
     self->quoteToAiChat(sel);            // 保留选区：原文还在，可继续引用或改写
+    } catch (...) {
+        opLog("MainWindow::cbSendToAi: swallowed exception");
+    }
 }
 
 // 把文本交给 AI 窗口。**文件即状态**：直接把文本作为一条 user 记录追加进
@@ -488,6 +552,7 @@ bool MainWindow::sendToAiChatWithOffset(const std::string &text,
 }
 
 void MainWindow::cbFind(Fl_Widget * /*w*/, void *data) {
+    try {
     MainWindow *self = static_cast<MainWindow *>(data);
     if (!self) return;
     if (self->m_findBar->visible()) {
@@ -496,23 +561,35 @@ void MainWindow::cbFind(Fl_Widget * /*w*/, void *data) {
     } else {
         self->showFindBar(false);
     }
+    } catch (...) {
+        opLog("MainWindow::cbFind: swallowed exception");
+    }
 }
 
 void MainWindow::cbFindNext(Fl_Widget * /*w*/, void *data) {
+    try {
     MainWindow *self = static_cast<MainWindow *>(data);
     if (!self) return;
     if (!self->m_findBar->visible()) self->showFindBar(false);
     self->m_findBar->findNext();
+    } catch (...) {
+        opLog("MainWindow::cbFindNext: swallowed exception");
+    }
 }
 
 void MainWindow::cbFindPrev(Fl_Widget * /*w*/, void *data) {
+    try {
     MainWindow *self = static_cast<MainWindow *>(data);
     if (!self) return;
     if (!self->m_findBar->visible()) self->showFindBar(false);
     self->m_findBar->findPrev();
+    } catch (...) {
+        opLog("MainWindow::cbFindPrev: swallowed exception");
+    }
 }
 
 void MainWindow::cbReplace(Fl_Widget * /*w*/, void *data) {
+    try {
     MainWindow *self = static_cast<MainWindow *>(data);
     if (!self) return;
     if (self->m_findBar->visible()) {
@@ -521,25 +598,41 @@ void MainWindow::cbReplace(Fl_Widget * /*w*/, void *data) {
     } else {
         self->showFindBar(true);
     }
+    } catch (...) {
+        opLog("MainWindow::cbReplace: swallowed exception");
+    }
 }
 
 
 void MainWindow::cbZoomIn(Fl_Widget * /*w*/, void *data) {
+    try {
     MainWindow *self = static_cast<MainWindow *>(data);
     if (self) self->setFontSize(self->fontSize() + 1);
+    } catch (...) {
+        opLog("MainWindow::cbZoomIn: swallowed exception");
+    }
 }
 
 void MainWindow::cbZoomOut(Fl_Widget * /*w*/, void *data) {
+    try {
     MainWindow *self = static_cast<MainWindow *>(data);
     if (self) self->setFontSize(self->fontSize() - 1);
+    } catch (...) {
+        opLog("MainWindow::cbZoomOut: swallowed exception");
+    }
 }
 
 void MainWindow::cbZoomReset(Fl_Widget * /*w*/, void *data) {
+    try {
     MainWindow *self = static_cast<MainWindow *>(data);
     if (self) self->setFontSize(self->m_baseFontSize);
+    } catch (...) {
+        opLog("MainWindow::cbZoomReset: swallowed exception");
+    }
 }
 
 void MainWindow::cbToggleWrap(Fl_Widget * /*w*/, void *data) {
+    try {
     MainWindow *self = static_cast<MainWindow *>(data);
     if (!self) return;
     bool on = !self->m_cfg->getWrap();
@@ -549,9 +642,13 @@ void MainWindow::cbToggleWrap(Fl_Widget * /*w*/, void *data) {
     }
     self->m_cfg->setWrap(on);
     if (self->m_wrapItem) { if (on) self->m_wrapItem->set(); else self->m_wrapItem->clear(); }
+    } catch (...) {
+        opLog("MainWindow::cbToggleWrap: swallowed exception");
+    }
 }
 
 void MainWindow::cbToggleLineNumbers(Fl_Widget * /*w*/, void *data) {
+    try {
     MainWindow *self = static_cast<MainWindow *>(data);
     if (!self) return;
     bool on = !self->m_cfg->getLineNumbers();
@@ -564,6 +661,9 @@ void MainWindow::cbToggleLineNumbers(Fl_Widget * /*w*/, void *data) {
     self->m_cfg->setLineNumbers(on);
     if (self->m_lineNumbersItem) { if (on) self->m_lineNumbersItem->set(); else self->m_lineNumbersItem->clear(); }
     if (on) self->updateLinenumberWidth();
+    } catch (...) {
+        opLog("MainWindow::cbToggleLineNumbers: swallowed exception");
+    }
 }
 
 void MainWindow::refreshAll() {
@@ -614,25 +714,47 @@ struct DeferredRefreshAll {
 void runDeferredRefreshAll(void *data) {
     auto *task = static_cast<DeferredRefreshAll *>(data);
     if (!task) return;
-    if (task->alive->load()) task->window->refreshAll();
+    // Red line 6: Fl::awake / timer callback - never let an exception escape.
+    try {
+        if (!task->alive || !task->alive->load() || !task->window) {
+            delete task;
+            return;
+        }
+        // Like s_configSyncDeferred: Settings > Refresh is armed from a
+        // pulldown callback whose modal Fl::wait loop still holds pointers
+        // into the menu arrays that refreshAll() replaces.
+        if (Fl::grab() || Fl::modal()) {
+            Fl::remove_timeout(runDeferredRefreshAll, task);
+            Fl::add_timeout(0.05, runDeferredRefreshAll, task);
+            return;
+        }
+        task->window->refreshAll();
+    } catch (...) {
+        opLog("runDeferredRefreshAll: swallowed exception");
+    }
     delete task;
 }
 
 } // namespace
 
 void MainWindow::cbRefreshAll(Fl_Widget * /*w*/, void *data) {
+    try {
     MainWindow *self = static_cast<MainWindow *>(data);
     if (!self || !self->m_alive->load()) return;
     // Menu text pointers belong to m_menuTexts; replace them after the
     // pulldown callback that requested the refresh has returned.
     auto *task = new DeferredRefreshAll{self, self->m_alive};
     Fl::awake(runDeferredRefreshAll, task);
+    } catch (...) {
+        opLog("MainWindow::cbRefreshAll: swallowed exception");
+    }
 }
 
 // Open the exe-adjacent script/ folder in Explorer so the user can add,
 // edit, or delete their Lua scripts directly. Creates the folder on first
 // use so the entry point always works.
 void MainWindow::cbOpenScriptFolder(Fl_Widget * /*w*/, void *data) {
+    try {
     MainWindow *self = static_cast<MainWindow *>(data);
     if (!self) return;
 
@@ -660,9 +782,13 @@ void MainWindow::cbOpenScriptFolder(Fl_Widget * /*w*/, void *data) {
     if (!dir.empty()) {
         ShellExecuteW(nullptr, L"open", widen(dir).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
     }
+    } catch (...) {
+        opLog("MainWindow::cbOpenScriptFolder: swallowed exception");
+    }
 }
 
 void MainWindow::cbSettings(Fl_Widget * /*w*/, void *data) {
+    try {
     MainWindow *self = static_cast<MainWindow *>(data);
     if (!self) return;
 
@@ -690,7 +816,9 @@ void MainWindow::cbSettings(Fl_Widget * /*w*/, void *data) {
         // and their later saveSettings() could overwrite our false.
         self->m_cfg->setMultiTab(false);
         if (!self->detachExtraTabsToNewWindows()) {
-            // User cancelled a Save As during detach - revert.
+            // Detach aborted: the user cancelled a Save As prompt, a save
+            // failed, or spawning one of the detached windows failed (the
+            // detach returns false in all of these cases). Revert multi_tab.
             self->m_cfg->setMultiTab(true);
             // Still apply the rest of the settings (tab width, etc.).
             self->applySettings(*self->m_cfg);
@@ -699,6 +827,9 @@ void MainWindow::cbSettings(Fl_Widget * /*w*/, void *data) {
     }
 
     self->applySettings(*self->m_cfg);
+    } catch (...) {
+        opLog("MainWindow::cbSettings: swallowed exception");
+    }
 }
 
 // Style an Fl_File_Chooser to match the application's look.
@@ -715,14 +846,18 @@ void MainWindow::applySettings(Config &cfg) {
     // Font face is owned by the single source of truth `editor_font`
     // (View > Font / syncFromConfig); the legacy font_id key is dead and
     // no longer forced onto the editors here.
-    int fontSize = cfg.getUiFontSize();
-    if (fontSize != m_baseFontSize) {
+    // The UI bridge (core/editor dialogs) holds its own copy of the theme
+    // pointer and UI font size: refresh it when Settings applies a new font
+    // size so later error dialogs scale like the rest of the UI (old #16).
+    installUiBridge(&m_theme, cfg.getUiFontSize());
+    const int uiFontSize = cfg.getUiFontSize();
+    if (uiFontSize != m_baseFontSize) {
         // The Settings dialog changed the BASE size: reset the zoom to
         // the new base and clear the persisted zoom, otherwise the stale
         // editor_zoom_size would override the newly chosen base on the
         // next startup.
-        m_baseFontSize = fontSize;
-        m_editorFontSize = fontSize;
+        m_baseFontSize = uiFontSize;
+        m_editorFontSize = uiFontSize;
         m_cfg->setEditorZoomSize(0);
         // Preview scale is synced after all editors receive the new size
         // below; syncing here would compute from the old editor textsize().
@@ -730,9 +865,20 @@ void MainWindow::applySettings(Config &cfg) {
     bool ln = cfg.getLineNumbers();
     bool wrap = cfg.getWrap();
 
+    // Editors follow the live zoom size (m_editorFontSize), never the bare UI
+    // base size: applying Options used to snap every zoomed tab back to
+    // ui_font_size while m_editorFontSize kept its old value, so the next
+    // newly-opened tab came up at a different size than the existing ones.
+    const int editorFontSize = m_editorFontSize;
     for (auto &t : m_tabsList) {
-        t.editor->textsize(fontSize);
-        t.editor->linenumber_size(fontSize);
+        // Only reset editors whose size actually differs from the live value
+        // (a freshly opened tab is already created at m_editorFontSize).
+        if (t.editor->textsize() != editorFontSize) {
+            t.editor->textsize(editorFontSize);
+            t.editor->syncStyleFont();
+        }
+        if (t.editor->linenumber_size() != editorFontSize)
+            t.editor->linenumber_size(editorFontSize);
         t.editor->linenumber_width(0);  // will be set by updateLinenumberWidth()
         t.editor->wrap_mode(wrap ? Fl_Text_Display::WRAP_AT_BOUNDS
                                   : Fl_Text_Display::WRAP_NONE, 0);
@@ -781,9 +927,13 @@ void MainWindow::applySettings(Config &cfg) {
 }
 
 void MainWindow::cbAbout(Fl_Widget * /*w*/, void *data) {
+    try {
     MainWindow *self = static_cast<MainWindow *>(data);
     showAboutDialog(self ? &self->m_theme : nullptr,
                     self ? self->m_cfg->getUiFontSize() : 14);
+    } catch (...) {
+        opLog("MainWindow::cbAbout: swallowed exception");
+    }
 }
 
 // Help > Check for Updates - opens the update page (see ui/UpdateDialog.h).
@@ -810,13 +960,15 @@ static bool shellOpenFile(const std::wstring &wpath)
 {
     HINSTANCE r = ShellExecuteW(nullptr, L"open", wpath.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
     if ((INT_PTR)r > 32) return true;
-    uiBridge()->message("Pecia",
+    if (UiBridge *bridge = uiBridge())
+        bridge->message("Pecia",
                         "no program is associated with .html files on this system", "OK");
     return false;
 }
 
 void MainWindow::cbUserGuide(Fl_Widget * /*w*/, void * /*data*/)
 {
+    try {
     const std::string dir = pathutil::exeDir();
     // zh-CN and zh-TW both read the simplified-Chinese edition; every other
     // language gets English.
@@ -829,7 +981,8 @@ void MainWindow::cbUserGuide(Fl_Widget * /*w*/, void * /*data*/)
                         : guideFileExists(dir + english)  ? dir + english
                                                           : std::string();
     if (target.empty()) {
-        uiBridge()->message("Pecia",
+        if (UiBridge *bridge = uiBridge())
+            bridge->message("Pecia",
                             "docs/使用说明.html not found; the release package should contain the docs folder.", "OK");
         return;
     }
@@ -837,14 +990,21 @@ void MainWindow::cbUserGuide(Fl_Widget * /*w*/, void * /*data*/)
     std::wstring wpath(wn, L'\0');
     MultiByteToWideChar(CP_UTF8, 0, target.c_str(), -1, &wpath[0], wn);
     shellOpenFile(wpath);
+    } catch (...) {
+        opLog("MainWindow::cbUserGuide: swallowed exception");
+    }
 }
 
 void MainWindow::cbCheckUpdates(Fl_Widget * /*w*/, void *data) {
+    try {
     MainWindow *self = static_cast<MainWindow *>(data);
     if (!self) return;
     UpdateDialog dlg(&self->m_theme, self->m_cfg->getUiFontSize(), self->m_cfg,
                      [self]() { return self->confirmUnsavedBeforeUpdate(); });
     dlg.run();
+    } catch (...) {
+        opLog("MainWindow::cbCheckUpdates: swallowed exception");
+    }
 }
 
 void MainWindow::applyShortcutChanges() {
@@ -859,6 +1019,7 @@ void MainWindow::applyShortcutChanges() {
 // takes effect immediately (other Pecia processes pick it up via their
 // settings.ini watchers).
 void MainWindow::cbShortcuts(Fl_Widget * /*w*/, void *data) {
+    try {
     MainWindow *self = static_cast<MainWindow *>(data);
     if (!self) return;
 
@@ -868,6 +1029,9 @@ void MainWindow::cbShortcuts(Fl_Widget * /*w*/, void *data) {
     dlg.setRows(self->buildShortcutRows());
     if (!dlg.runModal()) return;   // cancelled
     self->applyShortcutChanges();
+    } catch (...) {
+        opLog("MainWindow::cbShortcuts: swallowed exception");
+    }
 }
 
 // AI 对话窗（同进程）——通过 Tools 菜单触发（cbAIChat）。
@@ -877,7 +1041,8 @@ void MainWindow::cbModify(int pos, int nInserted, int nDeleted,
                           void *cbArg) {
     MainWindow *self = static_cast<MainWindow *>(cbArg);
     if (!self) return;
-
+    // Red line 6: FLTK modify callback - never let an exception escape.
+    try {
     // 在 Shift+Tab 循环期间跳过所有回调——循环结束后会统一刷新
     Tab *t = self->activeTab();
     if (t && t->editor->isShiftTab()) return;
@@ -938,6 +1103,9 @@ void MainWindow::cbModify(int pos, int nInserted, int nDeleted,
         Fl::remove_timeout(s_updateLinenumberWidthCb, self);
         Fl::add_timeout(0.0, s_updateLinenumberWidthCb, self);
     }
+    } catch (...) {
+        opLog("cbModify: swallowed exception");
+    }
 }
 
 // Window close (X button) callback - distinct from cbClose (Ctrl+W)
@@ -949,6 +1117,7 @@ void MainWindow::cbModify(int pos, int nInserted, int nDeleted,
 // tabs once to prompt for unsaved changes, then hide the window - the
 // destructor cleans up the actual tab storage.
 void MainWindow::cbWindowClose(Fl_Widget * /*w*/, void *data) {
+    try {
     MainWindow *self = static_cast<MainWindow *>(data);
     if (!self) return;
 
@@ -1017,6 +1186,9 @@ void MainWindow::cbWindowClose(Fl_Widget * /*w*/, void *data) {
         return;
     }
     Fl::hide_all_windows();
+    } catch (...) {
+        opLog("MainWindow::cbWindowClose: swallowed exception");
+    }
 }
 
 // Fl_Tabs callback - fires when the user clicks a tab to switch to it.
@@ -1025,6 +1197,7 @@ void MainWindow::cbWindowClose(Fl_Widget * /*w*/, void *data) {
 // Note: the per-tab close button (✕) is handled by cbTabPageClose(),
 // which is set as the callback on each page widget with FL_WHEN_CLOSED.
 void MainWindow::cbTabClose(Fl_Widget *w, void *data) {
+    try {
     Fl_Tabs *tabs = (Fl_Tabs *)w;
     MainWindow *self = static_cast<MainWindow *>(data);
     if (!self || !tabs) return;
@@ -1043,11 +1216,15 @@ void MainWindow::cbTabClose(Fl_Widget *w, void *data) {
             break;
         }
     }
+    } catch (...) {
+        opLog("MainWindow::cbTabClose: swallowed exception");
+    }
 }
 
 // Callback for individual tab pages - fires when the built-in close
 // button (FL_WHEN_CLOSED) is clicked.
 void MainWindow::cbTabPageClose(Fl_Widget *w, void *data) {
+    try {
     MainWindow *self = static_cast<MainWindow *>(data);
     if (!self) return;
 
@@ -1064,5 +1241,8 @@ void MainWindow::cbTabPageClose(Fl_Widget *w, void *data) {
                 return;
             }
         }
+    }
+    } catch (...) {
+        opLog("MainWindow::cbTabPageClose: swallowed exception");
     }
 }

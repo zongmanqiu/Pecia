@@ -2,7 +2,9 @@
 // Used by Lua scripts with --!param declarations, and by the future Lua
 // window API. Layout is fully content-driven:
 //   - width  = longest label + input field + margins (clamped)
-//   - height = title bar + rows + symmetric dialog_pad gaps + button bar
+//   - height = title bar + rows + symmetric dialog_pad gaps + button bar,
+//              capped at the screen work area; overflowing rows scroll in a
+//              vertical viewport while the title and button bars stay fixed
 // Top: title bar with the given title and a close (X) button; the X
 // counts as cancel. Bottom: chrome button bar with an OK button only.
 // Parameter rows stack top-down, one input per parameter.

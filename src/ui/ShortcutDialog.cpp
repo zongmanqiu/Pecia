@@ -65,10 +65,11 @@ static std::string clipEllipsis(const std::string &s, int maxW) {
 }
 
 // ---------------------------------------------------------------------------
-// RowWidget: one action row (name | combo box). Clicking the combo box
-// clears the current shortcut and starts recording; pressing a key then
-// captures it. Clicking anywhere else (or losing focus) cancels the
-// recording and leaves the combo empty.
+// RowWidget: one action row (name | combo box). Clicking the combo box starts
+// recording and pressing a key then captures it. Clicking the same box again
+// cancels the recording; clicking elsewhere cancels it as well. The existing
+// shortcut is kept until a valid new combo is captured (or explicitly cleared
+// with a right-click on the combo box).
 // ---------------------------------------------------------------------------
 
 class ShortcutDialog::RowWidget : public Fl_Box {
@@ -104,7 +105,9 @@ public:
             bool inCombo = (Fl::event_x() >= comboX()) &&
                            (Fl::event_x() < comboX() + kComboW);
             if (m_dlg) {
-                if (inCombo) m_dlg->onRowComboClicked(this);
+                if (inCombo && Fl::event_button() == FL_RIGHT_MOUSE)
+                    m_dlg->onRowComboClear(this);
+                else if (inCombo) m_dlg->onRowComboClicked(this);
                 else         m_dlg->onRowBlur(this);   // click elsewhere cancels
             }
             return 1;
@@ -488,24 +491,54 @@ void ShortcutDialog::applyFilter() {
     repositionRows();
 }
 
-// Show/hide the in-input hint (same rule as the find bar): visible only
-// while the input is empty and not focused.
+// Show/hide the in-input hint (same rule as the find bar): the plain
+// "Filter" placeholder is visible only while the input is empty and not
+// focused. An active recording prompt or an error message is content and
+// stays visible regardless of the filter text, moved onto its own strip
+// above the filter bar when a filter is active so it never overlaps what
+// the user typed.
 void ShortcutDialog::updateHintVisibility() {
     if (!m_hintLabel || !m_filterInput) return;
     const char *v = m_filterInput->value();
-    if (!v || !*v)
-        (Fl::focus() == m_filterInput) ? m_hintLabel->hide() : m_hintLabel->show();
-    else
+    const bool hasFilter = v && *v;
+    const bool status = !m_errText.empty() || m_recording;
+    Fl_Group *bar = m_filterInput->parent();
+    if (status && hasFilter && bar) {
+        m_hintLabel->box(FL_FLAT_BOX);
+        m_hintLabel->color(bar->color());
+        m_hintLabel->resize(12, bar->y() - kSearchFieldH - 2,
+                            w() - 36, kSearchFieldH);
+    } else {
+        m_hintLabel->box(FL_NO_BOX);
+        m_hintLabel->resize(m_filterInput->x() + kSearchIconW + 4,
+                            m_filterInput->y(),
+                            m_filterInput->w() - kSearchIconW - 8,
+                            kSearchFieldH);
+    }
+    if (status)
+        m_hintLabel->show();
+    else if (hasFilter || Fl::focus() == m_filterInput)
         m_hintLabel->hide();
+    else
+        m_hintLabel->show();
+    m_hintLabel->redraw();
 }
 
 int ShortcutDialog::handle(int event) {
-    // Clicking anywhere no row/widget consumed (empty area of the dialog)
-    // also cancels the recording - not just clicks on other widgets
-    // (those shift focus, which ends recording via FL_UNFOCUS).
+    // A click in an empty area of the dialog cancels an active recording.
+    // Never pre-empt the row widgets: onRowComboClicked has to see the click
+    // to toggle-cancel the same box or to switch rows, and stopping here
+    // first turned that toggle branch into dead code (and re-cleared the
+    // original shortcut). Clicks inside any row are handled by RowWidget.
     if (event == FL_PUSH && m_recording) {
-        stopRecording();
-        updateHintText();
+        bool onRow = false;
+        for (RowWidget *w : m_widgets) {
+            if (w && w->visible() && Fl::event_inside(w)) { onRow = true; break; }
+        }
+        if (!onRow) {
+            stopRecording();
+            setError(nullptr);
+        }
     }
     // User-assignable OK shortcut (Window > Button > OK): trigger OK
     // unless a row is recording a combo (keys go to the recording row
@@ -582,18 +615,16 @@ void ShortcutDialog::rebuildComboLabels() {
     }
 }
 
-// Click on a row's combo box: clear the shortcut and start recording.
+// Click on a row's combo box: start recording. The existing shortcut stays
+// intact until a valid new combo arrives, so cancelling never destroys it.
 void ShortcutDialog::onRowComboClicked(RowWidget *w) {
     if (m_recording == w) {
-        // Clicking the same box again cancels the recording.
+        // Clicking the same box again cancels the recording (original kept).
         stopRecording();
         setError(nullptr);
         return;
     }
     stopRecording();
-    if (w->index() >= 0 && (size_t)w->index() < m_rows.size()) {
-        m_rows[w->index()].combo = ShortcutCombo();
-    }
     m_recording = w;
     w->setRecording(true);
     w->take_focus();
@@ -601,6 +632,19 @@ void ShortcutDialog::onRowComboClicked(RowWidget *w) {
     recomputeConflicts();
     setError(nullptr);
     updateHintText();   // show the recording prompt
+}
+
+// Right-click on a combo box: explicit "clear this shortcut" path. Without
+// it, preserving the old combo until a valid new key is captured would leave
+// no way to unbind a row.
+void ShortcutDialog::onRowComboClear(RowWidget *w) {
+    stopRecording();
+    if (w && w->index() >= 0 && (size_t)w->index() < m_rows.size())
+        m_rows[w->index()].combo = ShortcutCombo();
+    rebuildComboLabels();
+    recomputeConflicts();
+    setError(nullptr);
+    updateHintText();
 }
 
 // Click outside any combo box (or focus loss): cancel the recording.
@@ -669,6 +713,10 @@ void ShortcutDialog::updateHintText() {
         m_hintLabel->labelcolor(m_theme ? m_theme->colors().text2
                                         : fl_rgb_color(140, 140, 140));
     }
+    // updateHintVisibility keeps an error or the recording prompt visible
+    // even while the filter box has text (shifted above the filter bar),
+    // while the plain Filter placeholder follows the empty-and-unfocused rule.
+    updateHintVisibility();
     m_hintLabel->redraw();
 }
 

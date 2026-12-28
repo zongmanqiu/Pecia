@@ -186,6 +186,29 @@ static void test_utf16be_roundtrip_file() {
     CHECK(memcmp(saved.data(), bom16, sizeof(bom16)) == 0);
 }
 
+// V-64: UTF-16 save packs code units into 64KB blocks; cover the 32768-unit
+// block boundary with 40000 CJK chars (80000 UTF-16 bytes) in both byte orders.
+static void test_utf16_block_boundary_roundtrip() {
+    const int n = 40000;
+    for (int be = 0; be < 2; ++be) {
+        std::string raw;
+        raw += be ? "\xFE\xFF" : "\xFF\xFE";
+        for (int i = 0; i < n; ++i) {
+            if (be) { raw += '\x4E'; raw += '\x2D'; }
+            else    { raw += '\x2D'; raw += '\x4E'; }
+        }
+        const char *name = be ? "t_utf16be_big.txt" : "t_utf16le_big.txt";
+        fs::path p = writeFile(name, raw.data(), raw.size());
+        Document doc;
+        CHECK(doc.loadFile(p.string().c_str()));
+        CHECK(doc.encoding() == (be ? Encoding::UTF16_BE : Encoding::UTF16_LE));
+        CHECK_EQ(doc.buffer()->length(), n * 3);
+        fs::path out = g_scratch / (std::string(name) + ".out");
+        CHECK(doc.saveFile(out.string().c_str()));
+        CHECK(readAll(out) == raw);
+    }
+}
+
 static void test_gb18030_roundtrip_file() {
 #if defined(_WIN32)
     if (!isEncodingAvailable(Encoding::GB18030)) return;
@@ -209,6 +232,56 @@ static void test_gb18030_roundtrip_file() {
     std::string saved = readAll(out);
     CHECK(saved == bytes);
 #endif
+}
+
+// 20 x U+10000 in BOM-less GB18030 (90 30 81 30 x20) must not be misread as
+// UTF-16 LE kana and overwritten with a BOM-prefixed UTF-16 file on save.
+static void test_gb18030_u10000_no_corruption() {
+    std::string bytes;
+    std::string expectedUtf8;
+    for (int i = 0; i < 20; ++i) {
+        bytes += "\x90\x30\x81\x30";
+        expectedUtf8 += "\xF0\x90\x80\x80";
+    }
+    fs::path p = writeFile("u10000_gb18030.txt", bytes.data(), bytes.size());
+    CHECK(!p.empty());
+
+    Document doc;
+    CHECK(doc.loadFile(p.string().c_str()));
+    CHECK(doc.encoding() == Encoding::GB18030);
+    char *t = doc.buffer()->text();
+    CHECK(t != nullptr);
+    if (t) CHECK(std::string(t) == expectedUtf8);
+    free(t);
+    CHECK(doc.saveFile());
+    CHECK(readAll(p) == bytes);
+}
+
+// 16 x U+9FA5 in BOM-less UTF-16 (A5 9F x16 = LE, 9F A5 x16 = BE, 32 bytes)
+// ends with four continuation-looking bytes. Trimming them for UTF-8 detection
+// leaves 28 bytes (< 16 code units) and must not disable the UTF-16 heuristic.
+static void test_utf16_no_bom_cjk_short_file() {
+    const char *names[2] = { "utf16le_no_bom_cjk.txt", "utf16be_no_bom_cjk.txt" };
+    const char *pairs[2] = { "\xA5\x9F", "\x9F\xA5" };
+    const Encoding expectedEnc[2] = { Encoding::UTF16_LE, Encoding::UTF16_BE };
+    for (int variant = 0; variant < 2; ++variant) {
+        std::string bytes;
+        std::string expectedUtf8;
+        for (int i = 0; i < 16; ++i) {
+            bytes += pairs[variant];
+            expectedUtf8 += "\xE9\xBE\xA5";
+        }
+        fs::path p = writeFile(names[variant], bytes.data(), bytes.size());
+        CHECK(!p.empty());
+
+        Document doc;
+        CHECK(doc.loadFile(p.string().c_str()));
+        CHECK(doc.encoding() == expectedEnc[variant]);
+        char *t = doc.buffer()->text();
+        CHECK(t != nullptr);
+        if (t) CHECK(std::string(t) == expectedUtf8);
+        free(t);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -266,6 +339,26 @@ static void test_utf16_odd_tail_is_rejected() {
     CHECK(!doc.loadFile(p.string().c_str()));
     CHECK(doc.buffer()->length() == 0);
     CHECK(readAll(p) == bytes);
+#endif
+}
+
+// V-61: unpaired UTF-16 surrogates must be rejected, not silently replaced
+// with U+FFFD (which a save would then write back). Valid pairs still load.
+static void test_utf16_unpaired_surrogate_rejected() {
+#if defined(_WIN32)
+    // LE BOM + lone high surrogate 0xD800 + 'A' (0x0041)
+    const std::string bad("\xFF\xFE\x00\xD8\x41\x00", 6);
+    fs::path p = writeFile("utf16_lone_surrogate.txt", bad.data(), bad.size());
+    Document doc;
+    CHECK(!doc.loadFile(p.string().c_str()));
+    CHECK(readAll(p) == bad);
+
+    // LE BOM + valid surrogate pair for U+1F600 (D83D DE00 -> 3D D8 00 DE)
+    const std::string good("\xFF\xFE\x3D\xD8\x00\xDE", 6);
+    fs::path p2 = writeFile("utf16_valid_pair.txt", good.data(), good.size());
+    Document doc2;
+    CHECK(doc2.loadFile(p2.string().c_str()));
+    CHECK(doc2.buffer()->length() == 4);   // U+1F600 is 4 UTF-8 bytes
 #endif
 }
 
@@ -661,6 +754,63 @@ static void test_save_writable_target_no_dialog() {
     fs::remove(p);
 }
 
+// V-28: replacing an existing file must preserve its hidden attribute.
+static void test_save_preserves_hidden_attribute() {
+#if defined(_WIN32)
+    const fs::path p = writeFile("hidden_attr.md", "orig", 4);
+    CHECK(!p.empty());
+    CHECK(SetFileAttributesW(p.wstring().c_str(), FILE_ATTRIBUTE_HIDDEN) != 0);
+
+    Document doc;
+    CHECK(doc.loadFile(p.string().c_str()));
+    doc.buffer()->append("-edit");
+    CHECK(doc.saveFile());
+    CHECK(readAll(p) == "orig-edit");
+
+    const DWORD attrs = GetFileAttributesW(p.wstring().c_str());
+    CHECK(attrs != INVALID_FILE_ATTRIBUTES);
+    CHECK((attrs & FILE_ATTRIBUTE_HIDDEN) != 0);
+
+    SetFileAttributesW(p.wstring().c_str(), FILE_ATTRIBUTE_NORMAL);
+    fs::remove(p);
+#endif
+}
+
+// V-28: saving through a symbolic link must update the target file and keep
+// the link itself (CreateSymbolicLinkW may be denied without Developer Mode;
+// the test simply skips in that case).
+static void test_save_through_symlink_updates_target() {
+#if defined(_WIN32)
+    const fs::path target = g_scratch / "symlink_target.md";
+    const fs::path link = g_scratch / "symlink_link.md";
+    {
+        FILE *f = nullptr;
+        fopen_s(&f, target.string().c_str(), "wb");
+        CHECK(f != nullptr);
+        if (!f) return;
+        fputs("orig", f);
+        fclose(f);
+    }
+    if (!CreateSymbolicLinkW(link.wstring().c_str(), target.wstring().c_str(), 0)) {
+        fs::remove(target);
+        return;   // privilege not available: skip
+    }
+
+    Document doc;
+    CHECK(doc.loadFile(link.string().c_str()));
+    doc.buffer()->append("-edit");
+    CHECK(doc.saveFile());
+
+    CHECK(readAll(target) == "orig-edit");
+    const DWORD attrs = GetFileAttributesW(link.wstring().c_str());
+    CHECK(attrs != INVALID_FILE_ATTRIBUTES);
+    CHECK((attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0);
+
+    fs::remove(link);
+    fs::remove(target);
+#endif
+}
+
 // ---------------------------------------------------------------------------
 
 static void run_all() {
@@ -670,9 +820,13 @@ static void run_all() {
     test_utf8_bom_roundtrip_file();
     test_utf16le_roundtrip_file();
     test_utf16be_roundtrip_file();
+    test_utf16_block_boundary_roundtrip();
     test_gb18030_roundtrip_file();
+    test_gb18030_u10000_no_corruption();
+    test_utf16_no_bom_cjk_short_file();
     test_nul_file_rejected_without_touching_source();
     test_utf16_odd_tail_is_rejected();
+    test_utf16_unpaired_surrogate_rejected();
     test_external_disk_change_blocks_stale_save();
     test_disk_state_four_values();
     test_path_alias_and_missing_tracked_file_fail_closed();
@@ -685,6 +839,8 @@ static void run_all() {
     test_under_2gb_not_refused();
     test_save_to_readonly_target_fails_loudly();
     test_save_writable_target_no_dialog();
+    test_save_preserves_hidden_attribute();
+    test_save_through_symlink_updates_target();
 }
 
 int main() {

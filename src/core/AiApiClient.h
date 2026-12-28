@@ -106,8 +106,14 @@ AiEndpointParts parseAiEndpoint(const std::string &endpoint);
 //
 // Only standard OpenAI-compatible fields are sent, so the configured
 // provider (Zhipu by default) accepts it.
-// cancelFlag: if non-null and set to true during the request, the HTTP
-// connection is closed immediately and an error is returned.
+// cancelFlag is COOPERATIVE, not an immediate abort: it is checked before
+// sending, between send and receive, and once per response read chunk. A
+// blocking WinHttpSendRequest / WinHttpReceiveResponse / WinHttpReadData
+// call is not interrupted mid-call, so a cancel issued after the request was
+// sent takes effect only when the current network stage returns - at worst
+// after the remaining timeoutMs of that stage - and then reports an error.
+// (Synchronous WinHTTP model; an earlier comment promised "closed
+// immediately", which this client never did.)
 AiChatResult aiChatCompletion(const std::string &apiKey,
                               const std::string &model,
                               const std::vector<AiChatMessage> &messages,

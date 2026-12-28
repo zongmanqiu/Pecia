@@ -188,6 +188,26 @@ static void test_insert_at_cursor() {
     CHECK_EQ(f.host.cursorPos, 1);
 }
 
+// P0: a stale cursor left behind by doc.apply_edit shortening the buffer must
+// be clamped before replace_selection's no-selection insert, not written past
+// the end of the buffer (0xC0000374 heap corruption for large offsets).
+static void test_replace_selection_stale_cursor() {
+    Fixture f("hello world", 12);   // buffer length 11, cursor past the end
+    std::string err;
+    CHECK(runOk(f.engine, f.host, "editor:replace_selection('S')", nullptr, &err));
+    CHECK(f.text() == "hello worldS");
+    CHECK_EQ(f.host.cursorPos, 12);
+    CHECK_EQ(f.host.selStart, 11);
+    CHECK_EQ(f.host.selEnd, 12);
+
+    Fixture g("hello world", 100);   // far past the end: used to corrupt the heap
+    CHECK(runOk(g.engine, g.host, "editor:replace_selection('S')", nullptr, &err));
+    CHECK(g.text() == "hello worldS");
+    CHECK_EQ(g.host.cursorPos, 12);
+    CHECK_EQ(g.host.selStart, 11);
+    CHECK_EQ(g.host.selEnd, 12);
+}
+
 static void test_get_selection_empty() {
     Fixture f("hello");
     std::string out;
@@ -482,6 +502,21 @@ static void test_insert_function() {
     if (!err.empty()) fprintf(stderr, "insert test err: %s\n", err.c_str());
 }
 
+// V-04: insert() must not leave the inserted text selected. The UI writes the
+// scratch selection back to the real editor; with a selection left behind, the
+// user's very next keystroke replaces the whole template (43 built-in scripts
+// use insert() for pair/table/formula templates).
+static void test_insert_leaves_no_selection() {
+    Fixture f("");
+    std::string err;
+    CHECK(runOk(f.engine, f.host, "insert('****')", nullptr, &err));
+    CHECK(f.text() == "****");
+    CHECK(!f.buf.primary_selection()->selected());
+    CHECK(!f.host.hasSelection);
+    CHECK(runOk(f.engine, f.host, "insert('[]()', -3)", nullptr, &err));
+    CHECK(!f.buf.primary_selection()->selected());
+}
+
 static void test_insert_with_negative_offset() {
     Fixture f("ab");
     f.host.cursorPos = 0;
@@ -611,6 +646,24 @@ static void test_pecia_trampoline() {
             "return pecia.test_echo({ text = 'tab' })", nullptr, &err));
         CHECK(f.text() == "echo:tab");
     }
+    {   // V-03: cyclic and deeply nested tables must fail conversion, not
+        // overflow the native stack (0xC00000FD).
+        Fixture f("x");
+        std::string err;
+        CHECK(runOk(f.engine, f.host,
+            "local t = {}; t.self = t\n"
+            "local v, e = pecia.test_echo({ text = t })\n"
+            "return (v == nil and e) and 'rejected' or 'accepted'", nullptr, &err));
+        CHECK(f.text() == "rejected");
+        Fixture g("x");
+        std::string err2;
+        CHECK(runOk(g.engine, g.host,
+            "local t = {}\n"
+            "for i = 1, 100 do t = { t } end\n"
+            "local v, e = pecia.test_echo({ text = t })\n"
+            "return (v == nil and e) and 'rejected' or 'accepted'", nullptr, &err2));
+        CHECK(g.text() == "rejected");
+    }
     {   // perm gate: no gate installed => write op denies, script survives
         Fixture f("x");
         std::string err;
@@ -629,6 +682,25 @@ static void test_pecia_trampoline() {
             "return tostring(n) .. ',' .. first",
             nullptr, &err));
         CHECK(f.text() == "2,test.echo");
+    }
+    {   // V-37: non-integer / out-of-range numbers must be rejected, not
+        // silently converted to 0. Integer-valued 2.0 still converts (the
+        // dispatch then fails only on the missing write gate).
+        Fixture f("x");
+        std::string err;
+        CHECK(runOk(f.engine, f.host,
+            "local function tag(v, e)\n"
+            "  if v == nil and e and e:find('unsupported type', 1, true) then return 'rej' end\n"
+            "  if v == nil and e and e:find('perm_denied', 1, true) then return 'int' end\n"
+            "  return 'other:' .. tostring(v) .. ':' .. tostring(e)\n"
+            "end\n"
+            "local a, ea = pecia.test_write_op(1.5)\n"
+            "local b, eb = pecia.test_write_op(0/0)\n"
+            "local c, ec = pecia.test_write_op(1e20)\n"
+            "local d, ed = pecia.test_write_op(2.0)\n"
+            "return tag(a,ea) .. ',' .. tag(b,eb) .. ',' .. tag(c,ec) .. ',' .. tag(d,ed)",
+            nullptr, &err));
+        CHECK(f.text() == "rej,rej,rej,int");
     }
     reg.removeAll();
     {   // after teardown the table is rebuilt without the ops (fresh engine)
@@ -682,6 +754,62 @@ static void test_rex_gsub_zero_width() {
     }
 }
 
+// V-36 regression: zero-width matches advance by a WHOLE UTF-8 code point,
+// so a Chinese subject is scanned to the end (stepping one byte landed on a
+// continuation byte, PCRE2 returned BADUTF8 and the old loop treated it as
+// "no more matches"). Also: init inside a multi-byte character snaps back to
+// its lead byte, invalid UTF-8 is reported, and a raising callback is
+// propagated instead of leaking PCRE2 state / aborting the process.
+static void test_rex_utf8_boundaries() {
+    {
+        Fixture f("x");
+        f.host.hasSelection = true;
+        f.host.selStart = 0;
+        f.host.selEnd = 1;
+        std::string err;
+        CHECK(runOk(f.engine, f.host,
+            "return rex.gsub('中文中文abc', 'x*', '<X>')",
+            nullptr, &err));
+        CHECK(f.text() == "<X>中<X>文<X>中<X>文<X>a<X>b<X>c<X>");
+    }
+    {
+        Fixture f("x");
+        f.host.hasSelection = true;
+        f.host.selStart = 0;
+        f.host.selEnd = 1;
+        std::string err;
+        CHECK(runOk(f.engine, f.host,
+            "local from, to = rex.find('中文abc', 'abc', 2)\n"
+            "return tostring(from) .. ',' .. tostring(to)",
+            nullptr, &err));
+        CHECK(f.text() == "7,10");
+    }
+    {
+        Fixture f("x");
+        f.host.hasSelection = true;
+        f.host.selStart = 0;
+        f.host.selEnd = 1;
+        std::string err;
+        CHECK(runOk(f.engine, f.host,
+            "local bad = string.char(0xFF)\n"
+            "local ok, e = pcall(rex.gsub, bad, 'x', 'y')\n"
+            "if ok then return 'unexpected-ok' end\n"
+            "return (type(e) == 'string' and e:find('UTF-8', 1, true)) and 'rejected' or tostring(e)",
+            nullptr, &err));
+        CHECK(f.text() == "rejected");
+    }
+    {
+        Fixture f("x");
+        std::string err;
+        const bool ok = f.engine.run(
+            "return rex.gsub('a1b2', '[0-9]', function() error('boom') end)",
+            f.host, nullptr, &err, nullptr, nullptr, nullptr, nullptr);
+        CHECK(!ok);
+        CHECK(err.find("boom") != std::string::npos);
+        CHECK(f.text() == "x");
+    }
+}
+
 // M1 red-proof (m026 audit): pathological regex work must fail fast, not
 // hold the UI thread. Two traps this test avoids:
 //  * `(a+)+$` is auto-possessified by PCRE2 and matches linearly - useless.
@@ -728,6 +856,68 @@ static void test_rex_find_exclusive_to() {
         nullptr, &err));
     CHECK(f.text() == "4,7");
     if (!err.empty()) fprintf(stderr, "rex.find to err: %s\n", err.c_str());
+}
+
+// P2: MCP treats a null argument as "not provided". Positional Lua nil must
+// do the same instead of becoming OpValue::Null, which made
+// pecia.doc_get_text(0, nil) differ from pecia.doc_get_text(0).
+static void test_pecia_positional_nil_omitted() {
+    static OpDef probe;
+    probe = {"test.optional", "", {{"text", "string", ""}, {"opt", "int?", ""}},
+             OpPerm::Read,
+             [](const std::map<std::string, OpValue> &a) -> OpOutcome {
+                 if (a.count("opt") && a.at("opt").kind() == OpValue::Kind::Null)
+                     return OpOutcome::success(OpValue::makeStr("null"));
+                 return OpOutcome::success(OpValue::makeStr(
+                     a.count("opt") ? "present" : "absent"));
+             }};
+    void *const owner = &probe;
+    HostRegistry::instance().add(probe, owner);
+    {
+        Fixture f("x");
+        std::string err;
+        CHECK(runOk(f.engine, f.host,
+                    "local v = pecia.test_optional('hi', nil) return v",
+                    nullptr, &err));
+        CHECK(f.text() == "absent");
+    }
+    {
+        Fixture f("x");
+        std::string err;
+        CHECK(runOk(f.engine, f.host,
+                    "local v = pecia.test_optional('hi', 3) return v",
+                    nullptr, &err));
+        CHECK(f.text() == "present");
+    }
+    HostRegistry::instance().removeOwner(owner);
+}
+
+// P2: narrowing lua_Integer to int wrapped large init/max values, so
+// rex.find('abc','b',2147483650) matched at 2,3 and
+// rex.gsub('aaa','a','X',4294967297) stopped after 1 substitution.
+static void test_rex_large_integer_args() {
+    {
+        Fixture f("x");
+        f.host.hasSelection = true;
+        f.host.selStart = 0; f.host.selEnd = 1;
+        std::string err;
+        CHECK(runOk(f.engine, f.host,
+                    "local a, b = rex.find('abc', 'b', 2147483650)\n"
+                    "return tostring(a) .. ',' .. tostring(b)",
+                    nullptr, &err));
+        CHECK(f.text() == "nil,nil");
+    }
+    {
+        Fixture f("x");
+        f.host.hasSelection = true;
+        f.host.selStart = 0; f.host.selEnd = 1;
+        std::string err;
+        CHECK(runOk(f.engine, f.host,
+                    "local r, n = rex.gsub('aaa', 'a', 'X', 4294967297)\n"
+                    "return r .. '|' .. tostring(n)",
+                    nullptr, &err));
+        CHECK(f.text() == "XXX|3");
+    }
 }
 
 // lua_api.txt documents colon calls (win:message("hi")); the C functions
@@ -820,6 +1010,84 @@ static void test_rex_new_and_methods() {
 
 static void test_invalidated_host_cannot_write();
 
+// PCRE2 must see the whole subject with the scan position as startoffset:
+// passing a slice made every scan position look like the string start, so
+// \b split words letter by letter, ^ matched repeatedly, and lookbehinds
+// lost the preceding characters.
+static void test_rex_context_boundaries() {
+    {
+        Fixture f("x");
+        f.host.hasSelection = true;
+        f.host.selStart = 0;
+        f.host.selEnd = 1;
+        std::string err;
+        CHECK(runOk(f.engine, f.host,
+            "local r, n = rex.gsub('foo bar', '\\\\b', '@@')\n"
+            "return r .. '|' .. n",
+            nullptr, &err));
+        CHECK(f.text() == "@@foo@@ @@bar@@|4");
+    }
+    {
+        Fixture f("x");
+        f.host.hasSelection = true;
+        f.host.selStart = 0;
+        f.host.selEnd = 1;
+        std::string err;
+        CHECK(runOk(f.engine, f.host,
+            "local r, n = rex.gsub('ab', '^', '@@')\n"
+            "return r .. '|' .. n",
+            nullptr, &err));
+        CHECK(f.text() == "@@ab|1");
+    }
+    {
+        Fixture f("x");
+        f.host.hasSelection = true;
+        f.host.selStart = 0;
+        f.host.selEnd = 1;
+        std::string err;
+        CHECK(runOk(f.engine, f.host,
+            "local r, n = rex.gsub('ab\\ncd\\n', '(?m)^', '<L>')\n"
+            "return r .. '|' .. n",
+            nullptr, &err));
+        CHECK(f.text() == "<L>ab\n<L>cd\n|2");
+    }
+    {
+        Fixture f("x");
+        f.host.hasSelection = true;
+        f.host.selStart = 0;
+        f.host.selEnd = 1;
+        std::string err;
+        CHECK(runOk(f.engine, f.host,
+            "local r, n = rex.gsub('aaa', '(?<=a)a', 'X')\n"
+            "return r .. '|' .. n",
+            nullptr, &err));
+        CHECK(f.text() == "aXX|2");
+    }
+    {
+        Fixture f("x");
+        std::string err;
+        CHECK(runOk(f.engine, f.host,
+            "local gm = rex.gmatch('aaa', '(?<=a)a')\n"
+            "local f1, f2 = rex.find('aaa', '(?<=a)a')\n"
+            "local m = rex.match('aaa', '(?<=a)a')\n"
+            "local sp = rex.split('aaa', '(?<=a)a')\n"
+            "local re = rex.new('(?<=a)a')\n"
+            "local r2, n2 = re:gsub('aaa', 'X')\n"
+            "return #gm .. '|' .. gm[1][1] .. '|' .. f1 .. ',' .. f2 .. '|' .. m .. '|' .. table.concat(sp, ',') .. '|' .. r2 .. '|' .. n2",
+            nullptr, &err));
+        CHECK(f.text() == "2|a|2,3|a|a,,|aXX|2");
+    }
+    {
+        Fixture f("x");
+        std::string err;
+        CHECK(runOk(f.engine, f.host,
+            "local r, n = rex.gsub('中文foo 中文', '\\\\b', '<B>')\n"
+            "return r .. '|' .. n",
+            nullptr, &err));
+        CHECK(f.text() == "<B>中文foo<B> <B>中文<B>|4");
+    }
+}
+
 static void run_all() {
     // m025: engine-facing capabilities
     test_validate_zero_side_effects();
@@ -836,15 +1104,20 @@ static void run_all() {
     test_return_replaces_selection();
     test_return_inserts_when_no_selection();
     test_insert_function();
+    test_insert_leaves_no_selection();
     test_insert_with_negative_offset();
     test_insert_with_positive_offset();
+    test_rex_context_boundaries();
     test_rex_gsub();
     test_rex_gsub_string_repl();
     test_rex_gsub_func_repl_values();
     test_rex_find();
     test_pecia_trampoline();
     test_rex_gsub_zero_width();
+    test_rex_utf8_boundaries();
     test_rex_find_exclusive_to();
+    test_pecia_positional_nil_omitted();
+    test_rex_large_integer_args();
     test_rex_pathological_fails_fast();
     test_win_colon_call();
     test_rex_match();
@@ -864,6 +1137,7 @@ static void run_all() {
     test_win_functions_registered();
     test_replace_selection();
     test_insert_at_cursor();
+    test_replace_selection_stale_cursor();
     test_get_selection_empty();
     test_get_selection_text();
     test_get_cursor();

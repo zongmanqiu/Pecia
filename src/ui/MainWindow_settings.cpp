@@ -23,6 +23,7 @@
 #include "core/I18n.h"
 #include "core/PathUtils.h"
 #include "core/UiBridge.h"
+#include "core/OpLog.h"
 #include "script/ScriptManager.h"
 #include "AIChat/AIChatPane.h"
 #include "ui/Layout.h"
@@ -262,6 +263,12 @@ void MainWindow::applyTooltipTheme(const ThemeColors &tc, int uiFontSize) {
 
 void MainWindow::applyThemeColors() {
     m_theme.load(*m_cfg);   // re-read theme.name + any ini overrides
+    // Core/editor layers show dialogs through the UiBridge, which captures the
+    // Theme* and UI font size. Refresh it here: this function runs on every
+    // theme switch and at the end of syncFromConfig(), so dialogs opened
+    // later use the current palette / size (old #16). installUiBridge()
+    // updates its static instance in place, so re-calling it is safe.
+    installUiBridge(&m_theme, m_cfg->getUiFontSize());
     theme_updateBorderColour(m_theme.colors());
 
     // m025: in-process tool windows own DialogBase-managed palettes;
@@ -389,6 +396,7 @@ void MainWindow::applyThemeColors() {
 // The switch is deferred to the next loop tick so FLTK has torn down
 // the pulldown menu first.
 void MainWindow::cbSetTheme(Fl_Widget *w, void * /*data*/) {
+    try {
     // Get MainWindow* from the menu bar's parent widget.
     Fl_Group *parent = w->parent();
     if (!parent) return;
@@ -413,17 +421,26 @@ void MainWindow::cbSetTheme(Fl_Widget *w, void * /*data*/) {
     self->m_pendingTheme = stem;
     Fl::remove_timeout(s_applyThemeDeferred, self);
     Fl::add_timeout(0.0, s_applyThemeDeferred, self);
+    } catch (...) {
+        opLog("MainWindow::cbSetTheme: swallowed exception");
+    }
 }
 
 void MainWindow::s_applyThemeDeferred(void *data) {
     MainWindow *self = static_cast<MainWindow *>(data);
     if (!self || self->m_pendingTheme.empty()) return;
     if (!self->m_cfg) return;
-    const std::string name = self->m_pendingTheme;
-    self->m_pendingTheme.clear();
-    self->m_theme.setPreset(name.c_str(), *self->m_cfg);   // persist theme.name
-    self->m_theme.save(*self->m_cfg);                      // persist the palette
-    self->applyThemeColors();
+    // Red line 6: timer callback - never let an exception escape.
+    try {
+        const std::string name = self->m_pendingTheme;
+        self->m_pendingTheme.clear();
+        if (!self->m_alive || !self->m_alive->load()) return;
+        self->m_theme.setPreset(name.c_str(), *self->m_cfg);   // persist theme.name
+        self->m_theme.save(*self->m_cfg);                      // persist the palette
+        self->applyThemeColors();
+    } catch (...) {
+        opLog("s_applyThemeDeferred: swallowed exception");
+    }
 }
 
 // --------------------------------------------------------------------------
@@ -489,6 +506,26 @@ void MainWindow::showGoToBar() {
 
 // --------------------------------------------------------------------------
 // Drag & drop, shortcuts, wheel zoom
+
+// Old #11: Config::awakeChange can run inside a menu's modal Fl::wait loop.
+// Wait until FLTK has released any grab/modal window, then apply once.
+void MainWindow::s_configSyncDeferred(void *data) {
+    MainWindow *self = static_cast<MainWindow *>(data);
+    if (!self || !self->m_alive || !self->m_alive->load()) return;
+    // Red line 6: timer callback - never let an exception escape.
+    try {
+        if (Fl::grab() || Fl::modal()) {
+            Fl::remove_timeout(s_configSyncDeferred, self);
+            Fl::add_timeout(0.05, s_configSyncDeferred, self);
+            return;
+        }
+        self->m_configSyncScheduled = false;
+        self->syncFromConfig();
+    } catch (...) {
+        self->m_configSyncScheduled = false;
+        opLog("s_configSyncDeferred: swallowed exception");
+    }
+}
 
 void MainWindow::syncFromConfig() {
     if (!m_cfg) return;
@@ -567,12 +604,21 @@ void MainWindow::syncFromConfig() {
     bool hl = m_cfg->getHighlightCurrentLine();
     if (m_highlightLineItem && (m_highlightLineItem->flags & FL_MENU_VALUE) != (hl ? FL_MENU_VALUE : 0)) {
         if (hl) m_highlightLineItem->set(); else m_highlightLineItem->clear();
+        // Apply to every open editor too (old #13): the menu checkmark alone
+        // left already-open tabs on the old state after another process or
+        // the Settings dialog changed the value on disk.
+        for (auto &t : m_tabsList) {
+            if (t.editor) t.editor->setLineHighlight(hl);
+        }
     }
 
     // Show Space Symbol
     bool sw = m_cfg->getShowWhitespace();
     if (m_showWhitespaceItem && (m_showWhitespaceItem->flags & FL_MENU_VALUE) != (sw ? FL_MENU_VALUE : 0)) {
         if (sw) m_showWhitespaceItem->set(); else m_showWhitespaceItem->clear();
+        for (auto &t : m_tabsList) {
+            if (t.editor) t.editor->setShowSpaceSymbols(sw);
+        }
     }
 
     // Rounded corners (all app windows). Win11 uses DWM with the theme

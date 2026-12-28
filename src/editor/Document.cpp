@@ -88,6 +88,90 @@ static std::string win32ErrorText()
 #endif
 }
 
+#if defined(_WIN32)
+static std::wstring pathUtf8ToWide(const char *path)
+{
+    if (!path || !*path) return std::wstring();
+    const int n = MultiByteToWideChar(CP_UTF8, 0, path, -1, nullptr, 0);
+    if (n <= 0) return std::wstring();
+    std::wstring w(static_cast<size_t>(n), L'\0');
+    if (MultiByteToWideChar(CP_UTF8, 0, path, -1, &w[0], n) != n)
+        return std::wstring();
+    while (!w.empty() && w.back() == L'\0') w.pop_back();
+    return w;
+}
+
+static std::string pathWideToUtf8(const std::wstring &w)
+{
+    if (w.empty()) return std::string();
+    const int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, nullptr, 0,
+                                      nullptr, nullptr);
+    if (n <= 0) return std::string();
+    std::string s(static_cast<size_t>(n - 1), '\0');
+    if (WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, &s[0], n,
+                            nullptr, nullptr) != n)
+        return std::string();
+    return s;
+}
+
+// GetFinalPathNameByHandleW returns a \\?\-prefixed path; strip the prefix so
+// the result can be used with helpers that expect a normal Win32 path.
+static std::wstring stripWin32ExtendedPrefix(std::wstring path)
+{
+    if (path.compare(0, 8, L"\\\\?\\UNC\\") == 0)
+        return L"\\\\" + path.substr(8);
+    if (path.compare(0, 4, L"\\\\?\\") == 0)
+        return path.substr(4);
+    if (path.compare(0, 4, L"\\??\\") == 0)
+        return path.substr(4);
+    return path;
+}
+
+// V-28: replacing a symbolic link with MoveFileEx would overwrite the link
+// itself and leave the real target untouched. Resolve reparse points to their
+// final target so the write lands in the target's directory (same volume) and
+// the link stays intact. A non-reparse path is returned unchanged.
+static std::wstring resolveSaveTargetW(const std::wstring &input, bool &ok)
+{
+    ok = true;
+    const DWORD attrs = GetFileAttributesW(input.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES ||
+        (attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0)
+        return input;
+
+    HANDLE h = CreateFileW(input.c_str(), FILE_READ_ATTRIBUTES,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS,
+                           nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        ok = false;
+        return std::wstring();
+    }
+    std::wstring buf(1024, L'\0');
+    DWORD got = GetFinalPathNameByHandleW(
+        h, &buf[0], static_cast<DWORD>(buf.size()),
+        FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    if (got >= buf.size()) {
+        buf.assign(static_cast<size_t>(got) + 1, L'\0');
+        got = GetFinalPathNameByHandleW(
+            h, &buf[0], static_cast<DWORD>(buf.size()),
+            FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    }
+    CloseHandle(h);
+    if (got == 0 || got >= buf.size()) {
+        ok = false;
+        return std::wstring();
+    }
+    buf.resize(got);
+    std::wstring resolved = stripWin32ExtendedPrefix(std::move(buf));
+    if (resolved.empty()) {
+        ok = false;
+        return std::wstring();
+    }
+    return resolved;
+}
+#endif
+
 Document::Document()
     : m_buffer(new Fl_Text_Buffer())
     , m_encoding(Encoding::UTF8)
@@ -171,9 +255,9 @@ bool Document::canEncode(Encoding enc) const {
     int len = text ? (int)strlen(text) : 0;
     bool ok = true;
     if (enc == Encoding::UTF8) {
-        ok = isValidUtf8((const unsigned char *)text, len);
+        ok = isValidUtf8((const unsigned char *)text, len, false);
     } else if (enc == Encoding::UTF8_BOM) {
-        ok = isValidUtf8((const unsigned char *)text, len);
+        ok = isValidUtf8((const unsigned char *)text, len, false);
     } else if (enc == Encoding::UTF16_LE || enc == Encoding::UTF16_BE) {
         wchar_t *w = nullptr; int wlen = 0;
         ok = utf8ToWide(text, len, &w, &wlen);
@@ -250,20 +334,21 @@ bool Document::loadFile(const char *path) {
         return false;
     }
     unsigned char buf[DETECT_BUF + 8];
-    int n = (int)fread(buf, 1, DETECT_BUF, fp);
+    const int rawN = (int)fread(buf, 1, DETECT_BUF, fp);
+    int utf8N = rawN;
 
-    // Trim the sample to end on a complete UTF-8 character. DETECT_BUF can
-    // cut ANY multi-byte character in half - including a 4-byte character
-    // straddling the boundary whose last sampled byte is a continuation
-    // byte (0x80-0xBF), not a lead byte. The old extend-only logic could
-    // not fix that case (its comment claimed it "cannot happen", which is
-    // wrong), so a valid UTF-8 file got misdetected as GBK and opened as
-    // mojibake. Trimming a few trailing bytes never affects detection: the
-    // remaining prefix is the same UTF-8 byte stream.
-    if (n > 0) {
+    // Trim the UTF-8 detection sample to end on a complete UTF-8 character.
+    // DETECT_BUF can cut ANY multi-byte character in half - including a
+    // 4-byte character straddling the boundary whose last sampled byte is a
+    // continuation byte (0x80-0xBF), not a lead byte. The old extend-only
+    // logic could not fix that case (its comment claimed it "cannot happen",
+    // which is wrong), so a valid UTF-8 file got misdetected as GBK and
+    // opened as mojibake. Trimming a few trailing bytes never affects UTF-8
+    // detection: the remaining prefix is the same UTF-8 byte stream.
+    if (utf8N > 0) {
         int cut = 0;           // bytes to drop from the end
         int conts = 0;         // continuation bytes seen scanning backwards
-        for (int i = n - 1; i >= 0 && conts < 4 && cut < 4; --i) {
+        for (int i = utf8N - 1; i >= 0 && conts < 4 && cut < 4; --i) {
             unsigned char b = buf[i];
             if ((b & 0xC0) == 0x80) {   // continuation byte
                 ++conts;
@@ -281,15 +366,22 @@ bool Document::loadFile(const char *path) {
             }
             break;
         }
-        n -= cut;
+        utf8N -= cut;
     }
     fclose(fp);
 
-    // BOM can be decided from the prefix. For BOM-less files the final
-    // encoding is validated against the COMPLETE file in loadWithEncoding():
-    // an 8 KiB ASCII prefix must not hide GBK/ANSI bytes later in the file.
-    m_encoding = detectEncoding(buf, n);
-    if (m_encoding == Encoding::UTF8 && n >= 3 &&
+    // BOM, NUL-parity and BOM-less UTF-16 detection must see the untrimmed
+    // sample: trailing 0x80-0xBF bytes look like UTF-8 continuations even in
+    // UTF-16, and trimming up to 4 bytes drops a 32-byte BOM-less UTF-16 file
+    // below the 16-unit heuristic threshold. Only UTF-8 detection uses the
+    // trimmed sample. For BOM-less files the final encoding is validated
+    // against the COMPLETE file in loadWithEncoding(): an 8 KiB ASCII prefix
+    // must not hide GBK/ANSI bytes later in the file.
+    Encoding detected = detectEncoding(buf, rawN);
+    if (detected == Encoding::UTF8 || detected == Encoding::UTF8_BOM)
+        detected = detectEncoding(buf, utf8N);
+    m_encoding = detected;
+    if (m_encoding == Encoding::UTF8 && utf8N >= 3 &&
         (unsigned char)buf[0] == 0xEF && (unsigned char)buf[1] == 0xBB &&
         (unsigned char)buf[2] == 0xBF)
         m_encoding = Encoding::UTF8_BOM;
@@ -452,14 +544,14 @@ bool Document::loadWithEncoding(const char *path, Encoding enc) {
     // against the entire file before trusting it; otherwise a GBK sequence
     // appearing after the first 8 KiB is fed to FLTK as raw non-UTF-8.
     if (enc == Encoding::UTF8 &&
-        !isValidUtf8(reinterpret_cast<const unsigned char *>(raw), (int)rd)) {
+        !isValidUtf8(reinterpret_cast<const unsigned char *>(raw), (int)rd, false)) {
         enc = isEncodingAvailable(Encoding::GB18030) ? Encoding::GB18030
                                                      : Encoding::ANSI;
         m_encoding = enc;
     }
     if (enc == Encoding::UTF8_BOM &&
         !isValidUtf8(reinterpret_cast<const unsigned char *>(raw + utf8Start),
-                     (int)rd - utf8Start)) {
+                     (int)rd - utf8Start, false)) {
         if (UiBridge *b = uiBridge())
             b->message(I18n::get("error.title"), I18n::get("error.decode_failed"),
                        I18n::get("dlg.ok"));
@@ -506,6 +598,21 @@ bool Document::loadWithEncoding(const char *path, Encoding enc) {
             }
         }
         w[wlen] = 0;
+        // V-61: reject unpaired UTF-16 surrogates. wideToUtf8 would silently
+        // replace them with U+FFFD while loading, and the next save would
+        // write those bytes back permanently.
+        for (int i = 0; i < wlen; ++i) {
+            const unsigned int cu = (unsigned int)(unsigned short)w[i];
+            if (cu >= 0xD800u && cu <= 0xDBFFu) {
+                if (i + 1 >= wlen) { delete[] w; return rejectBinary(); }
+                const unsigned int lo = (unsigned int)(unsigned short)w[i + 1];
+                if (lo < 0xDC00u || lo > 0xDFFFu) { delete[] w; return rejectBinary(); }
+                ++i;
+            } else if (cu >= 0xDC00u && cu <= 0xDFFFu) {
+                delete[] w;
+                return rejectBinary();
+            }
+        }
         const bool converted = wideToUtf8(w, wlen, &utf8, &utf8Len);
         if (!converted || (utf8Len > 0 && !utf8)) {
             delete[] w;
@@ -725,7 +832,11 @@ Document::DiskState Document::diskState() const
         return DiskState::Unknown;   // 无基线：新建 / Save As
     unsigned long long current = 0;
     if (!streamFileFingerprint(m_filePath, current)) {
-        DWORD attr = GetFileAttributesA(m_filePath);
+        // Old #25: the path is UTF-8; the ANSI GetFileAttributesA mangled
+        // non-ASCII directories. Resolve through the wide API.
+        DWORD attr = INVALID_FILE_ATTRIBUTES;
+        const std::wstring wpath = pathUtf8ToWide(m_filePath);
+        if (!wpath.empty()) attr = GetFileAttributesW(wpath.c_str());
         if (attr == INVALID_FILE_ATTRIBUTES) {
             DWORD err = GetLastError();
             if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND)
@@ -738,6 +849,13 @@ Document::DiskState Document::diskState() const
 
 bool Document::saveFile(const char *path) {
     return saveWithEncoding(path, m_encoding);
+}
+
+bool Document::saveFile(const char *path, Encoding enc) {
+    // Reject an unavailable encoding instead of letting the write switch fall
+    // through without writing anything.
+    if (!isEncodingAvailable(enc)) return false;
+    return saveWithEncoding(path, enc);
 }
 
 bool Document::saveFile() {
@@ -840,9 +958,47 @@ bool Document::saveWithEncoding(const char *path, Encoding enc) {
 #else
         0;
 #endif
-    const std::string tmpPath = std::string(path) + ".pecia_tmp." +
-                                std::to_string(pid) + "." +
-                                std::to_string(++saveSequence);
+    const unsigned long seq = ++saveSequence;
+    std::string tmpPath;
+#if defined(_WIN32)
+    // V-28: write to a temp file next to the REAL target (resolving a
+    // symlink/reparse point), then ReplaceFileW to keep the link intact and
+    // preserve the original file's ACL/creation time/attributes.
+    bool targetOk = true;
+    const std::wstring wOrig = pathUtf8ToWide(path);
+    if (wOrig.empty()) targetOk = false;
+    std::wstring wTarget;
+    if (targetOk) wTarget = resolveSaveTargetW(wOrig, targetOk);
+    if (!targetOk) {
+        const std::string msg = documentMessage("error.save_failed",
+            {path, I18n::get("error.unknown")});
+        if (UiBridge *b = uiBridge())
+            b->message(I18n::get("error.title"), msg.c_str(), I18n::get("dlg.ok"));
+        ::free((void*)bufferText);
+        delete[] expanded;
+        delete[] normalized;
+        delete[] trimBuf;
+        return false;
+    }
+    const std::wstring wTmp = wTarget + L".pecia_tmp." +
+                              std::to_wstring(pid) + L"." +
+                              std::to_wstring(seq);
+    tmpPath = pathWideToUtf8(wTmp);
+    if (tmpPath.empty()) {
+        const std::string msg = documentMessage("error.save_failed",
+            {path, I18n::get("error.unknown")});
+        if (UiBridge *b = uiBridge())
+            b->message(I18n::get("error.title"), msg.c_str(), I18n::get("dlg.ok"));
+        ::free((void*)bufferText);
+        delete[] expanded;
+        delete[] normalized;
+        delete[] trimBuf;
+        return false;
+    }
+#else
+    tmpPath = std::string(path) + ".pecia_tmp." +
+              std::to_string(pid) + "." + std::to_string(seq);
+#endif
 
     FILE *fp = fl_fopen(tmpPath.c_str(), "wb");
     if (!fp) {
@@ -868,6 +1024,23 @@ bool Document::saveWithEncoding(const char *path, Encoding enc) {
         writtenContent.append(static_cast<const unsigned char *>(buf), n);
         return true;
     };
+    // V-64: pack UTF-16 code units into a fixed 64KB block so the CRT lock,
+    // fwrite and content hash run once per block instead of once per byte.
+    auto writeUtf16 = [&](const wchar_t *w, int wlen, bool bigEndian) -> bool {
+        unsigned char block[65536];
+        size_t used = 0;
+        for (int i = 0; i < wlen; ++i) {
+            const unsigned char lo = static_cast<unsigned char>(w[i] & 0xFF);
+            const unsigned char hi = static_cast<unsigned char>((w[i] >> 8) & 0xFF);
+            if (used + 2 > sizeof(block)) {
+                if (!writeAll(block, used)) return false;
+                used = 0;
+            }
+            block[used++] = bigEndian ? hi : lo;
+            block[used++] = bigEndian ? lo : hi;
+        }
+        return used == 0 || writeAll(block, used);
+    };
 
     bool ok = true;
     switch (enc) {
@@ -886,11 +1059,7 @@ bool Document::saveWithEncoding(const char *path, Encoding enc) {
         ok = writeAll(bom, 2);
         wchar_t *w = nullptr; int wlen = 0;
         if (utf8ToWide(writeData, writeLen, &w, &wlen)) {
-            for (int i = 0; i < wlen && ok; ++i) {
-                unsigned char lo = w[i] & 0xFF;
-                unsigned char hi = (w[i] >> 8) & 0xFF;
-                ok = writeAll(&lo, 1) && writeAll(&hi, 1);
-            }
+            ok = writeUtf16(w, wlen, false);
             delete[] w;
         } else { ok = false; }
         break;
@@ -901,11 +1070,7 @@ bool Document::saveWithEncoding(const char *path, Encoding enc) {
         ok = writeAll(bom, 2);
         wchar_t *w = nullptr; int wlen = 0;
         if (utf8ToWide(writeData, writeLen, &w, &wlen)) {
-            for (int i = 0; i < wlen && ok; ++i) {
-                unsigned char lo = w[i] & 0xFF;
-                unsigned char hi = (w[i] >> 8) & 0xFF;
-                ok = writeAll(&hi, 1) && writeAll(&lo, 1);
-            }
+            ok = writeUtf16(w, wlen, true);
             delete[] w;
         } else { ok = false; }
         break;
@@ -947,33 +1112,55 @@ bool Document::saveWithEncoding(const char *path, Encoding enc) {
     // Swap the temp file into place (or clean it up on any failure).
     if (ok) {
 #if defined(_WIN32)
-        // MOVEFILE_WRITE_THROUGH: 数据落盘后才返回，掉电也不会两份皆失。
-        int pn = MultiByteToWideChar(CP_UTF8, 0, path, -1, nullptr, 0);
-        int tn = MultiByteToWideChar(CP_UTF8, 0, tmpPath.c_str(), -1, nullptr, 0);
         bool renamed = false;
-        if (pn > 0 && tn > 0) {
-            std::wstring pw(pn, L'\0'), tw(tn, L'\0');
-            MultiByteToWideChar(CP_UTF8, 0, path, -1, &pw[0], pn);
-            MultiByteToWideChar(CP_UTF8, 0, tmpPath.c_str(), -1, &tw[0], tn);
-            while (!pw.empty() && pw.back() == L'\0') pw.pop_back();
-            while (!tw.empty() && tw.back() == L'\0') tw.pop_back();
-            renamed = MoveFileExW(tw.c_str(), pw.c_str(),
-                                  MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
-            if (!renamed) {
-                DeleteFileW(tw.c_str());
-                // The atomic replace failed - most commonly the target
-                // carries the read-only attribute (ERROR_ACCESS_DENIED),
-                // or the file is locked by another process. The temp file
-                // is gone and the original is untouched, so no data is
-                // lost, but returning false SILENTLY makes a failed save
-                // look like a successful one: the document stays dirty and
-                // the user never learns why. Report it, exactly like the
-                // temp-file failure above.
-                const std::string msg = documentMessage("error.save_failed",
-                    {path, win32ErrorText()});
-                if (UiBridge *b = uiBridge())
-                    b->message(I18n::get("error.title"), msg.c_str(), I18n::get("dlg.ok"));
+        const DWORD targetAttrs = GetFileAttributesW(wTarget.c_str());
+        if (targetAttrs != INVALID_FILE_ATTRIBUTES) {
+            // Keep the existing read-only failure contract: a read-only target
+            // is not replaced (the old MoveFileEx returned ACCESS_DENIED).
+            if (targetAttrs & FILE_ATTRIBUTE_READONLY) {
+                SetLastError(ERROR_ACCESS_DENIED);
+            } else {
+                // Carry over the settable attributes (hidden/system/archive/
+                // ...) so ReplaceFile's merged result cannot lose them.
+                const DWORD kCopyMask =
+                    FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM |
+                    FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_TEMPORARY |
+                    FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED;
+                const DWORD preserve = targetAttrs & kCopyMask;
+                if (preserve)
+                    SetFileAttributesW(wTmp.c_str(), preserve);
+                // ReplaceFileW preserves the original DACL, creation time and
+                // streams while replacing the contents atomically.
+                renamed = ReplaceFileW(wTarget.c_str(), wTmp.c_str(), nullptr,
+                                       0, nullptr, nullptr) != 0;
+                if (renamed && preserve) {
+                    const DWORD cur = GetFileAttributesW(wTarget.c_str());
+                    if (cur != INVALID_FILE_ATTRIBUTES &&
+                        (cur & preserve) != preserve)
+                        SetFileAttributesW(wTarget.c_str(), cur | preserve);
+                }
             }
+        } else {
+            renamed = MoveFileExW(wTmp.c_str(), wTarget.c_str(),
+                                  MOVEFILE_REPLACE_EXISTING |
+                                  MOVEFILE_WRITE_THROUGH) != 0;
+        }
+        if (!renamed) {
+            const DWORD replaceErr = GetLastError();
+            DeleteFileW(wTmp.c_str());
+            SetLastError(replaceErr);
+            // The atomic replace failed - most commonly the target
+            // carries the read-only attribute (ERROR_ACCESS_DENIED),
+            // or the file is locked by another process. The temp file
+            // is gone and the original is untouched, so no data is
+            // lost, but returning false SILENTLY makes a failed save
+            // look like a successful one: the document stays dirty and
+            // the user never learns why. Report it, exactly like the
+            // temp-file failure above.
+            const std::string msg = documentMessage("error.save_failed",
+                {path, win32ErrorText()});
+            if (UiBridge *b = uiBridge())
+                b->message(I18n::get("error.title"), msg.c_str(), I18n::get("dlg.ok"));
         }
         ok = renamed;
 #else
@@ -995,6 +1182,9 @@ bool Document::saveWithEncoding(const char *path, Encoding enc) {
         fl_strlcpy(m_filePath, path, FL_PATH_MAX);
         m_diskFingerprint = writtenContent.finish();
         if (m_diskFingerprint == 0) m_diskFingerprint = 1;
+        // Commit the encoding only after the bytes are safely in place
+        // (V-29): a failed write must leave m_encoding untouched.
+        if (isEncodingAvailable(enc)) m_encoding = enc;
         markClean();
     }
     return ok;
